@@ -1,36 +1,54 @@
-# --- ضروری ---
-pyTelegramBotAPI
-python-dotenv
-requests
-APScheduler
-psycopg2-binary
-DBUtils
-cachetools
-Pillow
-numpy
-scipy
-matplotlib
-beautifulsoup4
-orjson
+# ============================================================
+#  NOKHOD BOT (نخود) — requirements.txt (سبک و پایدار)
+#  نصب:  pip install -r requirements.txt
+#  پایتون پیشنهادی: 3.10 یا بالاتر
+# ============================================================
 
-# --- وب‌سرویس قیمت (API) ---
+# ---------- ضروری (بدون این‌ها ربات بالا نمیاد) ----------
+pyTelegramBotAPI          # import telebot
+psycopg2-binary           # دیتابیس PostgreSQL
+DBUtils                   # import dbutils.pooled_db
+python-dotenv             # فایل .env
+APScheduler               # زمان‌بند
+requests
+cachetools                # TTLCache
+matplotlib                # نمودار قیمت
+numpy
+Pillow                    # PIL
+
+# ---------- سرعت / مانیتور ----------
+orjson                    # JSON سریع
+psutil                    # مانیتور RAM
+scipy                     # نمودار نرم‌تر (اختیاری؛ بدونش Catmull-Rom داخلی استفاده میشه)
+tradingview-ta            # دکمهٔ تحلیل تکنیکال
+
+# ---------- وب / جستجو / لینک‌ها ----------
+beautifulsoup4            # from bs4 import BeautifulSoup
+ddgs                      # جستجوی DuckDuckGo (پکیج جدید)
+duckduckgo-search         # fallback قدیمی ddgs — اگه ddgs import نشد این لود میشه
+curl_cffi                 # دریافت متن آهنگ (هندشیک TLS شبیه مرورگر)
+cairosvg                  # رندر SVG (نمودار هوا/گیف) — نیاز به libcairo سیستمی دارد
+
+# ---------- صدا / ویس / آهنگ‌یاب ----------
+edge-tts                  # پاسخ صوتی رایگان
+pydub                     # پردازش صدا
+shazamio                  # آهنگ‌یاب
+yt-dlp                    # دانلود صدا از لینک
+imageio-ffmpeg            # ffmpeg همراه پکیج — جایگزین ffmpeg سیستمی روی سرور
+
+# ---------- غیر از pip (اختیاری) ----------
+#  fonts/Vazirmatn-Bold.ttf و fonts/Lalezar-Regular.ttf  ← متن فارسی پوستر؛ نبود = فونت سیستم (زشت‌تر)
+#  npm i -g @mermaid-js/mermaid-cli (mmdc)               ← فقط برای نمودارهای sequence/gantt/pie؛ فلوچارت و مایندمپ بدونش هم کار می‌کنند
+
+# ---------- وب‌سرویس API ----------
 fastapi
 uvicorn
 
-# --- اختیاری (اگر نباشند، ربات همان قابلیت را غیرفعال می‌کند / فالبک دارد) ---
-psutil
-cairosvg
-tradingview-ta
-edge-tts
-ddgs
-curl_cffi
-
-# --- فارسی‌نویسی روی پوستر روزنامه (اگر libraqm نصب نباشد، این دو لازم‌اند) ---
-arabic-reshaper
-python-bidi
-orjson
-brotli
-cryptography
-imageio-ffmpeg
-yt-dlp
-shazamio
+# ---------- خروجی فایل (Word / Excel / PDF) ----------
+python-docx               # from docx import Document
+openpyxl
+reportlab
+arabic-reshaper           # متن فارسی در PDF + پوستر + رندرکنندهٔ داخلی نمودار (وقتی Pillow بدون raqm است)
+python-bidi               # from bidi.algorithm import get_display (همان کاربردها)
+pypdf                     # خواندن PDF (پکیج جدید)
+PyPDF2                    # fallback خواندن PDF — اگه pypdf import نشد این لود میشه

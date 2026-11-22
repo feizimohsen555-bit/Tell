@@ -1,15 +1,25 @@
-FROM python:3.12-slim
+FROM python:3.11-slim
 
-ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
-
+# ── فقط کتابخانه‌های پایهٔ سیستم‌عامل (cairosvg + ffmpeg)؛ دیگه مرورگر/Xvfb/ابزار شبکه‌ای نداریم ──
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        libcairo2 fonts-dejavu-core ca-certificates \
+        libcairo2 \
+        ffmpeg \
+        ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
+
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
+
+# FIX: /tmp همیشه writable و با sticky-bit
+RUN mkdir -p /tmp && chmod 1777 /tmp
+
+# FIX: دایرکتوری دائمی برای runtime artifacts
+RUN mkdir -p /data && chmod 777 /data
+
+VOLUME ["/tmp", "/data"]
+
 COPY . .
 
-EXPOSE 8765
-CMD ["python", "bot.py"]
+CMD ["python", "-u", "main.py"]
