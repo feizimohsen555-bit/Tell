@@ -18568,21 +18568,18 @@ class _StyledInlineButton(types.InlineKeyboardButton):
 
 
 def btn(text, callback_data=None, url=None, style=None):
+    # FIX: نسخه‌های قدیمی‌تر telebot (مثل 4.29) پارامتر style را بدون خطا قبول و بی‌صدا دور می‌ریزند
+    # (به‌خاطر **kwargs) و رنگ دکمه گم می‌شد. پس همیشه style را خودمان در JSON دکمه می‌گذاریم؛
+    # این روش روی هر نسخهٔ کتابخانه و روی سرور رسمی تلگرام (Bot API 9.4+) کار می‌کند.
     kw = {}
     if callback_data is not None:
         kw["callback_data"] = callback_data
     if url is not None:
         kw["url"] = url
+    b = _StyledInlineButton(text, **kw)
     if style:
-        kw["style"] = style
-    try:
-        return types.InlineKeyboardButton(text, **kw)
-    except TypeError:
-        kw.pop("style", None)
-        b = _StyledInlineButton(text, **kw)
-        if style:
-            b._style = style
-        return b
+        b._style = style
+    return b
 
 
 # ============================================================
