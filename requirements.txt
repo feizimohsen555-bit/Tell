@@ -5,7 +5,7 @@
 # ============================================================
 
 # ---------- ضروری (بدون این‌ها ربات بالا نمیاد) ----------
-pyTelegramBotAPI          # import telebot
+pyTelegramBotAPI==4.29.0  # import telebot — ثابت‌شده؛ نسخه‌های جدید (BotFullInfo) polling رو خراب می‌کنن
 psycopg2-binary           # دیتابیس PostgreSQL
 DBUtils                   # import dbutils.pooled_db
 python-dotenv             # فایل .env
