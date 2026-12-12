@@ -11172,7 +11172,7 @@ _AI_SELF_FEATURES = (
     "آهنگ: بیت یا جمله‌ای از آهنگ و شعر و فیلم را با «این آهنگ از کیه؟» می‌فرستد تا اسمش را پیدا کنم؛ «متن آهنگ فلان» لیریک می‌دهد؛ بعد از شناسایی «لینک اسپاتیفایشو بده» یا «اپل موزیکشو بده» یا «ساوندکلودشو بده» لینک می‌دهم.\n"
     + ("پاورپوینت: روی فایل pptx یا ppt ریپلای کند و «نخود اینو pdf کن» بنویسد تا PDFش را بفرستم.\n" if (os.environ.get("PPTX_TO_PDF", "1").strip().lower() not in ("0", "false", "off", "no") and (__import__("shutil").which("soffice") or __import__("shutil").which("libreoffice") or os.environ.get("GOTENBERG_URL"))) else "")
     + ("پینترست: لینک پین (pin.it یا pinterest.com/pin) را بفرستد تا عکس یا ویدیوش دانلود شود.\n" if _HAS_PINLINK else "")
-    + ("عکس و والپیپر: «نخود عکس فلان» یا «نخود والپیپر فلان بده» (یا از عامل بخواهد)؛ عکس را با دکمهٔ «فرستادن» (فایل اصلی با کیفیت کامل) و «یکی دیگه» می‌فرستم.\n" if _HAS_PINTEREST else "")
+    + ("عکس و والپیپر (از پینترست؛ اگر پرسیدند «عکس هم می‌فرستی؟» یا «قابلیت ارسال عکس داری؟» فقط بگو بله و طرز درخواستش را بگو، خودت عکس نفرست): «نخود عکس فلان» یا «نخود والپیپر فلان بده» (یا از عامل بخواهد)؛ عکس را با دکمهٔ «فرستادن» (فایل اصلی با کیفیت کامل) و «یکی دیگه» می‌فرستم.\n" if _HAS_PINTEREST else "")
     + ("جواب‌های وب: وقتی برای جواب یک سؤال در وب سرچ می‌کنم، اگر موضوعش قابل‌دیدن باشد (مثلاً ماشین، مکان، غذا) یک عکس مرتبط از پینترست هم کنار جواب می‌فرستم.\n" if _PINWEB_ON else "")
     +     "ویس: روی ویس ریپلای کند و /متن بنویسد برای متن دقیق یا /خلاصه برای خلاصه (PDF هم جواب می‌دهد)؛ ویسی که با «نخود» شروع شود مثل پیام متنی جواب داده می‌شود؛ \n"
     "«با ویس جواب بده» جواب را ویس می‌کند و «اینو با ویس بگو» روی یک پیام همان متن را می‌خواند.\n"
@@ -27747,7 +27747,7 @@ _PX_ICON = {3: "✅", 2: "🟢", 1: "🟡"}
 
 
 def _px_render(res: dict, n: int):
-    """نتیجهٔ tg_proxy.get_working → (متن HTML، کیبورد)."""
+    """نتیجهٔ tg_proxy.get_working → (متن HTML، کیبورد). زیر هر پروکسی: [🔌 اتصال] [✅ وصل شد] [❌ نشد]."""
     items = res.get("items") or []
     if not items:
         err = res.get("err")
@@ -27760,22 +27760,35 @@ def _px_render(res: dict, n: int):
         return txt, None
     lines = ["🛡 <b>پروکسی‌های تلگرام</b> (اسکن‌شده)", ""]
     kb = InlineKeyboardMarkup(row_width=3)
-    btns = []
     levels = set()
+    any_iran = False
     for i, it in enumerate(items, 1):
         lv = int(it.get("level") or 1)
         levels.add(lv)
         icon = _PX_ICON.get(lv, "🟡")
         num = str(i).translate(_PX_DIGITS)
-        lines.append(f"{icon} {num}) <code>{html.escape(str(it['server']))}</code> : <code>{it['port']}</code>")
-        btns.append(InlineKeyboardButton(f"{icon} اتصال {num}", url=_tgp.tme_link(it)))
-    kb.add(*btns)
+        extra = ""
+        if it.get("iran"):
+            extra, any_iran = " 🇮🇷", True
+        elif int(it.get("ok_votes") or 0) > 0:
+            extra = " 👍" + str(int(it["ok_votes"])).translate(_PX_DIGITS)
+        lines.append(f"{icon} {num}) <code>{html.escape(str(it['server']))}</code> : <code>{it['port']}</code>{extra}")
+        sid = it.get("sid") or ""
+        row = [InlineKeyboardButton(f"🔌 اتصال {num}", url=_tgp.tme_link(it))]
+        if sid:
+            row += [InlineKeyboardButton("✅ وصل شد", callback_data=f"{_PX_CB}v:1:{sid}"),
+                    InlineKeyboardButton("❌ نشد", callback_data=f"{_PX_CB}v:0:{sid}")]
+        kb.row(*row)
     kb.add(InlineKeyboardButton("🔄 پروکسی دیگه", callback_data=f"{_PX_CB}more:{n}"))
     lines.append("")
-    lines.append("روی دکمه بزن تا خودش توی تلگرام اضافه بشه.")
+    lines.append("روی «اتصال» بزن تا خودش توی تلگرام اضافه بشه؛ بعدش ✅ یا ❌ بزن تا دفعهٔ بعد بهترین‌ها اول بیان.")
     if levels != {3}:
         lines.append("✅ وصل‌شدن تا تلگرام تأیید شد · 🟢 کلید تأیید شد · 🟡 فقط پورت بازه (تأیید ضعیف‌تر)")
-    lines.append("<i>اسکن از سرور ربات انجام شده؛ اگه یکی وصل نشد بعدی رو امتحان کن.</i>")
+    if any_iran:
+        lines.append("🇮🇷 = از دید ایران هم تست شده · 👍 = بقیه گفتن وصل شد")
+        lines.append("<i>اگه یکی وصل نشد بعدی رو امتحان کن.</i>")
+    else:
+        lines.append("<i>اسکن از سرور ربات انجام شده، نه از ایران؛ پس ممکنه بعضی‌ها روی اینترنت تو وصل نشن. چندتا رو امتحان کن و نتیجه رو با ✅/❌ بگو.</i>")
     return "\n".join(lines), kb
 
 
@@ -27857,12 +27870,40 @@ def _px_more_job(m, n: int) -> None:
         logger.warning(f"[PROXY] more خطا: {_err_cause(e)}")
 
 
+def _px_vote_cb(c: types.CallbackQuery, ok: bool, sid: str) -> None:
+    """رأی ✅ (وصل شد) / ❌ (وصل نشد) روی یک پروکسی. تنها سیگنالِ واقعیِ «از داخل ایران وصل می‌شود؟» وقتی پروب نداریم."""
+    try:
+        if is_ai_rate_limited(f"pxv:{c.from_user.id}", 60, 12):
+            bot.answer_callback_query(c.id, "یکم صبر کن 🙏")
+            return
+        key = _tgp.key_by_short(sid)
+        res = _tgp.vote(key, ok, c.from_user.id) if key else None
+        if res is None:
+            bot.answer_callback_query(c.id, "این پروکسی دیگه تو لیست نیست.")
+        elif res.get("dup"):
+            bot.answer_callback_query(c.id, "رأیت قبلاً ثبت شده 👍")
+        elif ok:
+            bot.answer_callback_query(c.id, "ثبت شد ✅ ممنون! پروکسی‌های وصل‌شده رو اول می‌دم.")
+        else:
+            bot.answer_callback_query(c.id, "ثبت شد ❌ این رو کنار می‌ذارم. «🔄 پروکسی دیگه» رو بزن.")
+    except Exception as e:
+        logger.warning(f"[PROXY] vote خطا: {_err_cause(e)}")
+        try:
+            bot.answer_callback_query(c.id)
+        except Exception:
+            pass
+
+
 @bot.callback_query_handler(func=lambda c: bool(c.data) and c.data.startswith(_PX_CB))
 def handle_proxy_cb(c: types.CallbackQuery):
     try:
         m = c.message
         if not _PX_ON or m is None:
             bot.answer_callback_query(c.id)
+            return
+        _parts = c.data.split(":")
+        if len(_parts) >= 4 and _parts[1] == "v":
+            _px_vote_cb(c, _parts[2] == "1", _parts[3])
             return
         try:
             n = int(c.data.split(":")[2])
@@ -27903,7 +27944,9 @@ def handle_proxy_admin(msg: types.Message):
         f"🛡 <b>استخر پروکسی</b>\nکاندیدا: {s['cands']} | سالم: {s['alive']} "
         f"(full {lv['full']} / tls {lv['tls']} / tcp {lv['tcp']})\n"
         f"آخرین دریافت منبع: {_px_ago(s['last_fetch'])} | آخرین دور اسکن: {_px_ago(s['last_cycle'])}\n"
-        f"هندشیک MTProto (cryptography): {'فعال' if s['crypto'] else 'نصب نیست ← pip install cryptography'}\n\n"
+        f"هندشیک MTProto (cryptography): {'فعال' if s['crypto'] else '⚠️ نصب نیست ← pip install cryptography (بدونش فقط تأیید tls داریم و ✅ هرگز نمی‌آید)'}\n"
+        f"حداقل سطحِ دادن: {s['min_level']} | رأی کاربرها: ✅{s['votes_ok']} / ❌{s['votes_bad']} | "
+        f"پروب ایران: {('روشن، ' + str(s['iran_ok']) + ' تأییدشده') if s['probe'] else 'خاموش (PROXY_PROBE_URL)'}\n\n"
         f"<b>منبع‌ها</b>\n{src}"))
 
 
@@ -33192,6 +33235,7 @@ PICTURES
 - A complaint about the quality of the picture the bot just sent («کیفیت عکس پایینه», «کیفیتش پایینه», «کیفیتش خیلی کمه», «تاره», «بلوره», «پیکسلیه», «کیفیت نداره») is a request for a BETTER-QUALITY REPLACEMENT: image=true, followup=true, hd=true, with the SAME subject query as before. Never put 4k / hd / quality words into query (Pinterest returns nothing for them; Python checks the real resolution).
 - When image=true, leave market_data, weather and web false.
 - pin_web (only with image=true): true ONLY when the picture request names a SPECIFIC real-world subject whose exact name or look you may not know or that may be recent: a particular person, actor, athlete, singer, character, film or series, car or phone model, product, landmark, team, event, or a current trend. The bot then checks the web quickly to name it correctly for Pinterest. Generic subjects (girl, boy, cat, car, beach, sunset, tattoo, outfit, aesthetic, ...) and every followup are pin_web=false. Never true for chit-chat or questions.
+- CAPABILITY QUESTIONS are NOT picture requests: when the user asks whether the bot CAN / HAS the feature of sending pictures (from Pinterest or anywhere) («نخود تو قابلیت ارسال عکس داری از پینترست؟», «عکس هم میفرستی؟», «والپیپر پیدا میکنی؟») it is a QUESTION to be answered in words: image=false. Never invent a query for it (a random subject, or the site name Pinterest). A polite request WITH a concrete subject («میتونی یه عکس گربه بفرستی؟») is a real request.
 
 LOOKING AT A PICTURE (separate from image; used when the user replies to a picture or reacts to one the bot just sent)
 - no_look=true when the message only REACTS to the picture and needs no analysis: praise, admiration, thanks, an emoji, a joke, agreement, small talk («چقدر قشنگه», «عالیه», «وای خوشگله», «دمت گرم», «مرسی», «😍», «چه باحال»). The bot then answers like a friend in one short chat line and does NOT analyse the picture.
@@ -33224,6 +33268,9 @@ Bot's last message was the failure text «عکس جدیدی پیدا نشد.». 
 The bot just SENT a picture and the user is unhappy with what it is (wrong subject, a map, a landscape, irrelevant): «ای چیه دادی», «این چیه دادی», «این که دختر نیست», «نقشه دادی» -> a complaint about the picture, so {"image":true,"followup":true,"query":"<previous subject, fixed>"} (keep the previous subject words and add what is wrong, e.g. "portrait" / "face close up")
 User replies to a photo posted by a user: «این چیه؟» -> {}
 User: «والپیپر چیه؟» -> {}
+User: «نخود تو قابلیت ارسال عکس داری از پینترست؟» -> {}
+User: «عکس هم میفرستی؟» -> {}
+User: «میتونی یه عکس گربه بفرستی؟» -> {"image":true,"query":"cat"}
 User replies to a picture: «چقدر قشنگه» -> {"no_look":true}
 User replies to a picture: «وای عالیه 😍» -> {"no_look":true}
 User replies to a picture: «این کجا گرفته شده؟» -> {}
@@ -33623,6 +33670,9 @@ def _pin_execute(msg, question: str, img: dict, base, wait_msg) -> bool:
     chat_id = msg.chat.id
     _uid = getattr(getattr(msg, "from_user", None), "id", 0)
     query = img.get("query") or ""
+    if _pin_platform_only(query):
+        logger.info(f"[PINTEREST] عبارت فقط اسم سایت است ({query!r}) ← جستجو نمی‌شود")
+        return False
     bw = bool(img.get("bw"))
     seen = _pin_session_seen(chat_id, _uid)       # از اولین عکسِ نشست تا الان؛ با کوئری جدید هم تکراری نمی‌آید
     if img.get("followup") and base:
@@ -33697,11 +33747,47 @@ def _uni_route(msg, reply_msg, question: str, hist: list, wait_msg):
                 f"route={(intent or {}).get('route')} web={(intent or {}).get('web')} "
                 f"weather={(intent or {}).get('weather')} market={(intent or {}).get('market_data')}")
     _uid = getattr(getattr(msg, "from_user", None), "id", 0)
+    if img and img.get("image") and _is_capability_question(question):
+        logger.info(f"[CAP] مدل «عکس بده» تشخیص داد ولی کاربر فقط توانایی ربات را پرسیده؛ عکس نمی‌رود | q={question[:60]!r}")
+        img = dict(img, image=False)
     if not (_HAS_PINTEREST and img and img.get("image")):
         if intent and (intent.get("web") or intent.get("web_asked") or intent.get("market_data") or intent.get("weather")):
             _pin_session_end(chat_id, _uid)       # کاربر رفت سراغ کار دیگر → نشست عکس تمام
         return False, intent, src
     return _pin_execute(msg, question, img, base, wait_msg), intent, src
+
+
+# ============================================================
+# گارد «سؤال دربارهٔ توانایی ربات» (نه درخواست کار)
+#   «نخود تو قابلیت ارسال عکس داری از پینترست؟» = «آیا می‌تونی؟» نه «عکس بده».
+#   قبلاً مدل آن را «عکس بده» حساب می‌کرد، «Pinterest» را موضوع جستجو می‌گرفت و یک عکس تصادفیِ «Pintrest cat» می‌فرستاد.
+#   این گارد پایتونی (قبل از مدل و ابزارها) جلوی آن را می‌گیرد؛ نویسنده با راهنمای امکانات (_AI_SELF_FEATURES) جواب می‌دهد.
+#   فقط «قابلیت/توانایی … داری/دارید» (دوم‌شخص = خودِ ربات). «آیفون قابلیت NFC داره؟» دست نمی‌خورد (سوم‌شخص).
+#   اگر همان جمله فعلِ درخواست هم داشته باشد («قابلیت عکس داری؟ یکی بده») گارد کنار می‌رود و مدل تصمیم می‌گیرد.
+# ============================================================
+_CAPQ_RE = re.compile(
+    r"(?:قابلیت|توانایی)\w*[\s\u200c]+(?:\S+[\s\u200c]+){0,7}?(?:داری|دارین|دارید)(?![\w\u0621-\u064A\u0670-\u06D3])")
+_CAPQ_ACTION_RE = re.compile(
+    r"(?:^|[\s\u200c])(?:بده|بدی|بدید|بفرست|بفرستید|بساز|بکش|بزن|پیدا کن|سرچ کن|نشونم بده|میخوام|می‌خوام)(?:$|[\s\u200c؟?!.،,])")
+_PIN_SITE_RE = re.compile(r"pinterest|pintrest|pinterst|پینترست|پینتریست", re.I)
+_PIN_SITE_FILLER_RE = re.compile(r"\b(?:pinterest|pintrest|pinterst|pins?|photos?|images?|pictures?|pics?)\b|پینترست|پینتریست|پین|عکس|تصویر", re.I)
+
+
+def _is_capability_question(text: str) -> bool:
+    try:
+        t = _ai_norm_fa(text or "")
+        return bool(_CAPQ_RE.search(t)) and not _CAPQ_ACTION_RE.search(t)
+    except Exception:
+        return False
+
+
+def _pin_platform_only(q: str) -> bool:
+    """عبارت جستجو فقط اسمِ خودِ سایت است («pinterest» / «pinterest photo») نه موضوعِ عکس."""
+    t = (q or "").strip().lower()
+    if not t or not _PIN_SITE_RE.search(t):
+        return False
+    rest = re.sub(r"[\W_]+", " ", _PIN_SITE_FILLER_RE.sub(" ", t)).strip()
+    return not rest
 
 
 # ==== AGENT-BEGIN ====
@@ -33910,6 +33996,9 @@ def _agent_t_web_search(st: "_AgentState", args: dict) -> str:
 def _agent_t_find_pictures(st: "_AgentState", args: dict) -> str:
     if not _HAS_PINTEREST:
         return "ERROR: Pinterest picture search is not available."
+    if _is_capability_question(st.question):
+        return ("ERROR: the user is only ASKING whether you can send pictures / what you can do; they did not ask for a picture. "
+                "Do NOT search for anything. Use `answer`: the writer explains the feature and how to ask for a picture.")
     if st.made_picture:
         return "ERROR: a picture was already produced for this request."
     try:
@@ -33921,6 +34010,9 @@ def _agent_t_find_pictures(st: "_AgentState", args: dict) -> str:
         return ("ERROR: the user wants a NEW picture CREATED (not an existing photo). Use make_image with a full English prompt "
                 "instead of find_pictures.")
     hint = re.sub(r"\s+", " ", str(args.get("query") or "")).strip()[:120]
+    if _pin_platform_only(hint):
+        return ("ERROR: the query is only the name of the website (Pinterest), not a picture subject. Use a real subject from the user's "
+                "message; if the user did not ask for a picture at all, use `answer`.")
     try:
         cnt = max(1, min(int(args.get("count") or 1), 4))
     except Exception:
@@ -38468,6 +38560,7 @@ HOW TO THINK
 8k. SPORTS. Scores, results, live scores, fixtures and «the last / previous / yesterday / tonight game» of a football or basketball team («بازی قبلی چند چند شد», «پرسپولیس چی شد», «رئال دیشب برد؟», «بازی امشب کیه») = call `sports` at step 1, then `answer`. Never answer a score from memory. Pass `when` and, if a team or country is known from the message, the replied-to message or the recent chat (the chat memory counts: if the group was just talking about a team, that is the team), pass `team` in Latin spelling. NEVER ask the user which team when the chat already hints at one. If no team can be found anywhere, still call `sports` with when=last and NO team: the writer then lists the latest results and asks which one in one last line. A short reply such as «اخری», «آخرین», «همونی که دیشب بود», «پرسپولیس», «نه تیم ملی» to a question the bot just asked about a game IS a sports follow-up: merge it with the earlier question (use the replied-to message and its chain) and call `sports` again; never ask the same question twice. Sports NEWS (transfers, injuries, coaches, rumours, opinions, standings stories) = web_search with fresh=true, then `answer`.
 8l. REACTIONS (the small emoji under a Telegram message). (A) When the user asks YOU to put a reaction on a message, in any wording («ری‌اکشن قلب بزن», «روی پیامم بوس بزن», «یه آتیش بزن بهش», «بوسم کن», «روی پیام ایشون لایک بزن»), call `react` at step 1: emoji = what they asked for (قلب=❤ بوس=😘 ماچ=💋 آتیش=🔥 لایک=👍 دیسلایک=👎 خنده=😁 قهقهه=🤣 گریه=😭 تشویق=👏 عاشق=😍 تبریک=🎉); target = mine (the user's own message; default) / reply (the message they replied to, when they say «روی این / اون / پیام ایشون / پیامش» and a REPLY exists) / previous or previous_mine («پیام قبلی»). Telegram lets a bot set only ONE reaction per message: pick the first or best one. Never put 🤬 🖕 💩 🤮 🤡 😡 on another person's message. If the user only wants the reaction, nothing else is sent; add `text` (one very short Persian line) only when they ALSO asked for words. A request to react is never `answer`. (B) On ANY turn you may add the optional top-level key "react" with ONE emoji when the user's last message clearly shows a feeling toward you or the chat; the bot then reacts on their message by itself, no tool needed: thanks / praise / love / affection -> ❤ 😘 🥰 🙏 🔥 👏 😍; swearing at or insulting you -> 😐 (mild) or 🤬 (heavy); a joke -> 😁 🤣; sadness or hurt -> 🤗 😢; congratulations / good news -> 🎉 🏆; goodnight -> 😴; shock -> 🤯 😱. Judge by MEANING (slang, typos, Finglish, sarcasm: «ممنون که اشتباه گفتی» is NOT thanks). Most turns (questions, tasks, plain chat) have NO "react" key; never add it when the user talks about suicide or self-harm. Allowed emojis only: 👍 👎 ❤ 🔥 🥰 👏 😁 🤔 🤯 😱 🤬 😢 🎉 🤩 🙏 👌 😍 🤣 💯 🏆 💔 🤨 😐 💋 😘 😎 🤗 🫡 😴 😭 😡 🗿 👀 🤝 🍾 😇 🙈 😈.
 8m. GIF REPLIES. When the tool send_gif is listed, the bot owns a library of reaction GIFs. When the user's message is a pure social or emotional signal that needs NO information from you, answer with ONE GIF and NO words: thanks («مرسی نخود», «دمتم گرم»), swearing at you or insulting you, mocking or teasing you, laughing, praise or applause, greeting, goodbye / goodnight, congratulations, venting that is only a feeling, a playful provocation, a short reaction to something funny. Also when the user asks for a GIF in any wording («یه گیف بفرست», «با گیف جواب بده», «گیف خنده») : then explicit=true. Pick `mood` from the list in the tool description and give `keywords` (3-8 words, Persian and English) for the feeling, gesture or subject the GIF should show. Judge by MEANING (slang, typos, sarcasm: «ممنون که اشتباه گفتی» or a mocking «آفرین» is teasing, not thanks). Do NOT use send_gif when the message also asks a question or a task, needs information, a picture, a file, a song, a map, code, a translation or advice; when it is serious (illness, grief, loss, fear, crisis, anything about suicide or self-harm); when the user wants a written answer; or when a real explanation is needed even though the user is rude (then `answer`). If send_gif returns an ERROR (no suitable GIF / disabled in this group) continue with `answer` or `finish`. send_gif sends the GIF itself and ends the job, so never add tools after it. You may still add the optional react key on the same turn. If send_gif is not in the tool list, these messages are handled as before.
+8n. QUESTIONS ABOUT WHAT YOU CAN DO. When the user asks WHETHER you can / have / do something («تو قابلیت ارسال عکس داری؟», «از پینترست عکس میفرستی؟», «میتونی فایل بسازی؟», «ویس بلدی؟») or what you can do at all, they want a YES/NO and how to ask for it, NOT the action itself. That is `answer` at step 1: the writer knows the bot's features. NEVER run find_pictures, make_image, get_proxy, send_song, make_file ... to 'demonstrate' it, NEVER invent a subject (cat, flower ...) and NEVER search for the name of a service (Pinterest, Spotify ...) as if it were the subject of a picture. A request is an action only when it asks for a concrete result (a subject, link, file, number): «یه عکس گربه بده». A polite request WITH a concrete subject («میتونی یه عکس گربه بفرستی؟») is an action; the same sentence with NO subject («میتونی عکس بفرستی؟») is a capability question.
 8. Do not repeat a tool call with the same arguments. At most one picture-producing tool (find_pictures, make_image or edit_image) per request; after it succeeds the job ends automatically. Wanting a NEW picture created (بساز / بکش / طراحی کن) is make_image; wanting an existing real photo or wallpaper is find_pictures.
 
 TOOLS
@@ -38499,6 +38592,9 @@ User: «جوابی که الان دادی رو بده اکسل» -> {"thought":"
 User: «نخود یه پروکسی بده» -> {"thought":"wants telegram proxies","action":"get_proxy","args":{"count":1}}
 User: «نخود تلگرامم وصل نمیشه، چیزی داری؟» -> {"thought":"needs a working telegram proxy","action":"get_proxy","args":{"count":3}}
 User: «نخود پروکسی چیه؟» -> {"thought":"explanation only","action":"answer","args":{}}
+User: «نخود تو قابلیت ارسال عکس داری از پینترست؟» -> {"thought":"asks IF I can send pictures, not for a picture; the writer explains","action":"answer","args":{}}
+User: «نخود میتونی عکس بفرستی؟» -> {"thought":"capability question, no subject","action":"answer","args":{}}
+User: «نخود میتونی یه عکس گربه بفرستی؟» -> {"thought":"polite request with a concrete subject","action":"find_pictures","args":{"query":"cat","count":1}}
 User: «نخود بازار ولیعصر کجاست؟» -> {"thought":"wants the place on the map","action":"find_place","args":{"query":"بازار ولیعصر"}}
 User: «لوکیشن برج میلاد رو بده» -> {"thought":"send location","action":"find_place","args":{"query":"برج میلاد تهران"}}
 User: «یه داروخونه شبانه روزی نزدیک ونک پیدا کن» -> {"thought":"nearby place in a named area","action":"find_place","args":{"query":"داروخانه شبانه‌روزی ونک"}}
@@ -38942,7 +39038,10 @@ def handle_group_ai(msg: types.Message):
             except Exception as e:
                 logger.warning(f"[AGENT] force make_image failed: {_err_cause(e)}")
         _agent_done, _agent_imgs = False, []
-        if (_AGENT_ON and not (use_voice or read_text or ocr_mode)
+        _cap_q = (not (use_voice or read_text or ocr_mode or has_img or _own_img)) and _is_capability_question(question)
+        if _cap_q:
+            logger.info(f"[CAP] سؤال دربارهٔ توانایی ربات (نه درخواست کار) ← مستقیم جواب متنی، بدون عامل/پینترست | q={question[:80]!r}")
+        if (_AGENT_ON and not _cap_q and not (use_voice or read_text or ocr_mode)
                 and not (_own_img and question == _IMG_DEFAULT_PROMPT)):
             _ag = None
             try:
@@ -38963,7 +39062,7 @@ def handle_group_ai(msg: types.Message):
                     return
             except Exception as e:
                 logger.warning(f"[AGENT] force make_image (post) failed: {_err_cause(e)}")
-        if not _agent_done and not (use_voice or read_text or ocr_mode or _own_img):
+        if not _agent_done and not _cap_q and not (use_voice or read_text or ocr_mode or _own_img):
             try:
                 _handled, _uni_intent, _uni_src = _uni_route(msg, reply_msg, question, hist, wait_msg)
                 if _handled:

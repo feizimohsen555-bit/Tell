@@ -19,9 +19,16 @@ WORKDIR /app
 
 # پچ sitecustomize.py (رنگ دکمه‌ها + تلاش مجدد روی Logged out) بدون دست‌زدن به main.py
 ENV PYTHONPATH=/app
+ENV PYTHONDONTWRITEBYTECODE=1
+
+# کش پروکسی‌ها + رأی‌های ✅/❌ کاربرها (tg_proxy.py). بدون این، فایل کنار کد ذخیره می‌شد و با هر دیپلوی پاک می‌شد.
+ENV PROXY_CACHE_FILE=/data/proxy_cache.json
 
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
+
+# اگر cryptography نصب نشده باشد بیلد همین‌جا شکست می‌خورد (به‌جای اینکه ربات بی‌صدا پروکسی تأییدنشده بدهد)
+RUN python -c "from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes; print('cryptography OK')"
 
 # FIX: /tmp همیشه writable و با sticky-bit
 RUN mkdir -p /tmp && chmod 1777 /tmp

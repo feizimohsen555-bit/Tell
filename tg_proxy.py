@@ -30,6 +30,13 @@ tg_proxy.py — منبع زنده + اسکنر پروکسی MTProto تلگرام
   PROXY_MIN_LEVEL=3          حداقل سطح تأیید برای دادن به کاربر (3=full، 2=tls، 1=فقط پورت باز). پیش‌فرض ۳؛
                              اگر پکیج cryptography نصب نباشد خودکار روی ۲ می‌ماند.
   PROXY_CACHE_FILE=...       مسیر فایل کش (پیش‌فرض: کنار همین فایل)
+  PROXY_MIN_GIVE=3           حداقل تعداد پروکسی در هر پاسخ (حتی اگر کاربر «یه پروکسی» بگوید؛ چون اسکن از بیرون ایران است و بعضی‌ها وصل نمی‌شوند)
+  PROXY_PROBE_URL=...        (اختیاری، مؤثرترین راه) آدرس iran_probe.py که روی یک ماشین «داخل ایران» اجرا می‌شود و پروکسی‌ها را از دید ایران چک می‌کند
+  PROXY_PROBE_TOKEN=...      توکن مشترک با iran_probe.py
+  PROXY_PROBE_TIMEOUT=25     مهلت هر تماس با پروب (ثانیه)
+
+بازخورد کاربرها: زیر هر پروکسی دکمهٔ ✅ (وصل شد) و ❌ (وصل نشد) هست. رأی‌ها ذخیره می‌شود؛ پروکسیِ تأییدشده جلوتر می‌آید و پروکسیِ
+گزارش‌شده چند ساعت کنار می‌رود. این تنها سیگنالِ واقعیِ «از داخل ایران وصل می‌شود؟» است وقتی پروب نداریم.
 """
 from __future__ import annotations
 
@@ -63,6 +70,11 @@ except Exception:  # pragma: no cover
 
 log = logging.getLogger("ChandBot.tgproxy")
 
+if not HAS_CRYPTO:
+    # بدون این پکیج فقط «کلید FakeTLS» تأیید می‌شود و وصل‌شدنِ واقعی به دیتاسنتر تلگرام اصلاً چک نمی‌شود
+    # (همان 🟢 به‌جای ✅ در پیام ربات). بیشترین علت «هیچ‌کدام وصل نمی‌شود» همین است.
+    log.warning("[PROXY] پکیج cryptography نصب نیست؛ پروکسی‌ها فقط تا سطح tls تأیید می‌شوند. نصب: pip install cryptography")
+
 
 # ----------------------------------------------------------------------------- تنظیمات
 def _env_bool(name: str, default: bool) -> bool:
@@ -95,6 +107,15 @@ ALIVE_TTL_SEC = 6 * 3600         # سالمِ بدون چک تازه‌تر از
 FETCH_MIN_GAP_SEC = 10 * 60      # حداقل فاصلهٔ دو بار گرفتن منبع‌ها
 CANDIDATE_TTL_SEC = 3 * 86400    # کاندیدایی که ۳ روز در هیچ منبعی دیده نشود حذف می‌شود
 ALLOW_PRIVATE = _env_bool("PROXY_ALLOW_PRIVATE", False)   # فقط برای تست محلی؛ در تولید خاموش بماند
+MIN_GIVE = int(_env_num("PROXY_MIN_GIVE", 3, 1, 10))         # اسکن از بیرون ایران است؛ یک پروکسی تکی شانس کمی دارد
+VOTE_TTL_SEC = 24 * 3600         # رأی‌های قدیمی‌تر از این نادیده گرفته می‌شود (پروکسی‌ها زود می‌سوزند)
+VOTE_BAN_SEC = 12 * 3600         # پروکسیِ «بد» (۲+ رأی ❌ و بیشتر از ✅) این‌قدر کنار می‌ماند
+PROBE_URL = (os.environ.get("PROXY_PROBE_URL") or "").strip()
+PROBE_TOKEN = (os.environ.get("PROXY_PROBE_TOKEN") or "").strip()
+PROBE_TIMEOUT = _env_num("PROXY_PROBE_TIMEOUT", 25, 5, 90)
+PROBE_MIN_LEVEL = 2                # از دید ایران حداقل «کلید تأیید شد» (tls) لازم است
+IRAN_TTL_SEC = 20 * 60           # نتیجهٔ پروبِ ایران تا این مدت معتبر است
+PROBE_CHUNK = 20
 
 DEFAULT_SOURCES = [
     # همه لیست‌های عمومی و خودکارِ گیت‌هاب‌اند؛ منبعی که از دسترس خارج شود بی‌صدا رد می‌شود.
@@ -510,6 +531,23 @@ def _http_text(url: str, timeout: float = 14.0, max_bytes: int = 6_000_000) -> s
         return bytes(buf).decode("utf-8", "ignore")
 
 
+def _remote_probe(items: list[dict]):
+    """POST به iran_probe.py → {key: level}. هر خطا/قطعی = None (یعنی «نظری نداریم»؛ بی‌صدا ادامه می‌دهیم)."""
+    if not PROBE_URL or not items:
+        return None
+    try:
+        r = requests.post(PROBE_URL, json={"items": [{k: it[k] for k in ("server", "port", "secret", "key")} for it in items]},
+                          headers={"X-Token": PROBE_TOKEN, "User-Agent": _UA}, timeout=PROBE_TIMEOUT)
+        if r.status_code != 200:
+            log.warning(f"[PROXY] پروب HTTP {r.status_code}")
+            return None
+        res = (r.json() or {}).get("results") or {}
+        return {str(k): int(v) for k, v in res.items() if isinstance(v, (int, float))}
+    except Exception as e:
+        log.warning(f"[PROXY] پروب در دسترس نیست: {type(e).__name__}: {str(e)[:80]}")
+        return None
+
+
 # ----------------------------------------------------------------------------- استخر پروکسی
 class ProxyPool:
     def __init__(self, path: str | None = None):
@@ -522,6 +560,9 @@ class ProxyPool:
         self.last_fetch = 0.0
         self.last_cycle = 0.0
         self.src_stats: dict[str, str] = {}
+        self.votes: dict[str, dict] = {}              # key → {"ok": n, "bad": n, "ts": آخرین رأی}
+        self._voters: dict[str, dict] = {}            # key → {uid: True/False} (فقط حافظه؛ یک نفر یک رأی)
+        self._sid: dict[str, str] = {}                # شناسهٔ کوتاه دکمه → key
         self._given: dict[str, OrderedDict] = {}
         self._last_save = 0.0
         self.path = path or os.environ.get("PROXY_CACHE_FILE") or os.path.join(
@@ -537,6 +578,8 @@ class ProxyPool:
             self.alive = {k: v for k, v in (d.get("alive") or {}).items() if k in self.cands}
             self.last_fetch = float(d.get("last_fetch") or 0)
             self.last_cycle = float(d.get("last_cycle") or 0)
+            self.votes = {k: v for k, v in (d.get("votes") or {}).items()
+                          if k in self.cands and isinstance(v, dict)}
             log.info(f"[PROXY] کش بارگذاری شد: {len(self.cands)} کاندیدا، {len(self.alive)} سالم")
         except FileNotFoundError:
             pass
@@ -549,7 +592,8 @@ class ProxyPool:
             return
         self._last_save = now
         with self._lock:
-            data = {"cands": self.cands, "alive": self.alive, "last_fetch": self.last_fetch, "last_cycle": self.last_cycle}
+            data = {"cands": self.cands, "alive": self.alive, "last_fetch": self.last_fetch, "last_cycle": self.last_cycle,
+                    "votes": self.votes}
             blob = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
         tmp = self.path + ".tmp"
         try:
@@ -614,6 +658,8 @@ class ProxyPool:
                 self.alive.pop(k, None)
         for k in [k for k in self.alive if k not in self.cands]:
             self.alive.pop(k, None)
+        for k in [k for k in self.votes if k not in self.cands]:
+            self.votes.pop(k, None)
 
     # ---------- اسکن
     def _check_key(self, key: str, timeout: float | None = None) -> int:
@@ -631,8 +677,10 @@ class ProxyPool:
                 c["last_check"] = now
                 if res:
                     c["fails"] = 0
+                    c["streak"] = c.get("streak", 0) + 1     # چند چکِ پیاپیِ سالم؛ پایدارتر = دیرتر می‌سوزد
                 else:
                     c["fails"] = c.get("fails", 0) + 1
+                    c["streak"] = 0
             if res:
                 self.alive[key] = {"level": res[0], "ms": res[1], "ts": now}
                 return res[0]
@@ -706,6 +754,16 @@ class ProxyPool:
                 by = {LV_TCP: 0, LV_TLS: 0, LV_FULL: 0}
                 for a in self.alive.values():
                     by[a["level"]] = by.get(a["level"], 0) + 1
+            if PROBE_URL:
+                try:
+                    now = time.time()
+                    with self._lock:
+                        top = sorted((k for k, a in self.alive.items() if a["level"] >= _min_level() and not self._banned(k, now)),
+                                     key=lambda k: self._rank_key(k, now))[:60]
+                    ok = self._probe_keys(top)
+                    log.info(f"[PROXY] پروب ایران روی {len(top)} پروکسی برتر: {'انجام شد' if ok else 'جواب نداد'}")
+                except Exception as e:
+                    log.warning(f"[PROXY] پروب پس‌زمینه خطا داد: {type(e).__name__}: {e}")
             self.save(force=True)
             log.info(f"[PROXY] دور پس‌زمینه: {checked} اسکن، {found} سالم | استخر: full={by[LV_FULL]} tls={by[LV_TLS]} "
                      f"tcp={by[LV_TCP]} | {time.time() - t0:.0f}s")
@@ -727,18 +785,127 @@ class ProxyPool:
             g.pop(k, None)
         return g
 
+    # ---------- رأی کاربرها
+    @staticmethod
+    def short_id(key: str) -> str:
+        return hashlib.sha1(key.encode()).hexdigest()[:10]
+
+    def key_by_short(self, sid: str) -> str | None:
+        with self._lock:
+            k = self._sid.get(sid)
+            if k and k in self.cands:
+                return k
+            for k in self.cands:                       # بعد از ری‌استارت نگاشت حافظه خالی است؛ از روی کش پیدا کن
+                if self.short_id(k) == sid:
+                    self._sid[sid] = k
+                    return k
+        return None
+
+    def _votes_get(self, key: str, now: float) -> tuple[int, int]:
+        v = self.votes.get(key)
+        if not v or now - float(v.get("ts") or 0) > VOTE_TTL_SEC:
+            return 0, 0
+        return int(v.get("ok") or 0), int(v.get("bad") or 0)
+
+    def _banned(self, key: str, now: float) -> bool:
+        ok, bad = self._votes_get(key, now)
+        if bad >= 2 and bad > ok and now - float(self.votes[key].get("ts") or 0) < VOTE_BAN_SEC:
+            return True
+        a = self.alive.get(key) or {}
+        return a.get("iran_ok") is False and now - float(a.get("iran_ts") or 0) < IRAN_TTL_SEC
+
+    def vote(self, key: str, ok: bool, uid) -> dict | None:
+        """رأی ✅/❌ یک کاربر. یک نفر برای هر پروکسی یک رأی دارد (تغییر رأی مجاز). خروجی: شمارش جدید یا None."""
+        now = time.time()
+        with self._lock:
+            if key not in self.cands:
+                return None
+            v = self.votes.get(key)
+            if not v or now - float(v.get("ts") or 0) > VOTE_TTL_SEC:
+                v = self.votes[key] = {"ok": 0, "bad": 0, "ts": now}
+                self._voters.pop(key, None)
+            voters = self._voters.setdefault(key, {})
+            prev = voters.get(uid)
+            if prev is not None:
+                if prev == bool(ok):
+                    return {"ok": v["ok"], "bad": v["bad"], "dup": True}
+                v["ok" if prev else "bad"] = max(0, v["ok" if prev else "bad"] - 1)
+            voters[uid] = bool(ok)
+            v["ok" if ok else "bad"] += 1
+            v["ts"] = now
+            res = {"ok": v["ok"], "bad": v["bad"], "dup": False}
+        self.save()
+        return res
+
+    def _rank_key(self, key: str, now: float):
+        """هرچه کوچک‌تر = بهتر. زمان پاسخ از سرور ربات عمداً نیست: برای کاربرِ ایران معنی ندارد."""
+        a = self.alive[key]
+        c = self.cands.get(key) or {}
+        iran = 1 if (a.get("iran_ok") and now - float(a.get("iran_ts") or 0) < IRAN_TTL_SEC) else 0
+        ok, bad = self._votes_get(key, now)
+        return (-iran, -(ok - 2 * bad), -a["level"], self._mode_rank(key),
+                -min(int(c.get("streak", 0)), 8), random.random())
+
+    @staticmethod
+    def _net_of(host: str) -> str:
+        """گروه‌بندی برای تنوع: IPv4 → /24، دامنه → دو برچسب آخر. چند پروکسی از یک شبکه = یک نقطهٔ خرابی/مسدودی."""
+        try:
+            ip = ipaddress.ip_address(host)
+            if ip.version == 4:
+                return ".".join(host.split(".")[:3])
+            return str(ipaddress.ip_network(f"{host}/48", strict=False))
+        except ValueError:
+            return ".".join(host.split(".")[-2:])
+
+    # ---------- پروب از داخل ایران (اختیاری)
+    def _probe_keys(self, keys: list[str]) -> bool:
+        """کاندیداها را به iran_probe.py می‌دهد و نتیجه را در alive ثبت می‌کند. True = پروب جواب داد."""
+        if not PROBE_URL or not keys:
+            return False
+        now = time.time()
+        with self._lock:
+            todo = [k for k in dict.fromkeys(keys) if k in self.cands and k in self.alive
+                    and now - float(self.alive[k].get("iran_ts") or 0) > IRAN_TTL_SEC]
+            items = [{"server": self.cands[k]["server"], "port": self.cands[k]["port"], "secret": self.cands[k]["secret"], "key": k}
+                     for k in todo]
+        if not items:
+            return True
+        answered = False
+        for i in range(0, len(items), PROBE_CHUNK):
+            res = _remote_probe(items[i:i + PROBE_CHUNK])
+            if res is None:
+                continue
+            answered = True
+            now = time.time()
+            with self._lock:
+                for it in items[i:i + PROBE_CHUNK]:
+                    lv = res.get(it["key"])
+                    a = self.alive.get(it["key"])
+                    if lv is None or a is None:
+                        continue
+                    a["iran_ts"] = now
+                    a["iran_ok"] = int(lv) >= PROBE_MIN_LEVEL
+        return answered
+
     def _mode_rank(self, key: str) -> int:
         c = self.cands.get(key)
         return _MODE_RANK.get((secret_info(c["secret"]) or ("?",))[0], 3) if c else 3
 
     def _item(self, key: str) -> dict:
         c, a = self.cands[key], self.alive[key]
+        now = time.time()
+        ok, bad = self._votes_get(key, now)
+        sid = self.short_id(key)
+        self._sid[sid] = key
         return {"server": c["server"], "port": c["port"], "secret": c["secret"], "level": a["level"], "ms": a["ms"],
-                "mode": (secret_info(c["secret"]) or ("?",))[0], "key": key}
+                "mode": (secret_info(c["secret"]) or ("?",))[0], "key": key, "sid": sid,
+                "ok_votes": ok, "bad_votes": bad,
+                "iran": bool(a.get("iran_ok") and now - float(a.get("iran_ts") or 0) < IRAN_TTL_SEC)}
 
     def get_working(self, count: int = 3, chat_key: str = "", budget: float | None = None) -> dict:
         """اول اسکن/تأیید، بعد دادن. خروجی: {ok, items, scanned, pool, age, err}."""
         count = max(1, min(int(count or 3), GIVE_MAX))
+        count = max(count, min(MIN_GIVE, GIVE_MAX))      # «یه پروکسی» هم حداقل MIN_GIVE تا می‌گیرد
         budget = ONDEMAND_SEC if budget is None else budget
         res = {"ok": False, "items": [], "scanned": 0, "pool": 0, "age": None, "err": None}
         if not ENABLED:
@@ -757,12 +924,18 @@ class ProxyPool:
             with self._lock:
                 given = self._given_set(chat_key)
                 ranked = sorted((k for k, a in self.alive.items()
-                                 if k in self.cands and now - a["ts"] <= ALIVE_TTL_SEC and a["level"] >= min_lv),
-                                key=lambda k: (-self.alive[k]["level"], self._mode_rank(k), self.alive[k]["ms"]))
+                                 if k in self.cands and now - a["ts"] <= ALIVE_TTL_SEC and a["level"] >= min_lv
+                                 and not self._banned(k, now)),
+                                key=lambda k: self._rank_key(k, now))
                 fresh_first = [k for k in ranked if k not in given] or ranked
-            # بین بهترین‌ها بچرخان تا همه همان چند تای اول را نگیرند
-            picks = fresh_first[: max(count * 3, 8)]
-            random.shuffle(picks)
+            # ترتیب = رتبه (ایران‌تأییدشده ← رأی کاربرها ← سطح ← FakeTLS ← پایداری)؛ چرخش داخل هر رده با jitter است
+            picks = fresh_first[: max(count * 4, 12)]
+            if PROBE_URL and picks:
+                self._probe_keys(picks)
+                with self._lock:
+                    now2 = time.time()
+                    picks = sorted([k for k in picks if k in self.alive and not self._banned(k, now2)],
+                                   key=lambda k: self._rank_key(k, now2))
             picks = picks[: max(count * 2, 6)]
             good: list[str] = []
             if picks:
@@ -791,15 +964,19 @@ class ProxyPool:
                                     good.append(k)
                     finally:
                         self._fg_sem.release()
+            if PROBE_URL and good:
+                self._probe_keys(good)           # تازه‌اسکن‌شده‌ها هم از دید ایران چک شوند
             with self._lock:
-                good = [k for k in dict.fromkeys(good) if k in self.alive and self.alive[k]["level"] >= min_lv]
-                good.sort(key=lambda k: (-self.alive[k]["level"], self._mode_rank(k), self.alive[k]["ms"]))
-                # تا جای ممکن هر پاسخ سرورهای متفاوت بدهد (چند پورت/secret از یک IP یعنی یک نقطهٔ خرابی)
-                chosen, hosts = [], set()
+                now3 = time.time()
+                good = [k for k in dict.fromkeys(good)
+                        if k in self.alive and self.alive[k]["level"] >= min_lv and not self._banned(k, now3)]
+                good.sort(key=lambda k: self._rank_key(k, now3))
+                # تا جای ممکن هر پاسخ شبکه‌های متفاوت بدهد (چند پورت/secret از یک IP یا یک /24 = یک نقطهٔ خرابی/مسدودی)
+                chosen, nets = [], set()
                 for k in good:
-                    h = self.cands[k]["server"]
-                    if h not in hosts:
-                        hosts.add(h)
+                    h = self._net_of(self.cands[k]["server"])
+                    if h not in nets:
+                        nets.add(h)
                         chosen.append(k)
                     if len(chosen) >= count:
                         break
@@ -830,7 +1007,12 @@ class ProxyPool:
                 by[LEVEL_NAME.get(a["level"], "tcp")] += 1
             return {"cands": len(self.cands), "alive": len(self.alive), "by_level": by,
                     "last_fetch": self.last_fetch, "last_cycle": self.last_cycle,
-                    "sources": dict(self.src_stats), "crypto": HAS_CRYPTO}
+                    "sources": dict(self.src_stats), "crypto": HAS_CRYPTO,
+                    "votes_ok": sum(int(v.get("ok") or 0) for v in self.votes.values()),
+                    "votes_bad": sum(int(v.get("bad") or 0) for v in self.votes.values()),
+                    "probe": bool(PROBE_URL),
+                    "iran_ok": sum(1 for a in self.alive.values() if a.get("iran_ok")),
+                    "min_level": _min_level()}
 
 
 _POOL: ProxyPool | None = None
@@ -848,6 +1030,14 @@ def pool() -> ProxyPool:
 
 def get_working(count: int = 3, chat_key: str = "", budget: float | None = None) -> dict:
     return pool().get_working(count, chat_key, budget)
+
+
+def vote(key: str, ok: bool, uid) -> dict | None:
+    return pool().vote(key, ok, uid)
+
+
+def key_by_short(sid: str) -> str | None:
+    return pool().key_by_short(sid)
 
 
 def background_cycle() -> None:
