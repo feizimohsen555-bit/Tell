@@ -27,8 +27,9 @@ ENV PROXY_CACHE_FILE=/data/proxy_cache.json
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-# اگر cryptography نصب نشده باشد بیلد همین‌جا شکست می‌خورد (به‌جای اینکه ربات بی‌صدا پروکسی تأییدنشده بدهد)
-RUN python -c "from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes; print('cryptography OK')"
+# بررسی cryptography (سرعت اسکن پروکسی). نبودنش دیگر بیلد را نمی‌شکند: tg_proxy.py جایگزین AES داخلی دارد
+RUN python -c "from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes; print('cryptography OK')" \
+    || echo "WARN: cryptography نصب نشد؛ tg_proxy.py از AES داخلی پایتون استفاده می‌کند (کندتر ولی هندشیک کامل کار می‌کند)"
 
 # FIX: /tmp همیشه writable و با sticky-bit
 RUN mkdir -p /tmp && chmod 1777 /tmp

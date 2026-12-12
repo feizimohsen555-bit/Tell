@@ -8,7 +8,7 @@ tg_proxy.py — منبع زنده + اسکنر پروکسی MTProto تلگرام
        سطح ۱ (tcp)  : پورت باز است.
        سطح ۲ (tls)  : پروکسیِ FakeTLS (secret با ee) با HMAC درست جواب هندشیک را داد → secret درست است.
        سطح ۳ (full) : هندشیک obfuscated2 + درخواست req_pq_multi به دیتاسنتر تلگرام فرستاده شد و resPQ برگشت
-                       → یعنی پروکسی واقعاً به تلگرام وصل می‌کند. (نیاز به پکیج cryptography)
+                       → یعنی پروکسی واقعاً به تلگرام وصل می‌کند. (AES: پکیج cryptography یا جایگزین داخلی)
   3) نتیجه را کش می‌کند (حافظه + فایل JSON)، در پس‌زمینه تازه نگه می‌دارد، و موقع درخواست
      قبل از دادن، چند پروکسیِ برتر را «همین الان» دوباره چک می‌کند.
 
@@ -28,7 +28,7 @@ tg_proxy.py — منبع زنده + اسکنر پروکسی MTProto تلگرام
   PROXY_ONDEMAND_SEC=28      سقف زمان اسکن زنده وقتی کاربر پروکسی می‌خواهد و کش کافی نیست
   PROXY_GIVE_MAX=5           سقف تعداد پروکسی در هر پاسخ
   PROXY_MIN_LEVEL=3          حداقل سطح تأیید برای دادن به کاربر (3=full، 2=tls، 1=فقط پورت باز). پیش‌فرض ۳؛
-                             اگر پکیج cryptography نصب نباشد خودکار روی ۲ می‌ماند.
+                             (AES داخلی دارد؛ پس بدون cryptography هم ۳ قابل‌تأیید است.)
   PROXY_CACHE_FILE=...       مسیر فایل کش (پیش‌فرض: کنار همین فایل)
   PROXY_MIN_GIVE=3           حداقل تعداد پروکسی در هر پاسخ (حتی اگر کاربر «یه پروکسی» بگوید؛ چون اسکن از بیرون ایران است و بعضی‌ها وصل نمی‌شوند)
   PROXY_PROBE_URL=...        (اختیاری، مؤثرترین راه) آدرس iran_probe.py که روی یک ماشین «داخل ایران» اجرا می‌شود و پروکسی‌ها را از دید ایران چک می‌کند
@@ -61,19 +61,101 @@ from urllib.parse import parse_qs, urlsplit, unquote
 
 import requests
 
-try:  # فقط برای سطح ۳ (هندشیک MTProto). نبودنش ماژول را از کار نمی‌اندازد.
+try:  # بک‌اند سریع AES (اختیاری). نبودنش دیگر سطح ۳ را از کار نمی‌اندازد: AES داخلی پایتون جایگزین می‌شود.
     from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
     from cryptography.hazmat.backends import default_backend
-    HAS_CRYPTO = True
+    AES_BACKEND = "cryptography"
 except Exception:  # pragma: no cover
-    HAS_CRYPTO = False
+    AES_BACKEND = "pure-python"
+
+# قبلاً بدون پکیج cryptography هندشیک MTProto اصلاً انجام نمی‌شد و فقط سطح «کلید FakeTLS» (🟢) تأیید می‌شد؛
+# یعنی پروکسی‌ای که واقعاً به دیتاسنتر تلگرام وصل نمی‌شد هم به کاربر داده می‌شد («هیچ‌کدام کار نمی‌کند»).
+# حالا AES-256-CTR داخلی (کند ولی برای چند ده بایتِ هندشیک کاملاً کافی) هست، پس سطح ۳ همیشه قابل‌تأیید است.
+HAS_CRYPTO = True
+
+
+def _build_aes_tables():
+    xt = [((b << 1) ^ 0x11B) & 0xFF if b & 0x80 else (b << 1) for b in range(256)]
+    sbox = [0] * 256
+    p = q = 1
+    while True:                                   # سازندهٔ استاندارد S-box (ضرب در ۳ / تقسیم بر ۳ در GF(2^8))
+        p = (p ^ ((p << 1) & 0xFF) ^ (0x1B if p & 0x80 else 0)) & 0xFF
+        q ^= (q << 1) & 0xFF
+        q ^= (q << 2) & 0xFF
+        q ^= (q << 4) & 0xFF
+        q &= 0xFF
+        if q & 0x80:
+            q ^= 0x09
+
+        def rotl(x, n):
+            return ((x << n) | (x >> (8 - n))) & 0xFF
+        sbox[p] = q ^ rotl(q, 1) ^ rotl(q, 2) ^ rotl(q, 3) ^ rotl(q, 4) ^ 0x63
+        if p == 1:
+            break
+    sbox[0] = 0x63
+    return sbox, xt
+
+
+_SBOX, _XT = _build_aes_tables()
+_SHIFT = tuple(((c + r) % 4) * 4 + r for c in range(4) for r in range(4))
+
+
+def _aes256_round_keys(key: bytes):
+    w = [list(key[i:i + 4]) for i in range(0, 32, 4)]
+    rcon = 1
+    for i in range(8, 60):
+        t = list(w[i - 1])
+        if i % 8 == 0:
+            t = [_SBOX[b] for b in (t[1], t[2], t[3], t[0])]
+            t[0] ^= rcon
+            rcon = _XT[rcon]
+        elif i % 8 == 4:
+            t = [_SBOX[b] for b in t]
+        w.append([a ^ b for a, b in zip(w[i - 8], t)])
+    return [sum(w[4 * r:4 * r + 4], []) for r in range(15)]
+
+
+def _aes256_encrypt_block(rk, block: bytes) -> bytes:
+    sb, xt, sh = _SBOX, _XT, _SHIFT
+    s = [b ^ k for b, k in zip(block, rk[0])]
+    for r in range(1, 14):
+        s = [sb[s[i]] for i in sh]                # SubBytes + ShiftRows
+        t = []
+        for c in range(0, 16, 4):                 # MixColumns
+            a0, a1, a2, a3 = s[c:c + 4]
+            t += [xt[a0] ^ xt[a1] ^ a1 ^ a2 ^ a3, a0 ^ xt[a1] ^ xt[a2] ^ a2 ^ a3,
+                  a0 ^ a1 ^ xt[a2] ^ xt[a3] ^ a3, xt[a0] ^ a0 ^ a1 ^ a2 ^ xt[a3]]
+        s = [a ^ k for a, k in zip(t, rk[r])]
+    s = [sb[s[i]] for i in sh]
+    return bytes(a ^ k for a, k in zip(s, rk[14]))
+
+
+class _PyCTR:
+    """AES-256-CTR (کانتر ۱۲۸ بیتی big-endian، مثل cryptography/modes.CTR). فقط .update()."""
+
+    def __init__(self, key: bytes, iv: bytes):
+        self._rk = _aes256_round_keys(key)
+        self._ctr = int.from_bytes(iv, "big")
+        self._ks = b""
+
+    def update(self, data: bytes) -> bytes:
+        while len(self._ks) < len(data):
+            self._ks += _aes256_encrypt_block(self._rk, (self._ctr & ((1 << 128) - 1)).to_bytes(16, "big"))
+            self._ctr += 1
+        ks, self._ks = self._ks[:len(data)], self._ks[len(data):]
+        return bytes(a ^ b for a, b in zip(data, ks))
+
+
+def _make_ctr(key: bytes, iv: bytes):
+    if AES_BACKEND == "cryptography":
+        return Cipher(algorithms.AES(key), modes.CTR(iv), backend=default_backend()).encryptor()
+    return _PyCTR(key, iv)
+
 
 log = logging.getLogger("ChandBot.tgproxy")
 
-if not HAS_CRYPTO:
-    # بدون این پکیج فقط «کلید FakeTLS» تأیید می‌شود و وصل‌شدنِ واقعی به دیتاسنتر تلگرام اصلاً چک نمی‌شود
-    # (همان 🟢 به‌جای ✅ در پیام ربات). بیشترین علت «هیچ‌کدام وصل نمی‌شود» همین است.
-    log.warning("[PROXY] پکیج cryptography نصب نیست؛ پروکسی‌ها فقط تا سطح tls تأیید می‌شوند. نصب: pip install cryptography")
+if AES_BACKEND != "cryptography":
+    log.warning("[PROXY] پکیج cryptography نصب نیست؛ AES داخلیِ پایتون جایگزین شد (کندتر ولی هندشیک کامل کار می‌کند). نصب: pip install cryptography")
 
 
 # ----------------------------------------------------------------------------- تنظیمات
@@ -401,9 +483,8 @@ class _Obf2:
         enc_key = hashlib.sha256(kiv[:32] + key16).digest()
         rev = kiv[::-1]
         dec_key = hashlib.sha256(rev[:32] + key16).digest()
-        be = default_backend()
-        self._enc = Cipher(algorithms.AES(enc_key), modes.CTR(kiv[32:48]), backend=be).encryptor()
-        self._dec = Cipher(algorithms.AES(dec_key), modes.CTR(rev[32:48]), backend=be).encryptor()
+        self._enc = _make_ctr(enc_key, kiv[32:48])
+        self._dec = _make_ctr(dec_key, rev[32:48])
         enc_init = self._enc.update(bytes(init))
         self.handshake = bytes(init[:56]) + enc_init[56:64]
 
@@ -1007,7 +1088,7 @@ class ProxyPool:
                 by[LEVEL_NAME.get(a["level"], "tcp")] += 1
             return {"cands": len(self.cands), "alive": len(self.alive), "by_level": by,
                     "last_fetch": self.last_fetch, "last_cycle": self.last_cycle,
-                    "sources": dict(self.src_stats), "crypto": HAS_CRYPTO,
+                    "sources": dict(self.src_stats), "crypto": HAS_CRYPTO, "aes": AES_BACKEND,
                     "votes_ok": sum(int(v.get("ok") or 0) for v in self.votes.values()),
                     "votes_bad": sum(int(v.get("bad") or 0) for v in self.votes.values()),
                     "probe": bool(PROBE_URL),
