@@ -27,6 +27,8 @@ tg_proxy.py — منبع زنده + اسکنر پروکسی MTProto تلگرام
   PROXY_MAX_SCAN=500         سقف تعداد کاندیدا در هر دور پس‌زمینه
   PROXY_ONDEMAND_SEC=28      سقف زمان اسکن زنده وقتی کاربر پروکسی می‌خواهد و کش کافی نیست
   PROXY_GIVE_MAX=5           سقف تعداد پروکسی در هر پاسخ
+  PROXY_MIN_LEVEL=3          حداقل سطح تأیید برای دادن به کاربر (3=full، 2=tls، 1=فقط پورت باز). پیش‌فرض ۳؛
+                             اگر پکیج cryptography نصب نباشد خودکار روی ۲ می‌ماند.
   PROXY_CACHE_FILE=...       مسیر فایل کش (پیش‌فرض: کنار همین فایل)
 """
 from __future__ import annotations
@@ -86,6 +88,7 @@ SCAN_TIMEOUT = _env_num("PROXY_SCAN_TIMEOUT", 8, 3, 25)
 MAX_SCAN = int(_env_num("PROXY_MAX_SCAN", 500, 20, 5000))
 ONDEMAND_SEC = _env_num("PROXY_ONDEMAND_SEC", 28, 5, 90)
 GIVE_MAX = int(_env_num("PROXY_GIVE_MAX", 5, 1, 10))
+MIN_LEVEL = int(_env_num("PROXY_MIN_LEVEL", 3, 1, 3))   # پروکسیِ «فقط پورت باز» (سطح ۱) و «کلید تأییدنشده» به کاربر داده نمی‌شود
 MAX_CANDS = 8000                 # سقف کاندیداهای نگه‌داری‌شده
 RECHECK_SEC = 900                # پروکسی سالم هر ۱۵ دقیقه دوباره چک می‌شود
 ALIVE_TTL_SEC = 6 * 3600         # سالمِ بدون چک تازه‌تر از این، فقط اگر چیز بهتری نباشد داده می‌شود
@@ -95,6 +98,11 @@ ALLOW_PRIVATE = _env_bool("PROXY_ALLOW_PRIVATE", False)   # فقط برای تس
 
 DEFAULT_SOURCES = [
     # همه لیست‌های عمومی و خودکارِ گیت‌هاب‌اند؛ منبعی که از دسترس خارج شود بی‌صدا رد می‌شود.
+    # 0xRadikal: هر لینک ۳ بار درخواست واقعی req_pq_multi را به دیتاسنتر تلگرام رسانده؛ حدود ۱۵ دقیقه یک‌بار آپدیت می‌شود
+    # و تعداد قابل‌توجهی سرور داخل ایران دارد (برای کاربر ایرانی از لیست‌های روسیِ پایین مفیدتر است).
+    "https://raw.githubusercontent.com/0xRadikal/Free-Telegram-Proxy/main/top100.txt",
+    "https://raw.githubusercontent.com/0xRadikal/Free-Telegram-Proxy/main/stable/tme.txt",
+    "https://raw.githubusercontent.com/0xRadikal/Free-Telegram-Proxy/main/fast/tme.txt",
     "https://raw.githubusercontent.com/SoliSpirit/mtproto/master/all_proxies.txt",
     "https://raw.githubusercontent.com/ALIILAPRO/MTProtoProxy/main/mtproto.txt",
     "https://raw.githubusercontent.com/Argh94/Proxy-List/main/mtproto.txt",
@@ -176,6 +184,14 @@ def _valid_host(h: str) -> str | None:
     except ValueError:
         pass
     return h if _HOST_OK_RE.match(h) and "." in h else None
+
+
+_MODE_RANK = {"tls": 0, "dd": 1, "plain": 2}     # FakeTLS (ee) سخت‌تر از DPI فیلترینگ شناسایی می‌شود؛ ساده‌ترین (plain) زودتر بسته می‌شود
+
+
+def _min_level() -> int:
+    """حداقل سطحی که اجازهٔ دادن دارد؛ بدون cryptography بالاترین سطح قابل‌تأیید tls است."""
+    return min(MIN_LEVEL, LV_FULL if HAS_CRYPTO else LV_TLS)
 
 
 def _key(server: str, port: int, secret: str) -> str:
@@ -711,6 +727,10 @@ class ProxyPool:
             g.pop(k, None)
         return g
 
+    def _mode_rank(self, key: str) -> int:
+        c = self.cands.get(key)
+        return _MODE_RANK.get((secret_info(c["secret"]) or ("?",))[0], 3) if c else 3
+
     def _item(self, key: str) -> dict:
         c, a = self.cands[key], self.alive[key]
         return {"server": c["server"], "port": c["port"], "secret": c["secret"], "level": a["level"], "ms": a["ms"],
@@ -726,6 +746,7 @@ class ProxyPool:
             return res
         t_end = time.monotonic() + budget
         want_lv = LV_FULL if HAS_CRYPTO else LV_TLS      # بالاترین سطحی که این سرور می‌تواند تأیید کند
+        min_lv = _min_level()                            # کمتر از این هرگز به کاربر داده نمی‌شود
         try:
             if not self.cands or time.time() - self.last_fetch > 30 * 60:
                 self.fetch_sources()
@@ -735,8 +756,9 @@ class ProxyPool:
             now = time.time()
             with self._lock:
                 given = self._given_set(chat_key)
-                ranked = sorted((k for k, a in self.alive.items() if k in self.cands and now - a["ts"] <= ALIVE_TTL_SEC),
-                                key=lambda k: (-self.alive[k]["level"], self.alive[k]["ms"]))
+                ranked = sorted((k for k, a in self.alive.items()
+                                 if k in self.cands and now - a["ts"] <= ALIVE_TTL_SEC and a["level"] >= min_lv),
+                                key=lambda k: (-self.alive[k]["level"], self._mode_rank(k), self.alive[k]["ms"]))
                 fresh_first = [k for k in ranked if k not in given] or ranked
             # بین بهترین‌ها بچرخان تا همه همان چند تای اول را نگیرند
             picks = fresh_first[: max(count * 3, 8)]
@@ -770,9 +792,19 @@ class ProxyPool:
                     finally:
                         self._fg_sem.release()
             with self._lock:
-                good = [k for k in dict.fromkeys(good) if k in self.alive]
-                good.sort(key=lambda k: (-self.alive[k]["level"], self.alive[k]["ms"]))
-                chosen = good[:count]
+                good = [k for k in dict.fromkeys(good) if k in self.alive and self.alive[k]["level"] >= min_lv]
+                good.sort(key=lambda k: (-self.alive[k]["level"], self._mode_rank(k), self.alive[k]["ms"]))
+                # تا جای ممکن هر پاسخ سرورهای متفاوت بدهد (چند پورت/secret از یک IP یعنی یک نقطهٔ خرابی)
+                chosen, hosts = [], set()
+                for k in good:
+                    h = self.cands[k]["server"]
+                    if h not in hosts:
+                        hosts.add(h)
+                        chosen.append(k)
+                    if len(chosen) >= count:
+                        break
+                if len(chosen) < count:
+                    chosen += [k for k in good if k not in chosen][: count - len(chosen)]
                 items = [self._item(k) for k in chosen]
                 for k in chosen:
                     given[k] = time.time()
