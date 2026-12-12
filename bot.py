@@ -20245,9 +20245,52 @@ def admin_keyboard() -> InlineKeyboardMarkup:
         btn("🎞 گیف‌ها", callback_data="adm:gif_menu", style="primary"),
     )
     kb.row(
+        btn("🔍 بررسی فایل/دیپلوی", callback_data="adm:selfcheck", style="primary"),
+    )
+    kb.row(
         btn("◄ بستن", callback_data="adm:close", style="danger"),
     )
     return kb
+
+
+def _selfcheck_report() -> str:
+    """گزارش می‌دهد دقیقاً کدام فایل‌های .py توی دایرکتوری اجرا هستند، هش/زمان
+    هرکدام، و آیا دو فیچر محل بحث (دکمهٔ گیف‌ها + افزودن/ویرایش دکمهٔ راهنما)
+    واقعاً توی سورسِ همین فایلِ در حال اجرا هست یا نه — تا بعد از هر دیپلوی
+    بدون حدس‌زدن، همینجا توی تلگرام معلوم شود که فایل جدید واقعاً بالا آمده."""
+    import glob as _glob
+    _on = lambda v: "✅" if v else "❌"
+    try:
+        _src = open(__file__, "r", encoding="utf-8", errors="replace").read()
+    except Exception:
+        _src = ""
+    lines = ["🔍 <b>بررسی فایل در حال اجرا</b>", ""]
+    lines.append(f"🎞 دکمهٔ گیف‌ها در پنل ادمین: {_on('adm:gif_menu' in _src)}")
+    lines.append(f"📖 افزودن/ویرایش دکمهٔ راهنما: {_on('hadm:add' in _src and 'hadm:addf' in _src)}")
+    lines.append("")
+    try:
+        app_dir = os.path.dirname(os.path.abspath(__file__))
+        py_files = sorted(_glob.glob(os.path.join(app_dir, "*.py")))
+        lines.append(f"📂 <code>{html.escape(app_dir)}</code>")
+        for p in py_files:
+            try:
+                h = hashlib.sha1(open(p, "rb").read()).hexdigest()[:8]
+                t = datetime.fromtimestamp(os.path.getmtime(p), TEHRAN_TZ).strftime("%Y-%m-%d %H:%M")
+                mark = " ⭐ (همین فایل)" if os.path.abspath(p) == os.path.abspath(__file__) else ""
+                lines.append(f"• <code>{html.escape(os.path.basename(p))}</code> — <code>{h}</code> ({t}){mark}")
+            except Exception as _e:
+                lines.append(f"• <code>{html.escape(os.path.basename(p))}</code> — خطا: {_e}")
+    except Exception as _e:
+        lines.append(f"⚠️ خطا در خواندن دایرکتوری: {_e}")
+    lines.append("")
+    lines.append(f"نسخه (AI_BUILD): <code>{html.escape(AI_BUILD)}</code>")
+    lines.append(
+        "\nℹ️ این هش‌ها را با هشی که بعد از ری‌استارت/دیپلوی توی پیام «ربات روشن شد» "
+        "می‌آید مقایسه کن. اگه بعد از یه دیپلوی تازه، هش همین فایل عوض نشد یا "
+        "چک‌مارک‌های بالا سبز نشدن، یعنی فایل جدید واقعاً روی سرور ننشسته — "
+        "مشکل از این کد نیست، از مرحلهٔ بیلد/دیپلویه."
+    )
+    return "\n".join(lines)
 
 
 def admin_edit_menu() -> InlineKeyboardMarkup:
@@ -39128,6 +39171,19 @@ def handle_admin_cb(call: types.CallbackQuery):
         if gif_admin_callback(call, data):
             return
 
+    elif data == "adm:selfcheck":
+        clear_admin_state()
+        sc_kb = InlineKeyboardMarkup()
+        sc_kb.row(btn("🔄 بروزرسانی", callback_data="adm:selfcheck", style="primary"))
+        sc_kb.row(btn("◄ برگشت", callback_data="adm:main", style="danger"))
+        bot.edit_message_text(
+            _selfcheck_report(),
+            call.message.chat.id, call.message.message_id,
+            reply_markup=sc_kb, parse_mode="HTML",
+        )
+        bot.answer_callback_query(call.id)
+        return
+
     elif data == "adm:close":
         try:
             bot.delete_message(call.message.chat.id, call.message.message_id)
@@ -40502,10 +40558,17 @@ if __name__ == "__main__":
             except Exception:
                 _code_hash, _code_time = "?", "?"
             _on = lambda v: "✅" if v else "❌"
+            try:
+                _src_chk = open(__file__, "r", encoding="utf-8", errors="replace").read()
+            except Exception:
+                _src_chk = ""
+            _feat_gif = "adm:gif_menu" in _src_chk
+            _feat_hadm = "hadm:add" in _src_chk and "hadm:addf" in _src_chk
             _text = (
                 "🟢 ربات روشن شد\n"
                 f"نسخه: {AI_BUILD}\n"
                 f"کد: {_code_hash} (فایل: {_code_time})\n"
+                f"🎞 گیف‌ها در پنل: {_on(_feat_gif)}  📖 ویرایش راهنما: {_on(_feat_hadm)}\n"
                 f"زمان بالا آمدن: {datetime.now(TEHRAN_TZ).strftime('%Y-%m-%d %H:%M:%S')} تهران\n"
                 f"سرور: {_sk.gethostname()} | pid {os.getpid()}\n"
                 f"متن آهنگ: {_on(_HAS_LYRSVC)}  پینترست (لینک): {_on(_HAS_PINLINK)}"

@@ -31,6 +31,14 @@ RUN mkdir -p /data && chmod 777 /data
 
 VOLUME ["/tmp", "/data"]
 
+# شکستن کش بیلد: اگه پلتفرم سلف هاستت امکان پاس‌دادن build-arg رو داره،
+# هر بار یه مقدار متفاوت (مثلاً timestamp یا کامیت‌هش) بده تا این لایه و
+# لایه‌ی COPY زیرش همیشه از نو ساخته بشن، حتی اگه کش بیلد قدیمی نگه داشته شده باشه:
+#   docker build --build-arg CACHEBUST=$(date +%s) .
+# اگه پلتفرمت build-arg نمی‌گیره، این خط فقط بی‌اثره و ضرری نداره.
+ARG CACHEBUST=0
+RUN echo "cachebust=${CACHEBUST}"
+
 COPY . .
 
 CMD ["python", "-u", "main.py"]
