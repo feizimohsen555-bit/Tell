@@ -37,6 +37,8 @@ yt-dlp                    # دانلود صدا از لینک
 imageio-ffmpeg            # ffmpeg همراه پکیج — جایگزین ffmpeg سیستمی روی سرور
 
 # ---------- غیر از pip (اختیاری) ----------
+#  LibreOffice (soffice)                                 ← تبدیل پاورپوینت به PDF؛ در Dockerfile با libreoffice-impress نصب می‌شود (pip لازم ندارد)
+#  یا GOTENBERG_URL در .env                              ← جایگزین، اگر LibreOffice روی سرور نصب نیست
 #  fonts/Vazirmatn-Bold.ttf و fonts/Lalezar-Regular.ttf  ← متن فارسی پوستر؛ نبود = فونت سیستم (زشت‌تر)
 #  npm i -g @mermaid-js/mermaid-cli (mmdc)               ← فقط برای نمودارهای sequence/gantt/pie؛ فلوچارت و مایندمپ بدونش هم کار می‌کنند
 

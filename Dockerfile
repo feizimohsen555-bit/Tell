@@ -1,10 +1,18 @@
 FROM python:3.11-slim
 
-# ── فقط کتابخانه‌های پایهٔ سیستم‌عامل (cairosvg + ffmpeg)؛ دیگه مرورگر/Xvfb/ابزار شبکه‌ای نداریم ──
+# ── کتابخانه‌های پایهٔ سیستم‌عامل: cairosvg + ffmpeg + LibreOffice (تبدیل پاورپوینت به PDF) ──
+#   libreoffice-impress = فقط بخش پاورپوینت (سبک‌تر از کل LibreOffice)؛ دستور soffice را می‌دهد
+#   فونت‌ها: Noto (شامل فارسی/عربی) + DejaVu + Liberation؛ بدون فونت، متن فارسی اسلایدها مربع می‌شود
 RUN apt-get update && apt-get install -y --no-install-recommends \
         libcairo2 \
         ffmpeg \
         ca-certificates \
+        libreoffice-impress \
+        fonts-noto-core \
+        fonts-dejavu-core \
+        fonts-liberation \
+        fontconfig \
+    && fc-cache -f \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
