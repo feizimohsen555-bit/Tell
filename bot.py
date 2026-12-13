@@ -33179,6 +33179,15 @@ def _group_ai_is_bare_trigger(text: str) -> bool:
 
 
 def _should_handle_group_ai(msg: types.Message) -> bool:
+    if getattr(msg, "content_type", "") == "document":
+        try:
+            _pro_note_document(msg)
+            if PRO_ENABLED and _pro_is_code_doc(msg):
+                _pcap = (msg.caption or "").strip()
+                if _pcap and (_group_ai_question(_pcap) or _group_ai_is_bare_trigger(_pcap)):
+                    return True
+        except Exception:
+            pass
     if getattr(msg, "content_type", "text") != "text":
         # عکس (یا فایل تصویری): با کپشن «نخود …»/منشن ربات، یا وقتی ریپلای روی پیام ربات است
         if not (IMG_AI_ENABLED and msg.content_type in ("photo", "document") and _img_of_message(msg)):
@@ -38953,11 +38962,55 @@ def _pro_workspace(st) -> str:
     return str(pro_workdir(_pro_key(st)))
 
 
+_PRO_RECENT_DOC: dict = {}          # (chat_id, user_id) -> (زمان، پیام)
+_PRO_RECENT_DOC_TTL = 1200          # ۲۰ دقیقه
+_PRO_RECENT_DOC_LOCK = threading.Lock()
+
+
+def _pro_is_code_doc(m) -> bool:
+    try:
+        mi = _mkf_media_of(m)
+        return bool(mi and mi.get("kind") == "document" and str(mi.get("name") or "").lower().endswith((".py", ".zip")))
+    except Exception:
+        return False
+
+
+def _pro_note_document(m) -> None:
+    """آخرین فایلِ .py/.zip که کاربر در گروه فرستاده را نگه می‌دارد؛ قبلاً اگر فایل و درخواست دو پیامِ جدا بودند
+    (یا فایل کپشن نداشت) ربات هیچ فایلی نمی‌دید و مدل از خودش «بررسی کردم» می‌نوشت."""
+    try:
+        if not getattr(m, "from_user", None) or not _pro_is_code_doc(m):
+            return
+        now = time.time()
+        with _PRO_RECENT_DOC_LOCK:
+            _PRO_RECENT_DOC[(m.chat.id, m.from_user.id)] = (now, m)
+            if len(_PRO_RECENT_DOC) > 200:
+                for k in [k for k, v in _PRO_RECENT_DOC.items() if now - v[0] > _PRO_RECENT_DOC_TTL]:
+                    _PRO_RECENT_DOC.pop(k, None)
+    except Exception:
+        pass
+
+
+def _pro_recent_document(m):
+    try:
+        with _PRO_RECENT_DOC_LOCK:
+            v = _PRO_RECENT_DOC.get((m.chat.id, m.from_user.id))
+        if v and time.time() - v[0] <= _PRO_RECENT_DOC_TTL:
+            return v[1]
+    except Exception:
+        pass
+    return None
+
+
+def _pro_attach_msgs(st) -> list:
+    return [getattr(st, "reply_msg", None), getattr(st, "msg", None), getattr(st, "_recent_doc", None)]
+
+
 def _pro_collect_attachments(st) -> list:
     """پیوست‌های کاربر (فایل/zip) را در فضای کار می‌ریزد."""
     out = []
     seen = set()
-    for m in (getattr(st, "reply_msg", None), getattr(st, "msg", None)):
+    for m in _pro_attach_msgs(st):
         if m is None:
             continue
         mi = _mkf_media_of(m)
@@ -39006,7 +39059,7 @@ _FIX_SYS = (
 
 def _pro_pick_attachment(st):
     """فایلِ ضمیمهٔ کاربر یا پیامِ ریپلای‌شده (اولویت با ریپلای)."""
-    for m in (getattr(st, "reply_msg", None), getattr(st, "msg", None)):
+    for m in _pro_attach_msgs(st):
         if m is None:
             continue
         mi = _mkf_media_of(m)
@@ -39287,13 +39340,20 @@ _FIXREQ_RE = re.compile(
     r"باگ|اشکال|ایراد|رفع\s*(?:مشکل|خطا|ایراد|باگ)|اصلاح|درست\s*کن|درستش|فیکس|ریفکتور|\bfix\b|\bdebug|دیباگ|"
     r"(?:کامل\s*)?بررسی\s*(?:کن|کامل|بکن)|کامل\s*بررسی|ادیت|ویرایش|تعمیر|\breview\b|\bbugs?\b|مشکل(?:ات|اش|شو)?\s*(?:رو|را)?\s*(?:پیدا|حل)",
     re.I)
-_FIXREQ_SKIP_RE = re.compile(r"امنیت|آسیب[\s\u200c]*پذیر|نشت|security|audit|sbom|ترجمه|translate|توضیح\s*بده|چیکار\s*می[\s\u200c]*کنه", re.I)
+_FIXREQ_SKIP_RE = re.compile(r"امنیت|آسیب[\s\u200c]*پذیر|نشت|security|audit|sbom|ترجمه|translate", re.I)
+_FIXSTRONG_RE = re.compile(r"باگ|اصلاح|درست\s*کن|درستش|فیکس|\bfix\b|رفع", re.I)
+# اشاره به «فایل/کد» (برای وقتی فایل در پیامِ جدا فرستاده شده)
+_FIXFILEWORD_RE = re.compile(r"فایل|کد\b|کدها|اسکریپت|پایتون|python|\.py\b|\bpy\b|\bbot\b", re.I)
+# «این فایل/کد رو ...» بدون سؤال ⇒ کاربر مشخصاً فایلی را در نظر دارد
+_FIXDEMAND_RE = re.compile(r"(?:این|اون|همین)\s*(?:فایل|کد|اسکریپت)", re.I)
 
 
 def _wants_code_fix_strict(question: str) -> bool:
     q = str(question or "")
-    if not q.strip() or _FIXREQ_SKIP_RE.search(q):
+    if not q.strip():
         return False
+    if _FIXREQ_SKIP_RE.search(q) and not _FIXSTRONG_RE.search(q):
+        return False                      # سؤالِ امنیتی/ترجمه ⇒ بماند برای عامل (audit_code و ...)
     return bool(_FIXREQ_RE.search(q))
 
 
@@ -39302,13 +39362,23 @@ def _agent_force_fix_code(msg, reply_msg, question, hist, wait_msg, uid, urls, l
     if not PRO_ENABLED:
         return False
     st = _AgentState(msg, reply_msg, question, hist, wait_msg, uid, urls, lr_fut, has_img)
+    if not _wants_code_fix_strict(question):
+        return False
     mi = _pro_pick_attachment(st)
+    if mi is None and _FIXFILEWORD_RE.search(str(question or "")):
+        rd = _pro_recent_document(msg)                 # فایل در پیامِ قبلیِ همین کاربر فرستاده شده؟
+        if rd is not None:
+            st._recent_doc = rd
+            mi = _pro_pick_attachment(st)
     if mi is None:
+        q = str(question or "")
+        if _FIXDEMAND_RE.search(q) and "؟" not in q and "?" not in q:
+            # به‌جای اینکه مدل الکی بگوید «بررسی کردم»، صادقانه می‌گوییم فایلی نیست
+            _agent_t_finish(st, {"text": "فایلی ندیدم 🤔 فایل .py رو بفرست (با کپشن «نخود این فایل رو درست کن») یا روی خود فایل ریپلای کن و درخواستت رو بنویس."})
+            return True
         return False
     nm = str(mi.get("name") or "").lower()
     if not nm.endswith((".py", ".zip")):
-        return False
-    if not _wants_code_fix_strict(question):
         return False
     try:
         _wait_set(msg.chat.id, wait_msg, "🛠️ دارم فایل رو کامل بررسی می‌کنم و اصلاحش می‌کنم، چند لحظه صبر کن…")
