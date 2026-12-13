@@ -7,6 +7,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         libcairo2 \
         ffmpeg \
         ca-certificates \
+        curl \
         libreoffice-impress \
         fonts-noto-core \
         fonts-dejavu-core \
@@ -26,7 +27,8 @@ RUN mkdir -p /app/fonts \
         "https://github.com/rastikerdar/vazirmatn/raw/master/fonts/ttf/Vazirmatn-Bold.ttf" || true) \
  && (test -s /app/fonts/Vazirmatn-Regular.ttf && fc-cache -f || echo "WARN: فونت وزیرمتن دانلود نشد؛ فونتِ سیستمی استفاده می‌شود")
 
-# پچ sitecustomize.py (رنگ دکمه‌ها + تلاش مجدد روی Logged out) بدون دست‌زدن به main.py
+# پچ sitecustomize.py (رنگ دکمه‌ها + تلاش مجدد روی Logged out) بدون دست‌زدن به bot.py
+# (PYTHONPATH=/app باعث می‌شود sitecustomize.py — اگر در ریپو باشد — خودکار در اجرا import شود)
 ENV PYTHONPATH=/app
 ENV PYTHONDONTWRITEBYTECODE=1
 
@@ -51,4 +53,4 @@ RUN echo "cachebust=${CACHEBUST}"
 
 COPY . .
 
-CMD ["python", "-u", "main.py"]
+CMD ["python", "-u", "bot.py"]
