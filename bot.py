@@ -2511,7 +2511,7 @@ def _err_cause(e, n: int = 110) -> str:
 
 from concurrent.futures import TimeoutError as _FutTimeout
 BOT_VERSION = "5.0.2"   # ورژن ربات؛ در پیام «ربات روشن شد» (خط دوم) نمایش داده می‌شود
-AI_BUILD = "2026-12-13-r25-music-web-search-proxy-fix"   # برای اطمینان از اینکه نسخهٔ جدید روی سرور آمده؛ در لاگ [AI] start و [STARTUP] چاپ می‌شود
+AI_BUILD = "2026-12-13-r26-px-copybtn-fix"   # برای اطمینان از اینکه نسخهٔ جدید روی سرور آمده؛ در لاگ [AI] start و [STARTUP] چاپ می‌شود
 _AI_CALL_POOL = ThreadPoolExecutor(max_workers=48, thread_name_prefix="ai-call")
 from concurrent.futures import wait as _fut_wait, FIRST_COMPLETED as _FUT_FIRST
 
@@ -29511,6 +29511,43 @@ def _px_count(text: str):
 _PX_ICON = {3: "✅", 2: "🟢", 1: "🟡"}
 
 
+class _PxCopyButton(types.InlineKeyboardButton):
+    """دکمهٔ «کپی» (Bot API 7.0+).
+
+    باگِ کتابخانه: pyTelegramBotAPI 4.29 در to_dict می‌نویسد `copy_text.to_dict()` در حالی که
+    copy_text یک رشتهٔ ساده است ⇒ AttributeError و کلِ کیبورد از کار می‌افتد (پیامِ پروکسی ارسال
+    نمی‌شد). اینجا خودمان درستش می‌کنیم."""
+
+    def to_dict(self):
+        d = {"text": self.text}
+        if self.callback_data:
+            d["callback_data"] = self.callback_data
+        if self.url:
+            d["url"] = self.url
+        if self.copy_text:
+            d["copy_text"] = self.copy_text
+        return d
+
+
+def _px_kb(specs: list, n: int, with_copy: bool = True):
+    """کیبوردِ پروکسی: [اتصال/کپی] + [✅] + [❌] برای هر مورد."""
+    kb = InlineKeyboardMarkup(row_width=3)
+    for typ, label, data, sid in specs:
+        row = []
+        if typ == "copy":
+            if with_copy:
+                row.append(_PxCopyButton(label, copy_text=data))
+        else:
+            row.append(InlineKeyboardButton(label, url=data))
+        if sid:
+            row += [InlineKeyboardButton("✅ وصل شد", callback_data=f"{_PX_CB}v:1:{sid}"),
+                    InlineKeyboardButton("❌ نشد", callback_data=f"{_PX_CB}v:0:{sid}")]
+        if row:
+            kb.row(*row)
+    kb.add(InlineKeyboardButton("🔄 پروکسی دیگه", callback_data=f"{_PX_CB}more:{n}"))
+    return kb
+
+
 def _px_render(res: dict, n: int):
     """نتیجهٔ tg_proxy.get_working → (متن HTML، کیبورد). زیر هر پروکسی: [🔌 اتصال] یا [📋 کپی] + [✅] [❌]."""
     items = res.get("items") or []
@@ -29551,32 +29588,21 @@ def _px_render(res: dict, n: int):
             lines.append(f"{icon} {num}) <b>MTProto</b> · <code>{host}</code> : <code>{port}</code>{extra}")
             specs.append(("url", f"🔌 اتصال {num}", _tgp.tme_link(it), sid))
 
-    def _build(with_copy: bool):
-        kb = InlineKeyboardMarkup(row_width=3)
-        for typ, label, data, sid in specs:
-            row = []
-            if typ == "copy":
-                if with_copy:
-                    row.append(InlineKeyboardButton(label, copy_text=data))
-            else:
-                row.append(InlineKeyboardButton(label, url=data))
-            if sid:
-                row += [InlineKeyboardButton("✅ وصل شد", callback_data=f"{_PX_CB}v:1:{sid}"),
-                        InlineKeyboardButton("❌ نشد", callback_data=f"{_PX_CB}v:0:{sid}")]
-            if row:
-                kb.row(*row)
-        kb.add(InlineKeyboardButton("🔄 پروکسی دیگه", callback_data=f"{_PX_CB}more:{n}"))
-        return kb
-
     kb = None
     try:
-        kb = _build(True)
+        kb = _px_kb(specs, n, True)
     except Exception as e:                      # نسخهٔ قدیمی Bot API دکمهٔ copy_text را نمی‌شناسد
         logger.info(f"[PROXY] دکمهٔ کپی پشتیبانی نشد: {_err_cause(e)}")
         try:
-            kb = _build(False)
+            kb = _px_kb(specs, n, False)
         except Exception:
             kb = None
+    if kb is not None:
+        try:
+            kb._px_specs = specs        # برای ساختِ دوبارهٔ کیبورد بدونِ دکمهٔ کپی
+            kb._px_n = n
+        except Exception:
+            pass
     if n_socks and kb is None:
         lines.append("🧦 SOCKS5: آدرس را دستی کپی کن و در تلگرام "
                      "<b>Settings → Advanced → Proxy → Add proxy → SOCKS5</b> بگذار.")
@@ -29609,7 +29635,15 @@ def _px_deliver(msg, wait_msg, text: str, kb):
                                          disable_web_page_preview=True)
         else:
             sent = bot.reply_to(msg, text, reply_markup=kb, disable_web_page_preview=True)
-    except Exception:
+    except Exception as e1:
+        # کیبورد ممکن است روی Bot APIِ قدیمی (یا به‌خاطر دکمهٔ کپی) رد شود ⇒ بدونِ آن دوباره
+        _specs = getattr(kb, "_px_specs", None) if kb is not None else None
+        if _specs:
+            try:
+                kb = _px_kb(_specs, getattr(kb, "_px_n", 3), False)
+                logger.info(f"[PROXY] کیبورد بدونِ دکمهٔ کپی ساخته شد ({_err_cause(e1)[:60]})")
+            except Exception:
+                kb = None
         try:
             sent = bot.send_message(chat_id, text, reply_markup=kb, disable_web_page_preview=True)
         except Exception as e:

@@ -200,7 +200,7 @@ REFRESH_MIN = int(_env_num("PROXY_REFRESH_MIN", 15, 3, 360))
 SCAN_WORKERS = int(_env_num("PROXY_SCAN_WORKERS", 40, 4, 200))
 SCAN_TIMEOUT = _env_num("PROXY_SCAN_TIMEOUT", 8, 3, 25)
 MAX_SCAN = int(_env_num("PROXY_MAX_SCAN", 500, 20, 5000))
-ONDEMAND_SEC = _env_num("PROXY_ONDEMAND_SEC", 28, 5, 90)
+ONDEMAND_SEC = _env_num("PROXY_ONDEMAND_SEC", 20, 5, 90)
 GIVE_MAX = int(_env_num("PROXY_GIVE_MAX", 5, 1, 10))
 MIN_LEVEL = int(_env_num("PROXY_MIN_LEVEL", 3, 1, 3))   # پروکسیِ «فقط پورت باز» (سطح ۱) و «کلید تأییدنشده» به کاربر داده نمی‌شود
 MAX_CANDS = 8000                 # سقف کاندیداهای نگه‌داری‌شده
@@ -954,7 +954,8 @@ class ProxyPool:
                     self.last_fetch = now
                 self._prune(now)
             ok_n = sum(1 for v in stats.values() if v.startswith("ok"))
-            log.info(f"[PROXY] منبع‌ها: {ok_n}/{len(srcs)} پاسخ دادند، {new} کاندیدای جدید، کل {len(self.cands)}")
+            log.info(f"[PROXY] منبع‌ها: {ok_n}/{len(stats)} پاسخ دادند ({len(srcs)} MTProto + "
+                     f"{len(socks_srcs)} SOCKS5)، {new} کاندیدای جدید، کل {len(self.cands)}")
             return new
         finally:
             self._fetch_lock.release()
