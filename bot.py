@@ -2613,7 +2613,7 @@ def _err_cause(e, n: int = 110) -> str:
 
 
 from concurrent.futures import TimeoutError as _FutTimeout
-BOT_VERSION = "5.0.2"   # ورژن ربات؛ در پیام «ربات روشن شد» (خط دوم) نمایش داده می‌شود
+BOT_VERSION = "5.0.3"   # ورژن ربات؛ در پیام «ربات روشن شد» (خط دوم) نمایش داده می‌شود
 AI_BUILD = "2026-12-13-r32-fix-code-pipeline"   # برای اطمینان از اینکه نسخهٔ جدید روی سرور آمده؛ در لاگ [AI] start و [STARTUP] چاپ می‌شود
 _AI_CALL_POOL = ThreadPoolExecutor(max_workers=48, thread_name_prefix="ai-call")
 from concurrent.futures import wait as _fut_wait, FIRST_COMPLETED as _FUT_FIRST
