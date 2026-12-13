@@ -329,9 +329,23 @@ def _valid_host(h: str) -> str | None:
 _MODE_RANK = {"tls": 0, "dd": 1, "plain": 2}     # FakeTLS (ee) سخت‌تر از DPI فیلترینگ شناسایی می‌شود؛ ساده‌ترین (plain) زودتر بسته می‌شود
 
 
+ALLOW_WEAK = _env_bool("PROXY_ALLOW_WEAK", False)   # دادنِ پروکسیِ سطحِ ۲ (تقریباً همیشه بی‌فایده است)
+
+
 def _min_level() -> int:
-    """حداقل سطحی که اجازهٔ دادن دارد؛ بدون cryptography بالاترین سطح قابل‌تأیید tls است."""
-    return min(MIN_LEVEL, LV_FULL if HAS_CRYPTO else LV_TLS)
+    """حداقل سطحی که اجازهٔ دادن دارد.
+
+    نکته: پروکسیِ سطحِ ۲ (فقط تأییدِ کلیدِ FakeTLS) در عمل کار نمی‌کند — چون هندشیکِ
+    واقعیِ MTProto با آن جواب نمی‌آید. پس به‌صورت پیش‌فرض **فقط سطح ۳** داده می‌شود.
+    اگر PROXY_MIN_LEVEL=2 تنظیم شده باشد، هشدار داده می‌شود و سطحِ ضعیف داده نمی‌شود
+    (مگر PROXY_ALLOW_WEAK=1)."""
+    top = LV_FULL if HAS_CRYPTO else LV_TLS
+    lv = min(MIN_LEVEL, top)
+    if lv < LV_FULL and not ALLOW_WEAK:
+        log.warning("[PROXY] PROXY_MIN_LEVEL=%s است ولی پروکسیِ سطحِ ۲ تقریباً همیشه خراب است؛ "
+                    "فقط سطحِ ۳ داده می‌شود (برای دادنِ سطحِ پایین‌تر: PROXY_ALLOW_WEAK=1)", MIN_LEVEL)
+        lv = LV_FULL if HAS_CRYPTO else LV_TLS
+    return lv
 
 
 def _src_name(url: str) -> str:
