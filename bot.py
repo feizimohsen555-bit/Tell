@@ -19851,7 +19851,11 @@ def _ai_model_label(provider: str, model: str) -> str:
 
 
 _FAKE_FILE_RE = re.compile(
-    r"\[\s*(?:فایل|file|attachment|ضمیمه|audio|آهنگ)?\s*[:：]?\s*[^\]\n]{0,80}?\.(mp3|m4a|wav|flac|ogg|aac|zip|rar|pdf|docx?|xlsx?|pptx?|apk|mp4)\s*\](?!\s*\()",
+    # قبلاً فقط چند پسوندِ مدیا/آفیس را می‌شناخت (mp3/pdf/docx/zip/apk/...)؛ برای فایل‌های کد (fix_code/edit_code/
+    # make_file: py/js/ts/html/sql/...) کور بود، پس یک «[فایل: X.py]» جعلی بدون هیچ فایلِ واقعی رد می‌شد. حالا هر
+    # پسوندِ کوتاهِ حرف‌دار داخلِ کروشه را می‌گیرد (نه فقط فهرستِ قدیمی)، چون ابزارهای فایل‌سازِ ربات هر پسوندی
+    # می‌سازند و قولِ هر کدامشان بدونِ ارسالِ واقعی باید همین‌جا گرفته شود.
+    r"\[\s*(?:فایل|file|attachment|ضمیمه|audio|آهنگ)?\s*[:：]?\s*[^\]\n]{0,80}?\.([A-Za-z][A-Za-z0-9]{0,5})\s*\](?!\s*\()",
     re.I)
 _FAKE_AUDIO_EXT = frozenset(("mp3", "m4a", "wav", "flac", "ogg", "aac"))
 # ادعای فایل صوتی «بی‌کروشه»: «اینم نسخه کامل ... Blinding_Lights_Full.mp3» / «فایل: X.mp3» / «اینم نسخه کاملش» بدون هیچ فایل واقعی
@@ -28594,11 +28598,11 @@ def _voice_models() -> list:
     return ms
 
 
-def _vx_post(key: str, model: str, body: dict):
+def _vx_post(key: str, model: str, body: dict, timeout: float | None = None):
     return _ai_session.post(
         AI_PROVIDERS["gemini"]["url"].format(model=model),
         headers={"x-goog-api-key": key, "Content-Type": "application/json"},
-        json=body, timeout=(15, VOICE_HTTP_TIMEOUT),
+        json=body, timeout=(10 if timeout else 15, timeout or VOICE_HTTP_TIMEOUT),
     )
 
 
@@ -28619,7 +28623,8 @@ def _vx_body(model: str, data_b64: str, mime: str, mode: str, thinking: bool = T
     }
 
 
-def _voice_gemini(audio: bytes, mime: str, mode: str, profile: str | None = None) -> str:
+def _voice_gemini(audio: bytes, mime: str, mode: str, profile: str | None = None,
+                  http_timeout: float | None = None, budget: float | None = None) -> str:
     """صدا (یا PDF با profile="pdf") را با جمینی پردازش می‌کند (چرخش کلید + مدل‌های فالبک).
     متن خام مدل را برمی‌گرداند یا _VoiceAIError."""
     prof = profile or mode
@@ -28630,7 +28635,7 @@ def _voice_gemini(audio: bytes, mime: str, mode: str, profile: str | None = None
     if not keys or not models:
         raise _VoiceAIError("⚠️ کلید جمینی تنظیم نشده. به ادمین بگو از پنل اضافه‌اش کنه.")
     data_b64 = _b64.b64encode(audio).decode("ascii")
-    deadline = time.time() + VOICE_TOTAL_BUDGET
+    deadline = time.time() + (budget or VOICE_TOTAL_BUDGET)
     t_start = time.time()
     tries = 0
     blocked = False
@@ -28655,10 +28660,10 @@ def _voice_gemini(audio: bytes, mime: str, mode: str, profile: str | None = None
             t_call = time.time()
             try:
                 body = _vx_body(model, data_b64, mime, prof)
-                r = _vx_post(key, model, body)
+                r = _vx_post(key, model, body, http_timeout)
                 if r.status_code == 400 and "think" in (r.text or "").lower() and "thinkingConfig" in body["generationConfig"]:
                     # این مدل آن سطح تفکر را قبول نکرد — بدون آن دوباره
-                    r = _vx_post(key, model, _vx_body(model, data_b64, mime, prof, thinking=False))
+                    r = _vx_post(key, model, _vx_body(model, data_b64, mime, prof, thinking=False), http_timeout)
             except requests.exceptions.ConnectionError as e:
                 logger.warning(f"[VOICE] gemini connection failed :: {_err_cause(e)}")
                 raise _VoiceAIError("⚠️ اتصال سرور ربات به جمینی برقرار نشد. کمی بعد دوباره امتحان کن.")
@@ -29088,9 +29093,17 @@ import copy as _copy
 VOICE_TRIGGER_ENABLED = os.environ.get("VOICE_TRIGGER", "1").strip().lower() not in ("0", "false", "off", "no")
 VOICE_TRIGGER_PREFIX_BYTES = max(2048, int(_vx_env_num("VOICE_TRIGGER_PREFIX_KB", 16) * 1024))
 VOICE_TRIGGER_MAX_SEC = int(_vx_env_num("VOICE_TRIGGER_MAX_SEC", 600))     # بالاتر از این، حتی دانلودِ بررسی‌نمی‌شود
-VOICE_TRIGGER_RATE = max(1, int(_vx_env_num("VOICE_TRIGGER_RATE", 6)))     # هر کاربر حداکثر N ویس در ۳۰ ثانیه
+VOICE_TRIGGER_RATE = max(1, int(_vx_env_num("VOICE_TRIGGER_RATE", 6)))
+VOICE_TRIGGER_ONECALL_SEC = int(_vx_env_num("VOICE_TRIGGER_ONECALL_SEC", 60))   # ویس کوتاه‌تر از این: یک تماس جمینی (رونویسی + تشخیص «نخود») به‌جای دو تماس پشت‌سرهم
+VOICE_TRIGGER_FIRST_TIMEOUT = _vx_env_num("VOICE_TRIGGER_FIRST_TIMEOUT", 12)    # مهلت هر تماسِ «کلمهٔ اول»
+VOICE_TRIGGER_FIRST_BUDGET = _vx_env_num("VOICE_TRIGGER_FIRST_BUDGET", 36)      # سقف کل بررسی «کلمهٔ اول» (قبلاً تا ۱۸۰ ثانیه)
+
+
+def _vtrig_timeout(dur: int) -> float:
+    """مهلت هر تماس جمینی برای ویسی به طول dur ثانیه: کوتاه برای ویس کوتاه (قبلاً همیشه ۹۰ ثانیه)."""
+    return float(max(20, min(VOICE_HTTP_TIMEOUT, 15 + (dur or 30))))     # هر کاربر حداکثر N ویس در ۳۰ ثانیه
 _VTRIG_EXECUTOR = ThreadPoolExecutor(
-    max_workers=max(1, int(_vx_env_num("VOICE_TRIGGER_WORKERS", 4))), thread_name_prefix="voice-trig",
+    max_workers=max(1, int(_vx_env_num("VOICE_TRIGGER_WORKERS", 12))), thread_name_prefix="voice-trig",
 )
 _VTRIG_NAMES = frozenset(("نخود", "nokhod", "nokhood", "nakhod", "nakhood"))
 
@@ -29099,6 +29112,9 @@ _VTRIG_FIRST_SYSTEM = """You listen to the very beginning of a short voice clip 
 - The bot's name is «نخود» (Nokhod). If the first word sounds like this name, write it exactly as: نخود
 - If there is no clear speech, output exactly: [NONE]"""
 _VX_PROFILE["first"] = (_VTRIG_FIRST_SYSTEM, "First spoken word only.", 256, 0.0)
+_VX_TRIG_EXTRA = ("\n\nBOT NAME: the bot being addressed is called «نخود» (Nokhod). If the very first spoken word "
+                  "sounds like this name (even slightly mis-heard, e.g. نخوت / نوخود / nokhod), write that first word exactly as: نخود")
+_VX_PROFILE["trig"] = (_VX_TRANSCRIBE_SYSTEM + _VX_TRIG_EXTRA, "Transcribe this voice message.", 16384, 0.1)
 
 _VX_LYRICS_SYSTEM = """You listen to a short clip from a social-media video and write down ONLY the lyrics that are SUNG or RAPPED by a recorded song in the background or foreground.
 - IGNORE every spoken voice (a person talking, narrating, laughing, commenting, a voice-over). Never write speech.
@@ -29135,6 +29151,7 @@ def _vtrig_text_msg(msg, text: str, force_voice=None):
 def _vtrig_job(msg, obj):
     t0 = time.time()
     try:
+        dur = int(getattr(obj, "duration", 0) or 0)
         try:
             fi = bot.get_file(obj.file_id)
             audio = bot.download_file(fi.file_path)
@@ -29144,6 +29161,7 @@ def _vtrig_job(msg, obj):
         if not audio or len(audio) > VOICE_MAX_BYTES:
             return
         mime = _vx_mime("voice", obj, getattr(fi, "file_path", ""))
+        t_dl = time.time() - t0
 
         # ریپلای روی پیام خودِ ربات (متن یا ویس): مثل متنِ ریپلای‌شده، نیازی به گفتن «نخود» اول ویس نیست
         to_bot = False
@@ -29152,37 +29170,61 @@ def _vtrig_job(msg, obj):
         except Exception:
             pass
 
+        full = None
+        tmo = _vtrig_timeout(dur)
         if not to_bot:
-            # ۱) فقط ابتدای فایل؛ اگر جمینی از فایلِ بریده‌شده خوشش نیامد، یک‌بار با کل فایل (باز هم فقط «کلمهٔ اول»)
-            head = audio[:VOICE_TRIGGER_PREFIX_BYTES]
-            try:
-                first = _voice_gemini(head, mime, "first")
-            except Exception as e1:
-                if len(audio) <= len(head):
-                    logger.info(f"[VTRIG] بررسی کلمهٔ اول ناموفق: {_err_cause(e1)}")
-                    return
+            if 0 < dur <= VOICE_TRIGGER_ONECALL_SEC:
+                # ویس کوتاه: یک تماس برای رونویسی کامل + تشخیص اسم (به‌جای «کلمهٔ اول» و بعد «کل ویس» که دو تماس پشت‌سرهم بود)
                 try:
-                    first = _voice_gemini(audio, mime, "first")
-                except Exception as e2:
-                    logger.info(f"[VTRIG] بررسی کلمهٔ اول ناموفق: {_err_cause(e2)}")
+                    full = _vx_clean(_voice_gemini(audio, mime, "text", profile="trig",
+                                                   http_timeout=tmo, budget=tmo * 2 + 5), "text")
+                except Exception as e1:
+                    logger.info(f"[VTRIG] رونویسی ویس کوتاه ناموفق: {_err_cause(e1)}")
                     return
-            if not _vtrig_is_name(first):
-                logger.info(f"[VTRIG] کلمهٔ اول «نخود» نیست — نادیده ({time.time() - t0:.1f}s)")
-                return
-            logger.info(f"[VTRIG] کلمهٔ اول «نخود» بود ({time.time() - t0:.1f}s) — تبدیل کل ویس")
+                if not _vtrig_is_name(full):
+                    logger.info(f"[VTRIG] کلمهٔ اول «نخود» نیست — نادیده ({time.time() - t0:.1f}s, dl={t_dl:.1f}s, تک‌تماسی)")
+                    return
+                logger.info(f"[VTRIG] «نخود» بود ({time.time() - t0:.1f}s, dl={t_dl:.1f}s, تک‌تماسی)")
+            else:
+                # ویس بلند: اول فقط ابتدای فایل برای «کلمهٔ اول»، با مهلت کوتاه
+                head = audio[:VOICE_TRIGGER_PREFIX_BYTES]
+                try:
+                    first = _voice_gemini(head, mime, "first", http_timeout=VOICE_TRIGGER_FIRST_TIMEOUT,
+                                          budget=VOICE_TRIGGER_FIRST_BUDGET)
+                except Exception as e1:
+                    if len(audio) <= len(head):
+                        logger.info(f"[VTRIG] بررسی کلمهٔ اول ناموفق: {_err_cause(e1)}")
+                        return
+                    try:
+                        first = _voice_gemini(audio, mime, "first", http_timeout=tmo,
+                                              budget=VOICE_TRIGGER_FIRST_BUDGET)
+                    except Exception as e2:
+                        logger.info(f"[VTRIG] بررسی کلمهٔ اول ناموفق: {_err_cause(e2)}")
+                        return
+                if not _vtrig_is_name(first):
+                    logger.info(f"[VTRIG] کلمهٔ اول «نخود» نیست — نادیده ({time.time() - t0:.1f}s, dl={t_dl:.1f}s)")
+                    return
+                logger.info(f"[VTRIG] کلمهٔ اول «نخود» بود ({time.time() - t0:.1f}s, dl={t_dl:.1f}s) — تبدیل کل ویس")
         else:
             logger.info("[VTRIG] ریپلای روی پیام ربات — بدون شرط «نخود»، تبدیل کل ویس")
 
-        # ۲) «نخود» بود → کل ویس به متن
-        try:
-            bot.send_chat_action(msg.chat.id, "typing")
-        except Exception:
-            pass
-        try:
-            full = _vx_clean(_voice_gemini(audio, mime, "text"), "text")
-        except _VoiceAIError as e:
-            _vx_tip(msg, html.escape(e.user_msg, quote=False), delay=GROUP_CMD_REPLY_AUTO_DELETE_SEC)
-            return
+        # «نخود» بود (یا ریپلای روی ربات) و هنوز رونویسی کامل نداریم → کل ویس به متن
+        if full is None:
+            try:
+                bot.send_chat_action(msg.chat.id, "typing")
+            except Exception:
+                pass
+            try:
+                full = _vx_clean(_voice_gemini(audio, mime, "text", http_timeout=tmo if dur else None,
+                                               budget=(tmo * 2 + 5) if dur else None), "text")
+            except _VoiceAIError as e:
+                _vx_tip(msg, html.escape(e.user_msg, quote=False), delay=GROUP_CMD_REPLY_AUTO_DELETE_SEC)
+                return
+        else:
+            try:
+                bot.send_chat_action(msg.chat.id, "typing")
+            except Exception:
+                pass
         full = (full or "").strip()
         if not full or _VOICE_NO_SPEECH in full[:80]:
             return
@@ -29204,7 +29246,8 @@ def _vtrig_job(msg, obj):
         except Exception:
             force_voice = None
 
-        # ۳) از اینجا دقیقاً مثل پیام متنی (spam/rate-limit/گیت جوین اجباری هم داخل همان هندلر اعمال می‌شود)
+        logger.info(f"[VTRIG] متن آماده شد، تحویل به مسیر پاسخ ({time.time() - t0:.1f}s از شروع)")
+        # از اینجا دقیقاً مثل پیام متنی (spam/rate-limit/گیت جوین اجباری هم داخل همان هندلر اعمال می‌شود)
         handle_group_ai(_vtrig_text_msg(msg, full, force_voice=force_voice))
     except Exception as e:
         logger.warning(f"[VTRIG] job failed: {_err_cause(e)}", exc_info=True)
@@ -29608,6 +29651,7 @@ Output ONE raw JSON object and nothing else: {"query": "<phrase>"}
 Rules:
 - The phrase is English, 2-4 words (hard max 5): the main concrete SUBJECT the user asks about (car or phone model, animal, plant, food, dish, place, city, landmark, building, product, sport, instrument, artwork, historical site, hobby, ...). Use the common English/Latin spelling Pinterest users write («پژو ۲۰۶» -> "Peugeot 206", «آیفون ۱۶» -> "iPhone 16", «برج میلاد» -> "Milad Tower Tehran").
 - Subject only. No verbs, no filler, no traits the user did not ask for, and never the words picture / photo / image / wallpaper / 4k / hd.
+- A number or nickname that is only how someone is addressed or named in the chat (e.g. «امیر ۲۰۷», «علی ۱۲۳», a username, a group handle) is NOT a car/phone/product model just because it looks like one, even if a model with that number exists. Only use it as the subject when the message itself is actually asking about, describing or comparing that product. When the only "subject" you can find is really a person's name/nickname, or a generic word like «آپشن»/option/feature/tool used about something non-visual (a bot, a service, a plan, advice), return {"query": ""} instead of guessing a product.
 - If the question is a followup (this / that / «اینو» / «همون» / «بازی قبلی»), take the subject from the replied-to message or from the recent conversation when given.
 - Sports: for a match, result or fixture question, use the main team, club or stadium as the subject (e.g. "Persepolis FC", "Anfield stadium", "Real Madrid"); empty only if no team/sport can be identified.
 - Return {"query": ""} (empty) when a picture would be pointless, misleading or in bad taste: prices, exchange rates, gold, crypto, stocks; weather; programming, code, math, translation, grammar; greetings and chit-chat; personal advice, feelings, relationships; legal, medical, tax or bureaucratic procedures; politics, elections, wars, crimes, accidents, disasters, deaths or other sad/tragic news; anything about a private individual; sexual or violent content; anything that involves minors in a sensitive context; or when you cannot tell the subject.
@@ -29636,12 +29680,30 @@ def _webpic_latin_fallback(question: str, web_q: str) -> str:
     return ""
 
 
-def _webpic_query(question: str, web_q: str = "", reply_ctx: str = "", hist=None) -> str:
+def _webpic_name_tokens(asker: str) -> set:
+    """توکن‌های «عددی» اسم نمایشی (مثل 207 در «امیر 207») — این‌ها اسم/لقب‌اند، نه مدل ماشین/گوشی."""
+    t = _force_latin_digits(asker or "").lower()
+    return {w for w in re.findall(r"[\w]+", t) if any(c.isdigit() for c in w)}
+
+
+def _webpic_query(question: str, web_q: str = "", reply_ctx: str = "", hist=None, asker: str = "") -> str:
     """عبارت کوتاه انگلیسی برای سرچ پینترست؛ '' = برای این سؤال عکس نمی‌خواهیم (یا نتوانستیم موضوع را بفهمیم)."""
     question = re.sub(r"\s+", " ", question or "").strip()
     if len(question) < 3:
         return ""
     web_q = re.sub(r"\s+", " ", web_q or "").strip()[:120]
+    _asker = re.sub(r"\s+", " ", asker or "").strip()
+    _nm_digits = _webpic_name_tokens(_asker)
+    if _asker and len(_asker) >= 2:
+        # اسم نمایشی پرسنده (که ربات توی جواب صدایش می‌کند) نباید موضوع عکس بشود؛ از همهٔ ورودی‌ها حذفش کن
+        _pat = re.compile(re.escape(_asker), re.I)
+        question, web_q = _pat.sub(" ", question), _pat.sub(" ", web_q)
+        reply_ctx = _pat.sub(" ", reply_ctx or "")
+        if hist:
+            try:
+                hist = [dict(h, content=_pat.sub(" ", str(h.get("content") or ""))) for h in hist]
+            except Exception:
+                pass
     snip = ""
     if reply_ctx:
         m = re.search(r"«(.+?)»", reply_ctx, re.S)
@@ -29665,15 +29727,22 @@ def _webpic_query(question: str, web_q: str = "", reply_ctx: str = "", hist=None
         q = _webpic_latin_fallback(question, web_q)  # مدل در دسترس نبود: فقط اسم‌های لاتین؛ فارسی بدون ترجمه نتیجهٔ بدی می‌دهد
     q = re.sub(r"[^\w\s\-'&.+]", " ", q)
     q = " ".join(q.split()[:5])[:60].strip(" .-")
+    if q and _nm_digits:
+        # عددِ داخل اسم کاربر (امیر 207) فقط وقتی مدل ماشین حساب می‌شود که خودِ پیام کاربر هم آن را آورده باشد
+        _qtoks = {w for w in re.findall(r"[\w]+", _force_latin_digits(q).lower())}
+        _own = _force_latin_digits(question).lower()
+        if any(t in _qtoks and t not in _own for t in _nm_digits):
+            logger.info(f"[WEBPIC] موضوع از روی اسم کاربر ساخته شده بود ({q!r}) ← بدون عکس")
+            q = ""
     if isinstance(d, dict):                         # شکستِ مدل را کش نکن
         _WEBPIC_QCACHE[ck] = q
     return q
 
 
-def _webpic_job(question: str, web_q: str, reply_ctx: str, chat_id, hist=None) -> "dict | None":
+def _webpic_job(question: str, web_q: str, reply_ctx: str, chat_id, hist=None, asker: str = "") -> "dict | None":
     t0 = time.time()
     try:
-        q = _webpic_query(question, web_q, reply_ctx, hist)
+        q = _webpic_query(question, web_q, reply_ctx, hist, asker)
         if not q:
             logger.info(f"[WEBPIC] عکس لازم نیست / موضوع دیدنی نبود | {question[:50]!r} | {time.time() - t0:.1f}s")
             return None
@@ -29695,7 +29764,7 @@ def _webpic_begin(question: str, web_q: str = "", reply_ctx: str = "", hist=None
     if not _PINWEB_ON or ctx is None or ctx.get("job") is not None or ctx.get("taken"):
         return
     try:
-        ctx["job"] = _WEBPIC_POOL.submit(_webpic_job, question, web_q, reply_ctx, ctx.get("chat_id"), hist)
+        ctx["job"] = _WEBPIC_POOL.submit(_webpic_job, question, web_q, reply_ctx, ctx.get("chat_id"), hist, ctx.get("asker") or "")
     except Exception as e:
         logger.warning(f"[WEBPIC] شروع کار ناموفق: {_err_cause(e)}")
 
@@ -39058,12 +39127,22 @@ def _agent_t_fix_code(st: "_AgentState", args: dict) -> str:
         # ── تحویلِ فایلِ اصلاح‌شده
         fixed = code.encode("utf-8")
         caption = "🛠️ نسخهٔ اصلاح‌شدهٔ <code>%s</code>" % html.escape(name)
+        sent = None
         try:
-            bot.send_document(st.msg.chat.id, io.BytesIO(fixed), name, caption=caption)
+            sent = bot.send_document(st.msg.chat.id, io.BytesIO(fixed), name, caption=caption)
         except Exception as e:
             logger.warning(f"[PRO-FIX] send failed: {_err_cause(e)}")
         summary = head or "(توضیحی برای اصلاحات به دست نیامد)"
-        out = ["FILE %s (%d bytes) FIXED" % (name, len(fixed)), summary]
+        # قبلاً اینجا همیشه «FIXED» برمی‌گشت، حتی وقتی send_document واقعاً شکست می‌خورد؛ مدلِ نهایی هم با اعتماد
+        # به همین متن می‌گفت «فایل رو فرستادم» و گاهی خودش یک «[فایل: X.py]» جعلی هم می‌نوشت — بدون اینکه هیچ
+        # فایلی واقعاً به کاربر رسیده باشد. حالا شکستِ ارسال صریح به مدل گفته می‌شود تا صادقانه جواب بدهد.
+        if sent is not None:
+            out = ["FILE %s (%d bytes) FIXED AND SENT" % (name, len(fixed)), summary]
+        else:
+            out = [("FILE %s (%d bytes) FIX SUCCEEDED BUT THE UPLOAD TO TELEGRAM FAILED — no file actually reached "
+                     "the user. Tell them honestly that the fix is ready but sending it failed, ask them to try "
+                     "again in a moment, and never write a filename in brackets (like \"[file: %s]\") for a file "
+                     "that was not sent.") % (name, len(fixed), name), summary]
         if t0.get("ran"):
             out.append("VERIFY rc=%s" % t0.get("rc"))
             if t0.get("out"):
@@ -39277,6 +39356,13 @@ _SONGFULL_NOTE = ("نسخهٔ کامل آهنگ رو نمی‌تونم بفرس�
                   "اینم 👇")
 
 
+# کارتِ شناساییِ «این آهنگ از کیه» با _song_head ساخته می‌شود: «Title» از Artist —
+# بدون ایموجی 🎧 و با «از» به‌جای خط‌فاصله، پس با _MLINK_ANS_RE (کارتِ لینکِ اسپاتیفای) مچ نمی‌شود؛
+# بدون این فالبک، ریپلای «بفرست»/«بفرس» روی همین کارت هیچ عنوانی پیدا نمی‌کرد و به مسیر عادیِ
+# عامل می‌رفت — جایی که پیام کوتاه و بی‌زمینه می‌تواند اشتباهی با گیف/عکسِ نامربوط جواب داده شود.
+_SONGHEAD_ANS_RE = re.compile(r"«([^«»\n]{1,100})»\s*از\s+([^\n(]{1,100})")
+
+
 def _songfull_ctx(reply_msg):
     """(title, artist) از کارتِ آهنگِ ریپلای‌شده؛ نبود → ('', '')."""
     try:
@@ -39286,8 +39372,37 @@ def _songfull_ctx(reply_msg):
         m = _MLINK_ANS_RE.search(t)
         if m:
             return m.group(1).strip(), re.sub(r"\s+", " ", m.group(2)).strip(" \t.،")[:80]
+        m2 = _SONGHEAD_ANS_RE.search(t)
+        if m2:
+            title = m2.group(1).strip()
+            artist = re.sub(r"\s+", " ", m2.group(2)).strip()
+            artist = re.sub(r"\s*باشه\s*$", "", artist).strip(" \t.،")[:80]
+            return title, artist
     except Exception:
         pass
+    return "", ""
+
+
+def _songfull_hist_ctx(hist: list):
+    """وقتی کارتِ آهنگ در پیامِ مستقیماً ریپلای‌شده نبود — مثلاً کاربر به‌جای ریپلای روی خودِ کارت، روی
+    پیامِ دیگری ریپلای کرده یا اصلاً ریپلای نکرده و فقط «بفرست» گفته — همان زنجیرهٔ گفتگویی که برای
+    عامل ساخته شده (hist: چند پیامِ آخرِ گروه + زنجیرهٔ ریپلای، قالبِ role/content) را از جدید به قدیم
+    می‌گردد تا نزدیک‌ترین جوابِ خودِ ربات که کارتِ شناساییِ آهنگ است پیدا شود. (title, artist) یا ('', '')."""
+    try:
+        for h in reversed(hist or []):
+            if h.get("role") != "assistant":
+                continue
+            text = h.get("content") or ""
+            m = _MLINK_ANS_RE.search(text)
+            if m:
+                return m.group(1).strip(), re.sub(r"\s+", " ", m.group(2)).strip(" \t.،")[:80]
+            m2 = _SONGHEAD_ANS_RE.search(text)
+            if m2:
+                artist = re.sub(r"\s+", " ", m2.group(2)).strip()
+                artist = re.sub(r"\s*باشه\s*$", "", artist).strip(" \t.،")[:80]
+                return m2.group(1).strip(), artist
+    except Exception as e:
+        logger.debug(f"[SONGFULL] hist ctx failed: {_err_cause(e)}")
     return "", ""
 
 
@@ -39304,6 +39419,9 @@ def _song_full_gate(msg, reply_msg, question, hist, wait_msg, uid, has_img) -> b
             return False
         title, artist = _songfull_ctx(reply_msg)
         if not title:
+            # کارتِ آهنگ مستقیماً ریپلای نشده بود؛ قبل از تسلیم‌شدن، زنجیرهٔ چند پیامِ اخیر را هم نگاه کن
+            title, artist = _songfull_hist_ctx(hist)
+        if not title:
             if bare:
                 return False                      # «بفرست» خالی بدون کارتِ آهنگ = حرف دیگری است؛ به مسیر عادی برو
             if not _SPOT_SONG_RE.search(q):
@@ -39318,9 +39436,20 @@ def _song_full_gate(msg, reply_msg, question, hist, wait_msg, uid, has_img) -> b
             except Exception as e:
                 logger.warning(f"[SONGFULL] note failed: {_err_cause(e)}")
         st = _AgentState(msg, reply_msg, question, hist, wait_msg, uid, [], None, has_img)
-        _agent_t_send_song(st, {"title": title, "artist": artist})
+        try:
+            _agent_t_send_song(st, {"title": title, "artist": artist})
+        except Exception as e:
+            logger.warning(f"[SONGFULL] send crashed: {_err_cause(e)}")
         logger.info(f"[SONGFULL] {'full' if full else 'bare'} ← کارت {title!r}/{artist!r} handled={st.handled}")
-        return bool(st.handled)
+        if not st.handled:
+            # آهنگ مشخص است ولی ارسال نشد (سرویس‌ها شلوغ/خطا). اگر اینجا False بدهیم پیام به عامل می‌رسد و
+            # کلمه‌ای مثل «بفرس» را اشتباه به عکس (اسب/...) تعبیر می‌کند؛ پس همین‌جا صادقانه جواب می‌دهیم.
+            try:
+                _agent_send_long(st, f"«{title}»" + (f" از {artist}" if artist else "")
+                                 + "\nالان نتونستم فایل آهنگ رو بفرستم (سرویس‌ها شلوغن). چند دقیقه دیگه دوباره بگو «بفرست».")
+            except Exception as e:
+                logger.warning(f"[SONGFULL] fallback reply failed: {_err_cause(e)}")
+        return True
     except Exception as e:
         logger.warning(f"[SONGFULL] gate failed: {_err_cause(e)}")
         return False
@@ -42759,6 +42888,11 @@ def handle_group_ai(msg: types.Message):
         question = _IMG_DEFAULT_PROMPT
     if not question:
         return
+    try:
+        if re.fullmatch(r"\s*بفرس(?:ش|شو)?\s*[.!؟?،]*\s*", _ai_norm_fa(question)):
+            question = "بفرست"          # «بفرس» غلط‌املاییِ «بفرست» است، نه «اسب»
+    except Exception:
+        pass
     if _lr_urls and not has_img:
         try:
             if len(_LR_URL_RE.sub("", question).strip(" \t\n،,:؛.-")) < 2:
@@ -42906,7 +43040,11 @@ def handle_group_ai(msg: types.Message):
         _STATUS_TL.web_cb = lambda: _wait_set(msg.chat.id, wait_msg, _WAIT_TXT_WEB)
         _AI_MODEL_TL.label = ""      # برچسب مدلِ جواب قبلیِ همین ترد نماند
         # عکس پینترست همراه جواب‌های سرچ وب: ctx فقط برای همین جواب ساخته می‌شود (ویس/تحلیل عکس/OCR/خواندن متن: بدون عکس)
-        _WEBPIC_TL.ctx = ({"chat_id": msg.chat.id}
+        try:
+            _asker_nm = (_gm_author(msg)[0] or "").strip()
+        except Exception:
+            _asker_nm = ""
+        _WEBPIC_TL.ctx = ({"chat_id": msg.chat.id, "asker": _asker_nm}
                           if (_PINWEB_ON and not (use_voice or read_text or ocr_mode or has_img)) else None)
         # خواندن لینک‌ها از همین اول (در پس‌زمینه) شروع می‌شود تا هم‌زمان با ساخت حافظهٔ گروه و تشخیص نیت (_uni_route) بگذرد؛
         # قبلاً بعد از هر دو شروع می‌شد و زمان‌ها به هم اضافه می‌شدند.
