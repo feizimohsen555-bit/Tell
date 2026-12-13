@@ -47,7 +47,13 @@ tg_proxy.py — منبع زنده + اسکنر پروکسی MTProto تلگرام
   ۲) «padded intermediate» درست شد: طولِ پیام باید مضرب ۴ بماند (قبلاً با شانس ۷۵٪ خراب می‌شد).
   ۳) secretهای base64 در لیست‌های متنی هم پذیرفته می‌شوند (قبلاً کامل دور ریخته می‌شدند ⇒ کاندیدای کمتر).
   ۴) اولویتِ اسکن بر اساسِ نرخِ زنده‌مانیِ هر منبع است ⇒ لیست‌های تازه‌تر زودتر اسکن می‌شوند.
-  ۵) هر پروکسی که به کاربر داده می‌شود، درست همان لحظه دوباره چک می‌شود.
+  ۵) هر پروکسی که به کاربر داده می‌شود، درست همان لحظه دوباره چک می‌شود (اگر ۳ دقیقه پیش تست شده باشد،
+     دوباره اسکن نمی‌شود ⇒ جواب بی‌درنگ).
+  ۶) کانال‌های تلگرامیِ ایرانیِ پروکسی (@ProxyTelegram و @ProxyMTProto) هم منبعِ پیش‌فرض شدند؛
+     پروکسی‌های آن‌ها را خودِ کاربرهای ایران تست کرده‌اند ⇒ شانسِ وصل شدن از داخل ایران خیلی بیشتر است.
+     منابعِ ایرانی در اولویتِ اسکن و در رتبه‌بندیِ نهایی جلوترند.
+  ۷) اگر PROXY_PROBE_URL تنظیم باشد (پروبِ ایران روی یک سرورِ داخل ایران)، پروکسیِ «تأییدشده از ایران»
+     اول به کاربر داده می‌شود.
 
 .nenv نکتهٔ مهم: اسکن از سرورِ ربات انجام می‌شود. پروکسیِ سالم از دیدِ سرور ممکن است داخل ایران بسته باشد؛
 برای همین مسیرِ «پروب ایران» (PROXY_PROBE_URL) و رأیِ کاربرها در رتبه‌بندی اثر دارد.
@@ -224,6 +230,10 @@ DEFAULT_SOURCES = [
     "https://raw.githubusercontent.com/ALIILAPRO/MTProtoProxy/main/mtproto.txt",
     "https://raw.githubusercontent.com/Argh94/Proxy-List/main/mtproto.txt",
     "https://raw.githubusercontent.com/shablin/mtproto-proxy/main/data/valid_proxy.txt",
+    # ── کانال‌های تلگرامیِ ایرانی: پروکسی‌هایی که خودِ کاربرهای ایران تست کرده‌اند ⇒
+    #    شانسِ وصل شدن از داخل ایران خیلی بیشتر از لیست‌های بین‌المللی است.
+    "https://t.me/s/ProxyTelegram",
+    "https://t.me/s/ProxyMTProto",
 ]
 
 # ── SOCKS5 ───────────────────────────────────────────────────────────────────
@@ -352,7 +362,11 @@ def _src_name(url: str) -> str:
     """نامِ کوتاهِ منبع (برای سنجشِ نرخِ زنده‌مانیِ هر لیست)."""
     try:
         u = url.split("//", 1)[-1]
-        return "/".join(u.split("/")[1:4]) if u.startswith("raw.githubusercontent.com/") else u.split("/")[0]
+        if u.startswith("raw.githubusercontent.com/"):
+            return "/".join(u.split("/")[1:4])
+        if u.startswith("t.me/"):
+            return "/".join(u.split("/")[:3])       # t.me/s/ProxyTelegram
+        return u.split("/")[0]
     except Exception:
         return url[:60]
 
@@ -848,6 +862,8 @@ class ProxyPool:
             self.last_cycle = float(d.get("last_cycle") or 0)
             self.votes = {k: v for k, v in (d.get("votes") or {}).items()
                           if k in self.cands and isinstance(v, dict)}
+            self.src_stats = {str(k): str(v) for k, v in (d.get("src_stats") or {}).items()}
+            self.src_alive = {str(k): int(v) for k, v in (d.get("src_alive") or {}).items()}
             log.info(f"[PROXY] کش بارگذاری شد: {len(self.cands)} کاندیدا، {len(self.alive)} سالم")
         except FileNotFoundError:
             pass
@@ -861,7 +877,7 @@ class ProxyPool:
         self._last_save = now
         with self._lock:
             data = {"cands": self.cands, "alive": self.alive, "last_fetch": self.last_fetch, "last_cycle": self.last_cycle,
-                    "votes": self.votes}
+                    "votes": self.votes, "src_stats": self.src_stats, "src_alive": self.src_alive}
             blob = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
         tmp = self.path + ".tmp"
         try:
@@ -1042,7 +1058,7 @@ class ProxyPool:
                      if c.get("checks", 0) > 0 and k not in self.alive
                      and now - c.get("last_check", 0) > min(6 * 3600, 1200 * (2 ** min(c.get("fails", 0), 5)))]
         # منبعی که امروز پروکسیِ سالم داده، اولویت دارد ⇒ کاندیداهای تازه‌اش جلوتر
-        fresh.sort(key=lambda k: -self.src_alive.get((self.cands.get(k) or {}).get("src", ""), 0))
+        fresh.sort(key=lambda k: -self._src_score((self.cands.get(k) or {}).get("src", "")))
         random.shuffle(fresh)
         random.shuffle(retry)
         socks = [k for k in fresh if (self.cands.get(k) or {}).get("kind") == "socks5"]
@@ -1156,7 +1172,8 @@ class ProxyPool:
         c = self.cands.get(key) or {}
         iran = 1 if (a.get("iran_ok") and now - float(a.get("iran_ts") or 0) < IRAN_TTL_SEC) else 0
         ok, bad = self._votes_get(key, now)
-        return (-iran, -(ok - 2 * bad), -a["level"], self._mode_rank(key),
+        src_boost = 1 if str(c.get("src") or "").startswith("t.me/") else 0
+        return (-iran, -(ok - 2 * bad), -a["level"], -src_boost, self._mode_rank(key),
                 -min(int(c.get("streak", 0)), 8), random.random())
 
     @staticmethod
@@ -1199,6 +1216,16 @@ class ProxyPool:
                     a["iran_ts"] = now
                     a["iran_ok"] = int(lv) >= PROBE_MIN_LEVEL
         return answered
+
+    def _src_score(self, src: str) -> float:
+        """امتیازِ منبع: کانال‌های ایرانی (پروکسیِ تست‌شده از داخل ایران) اولویتِ بالاتری دارند."""
+        try:
+            n = float(self.src_alive.get(src, 0))
+        except Exception:
+            n = 0.0
+        if src.startswith("t.me/"):
+            return n * 3 + 6
+        return n
 
     def _mode_rank(self, key: str) -> int:
         c = self.cands.get(key)
@@ -1269,7 +1296,13 @@ class ProxyPool:
                                    key=lambda k: self._rank_key(k, now2))
             picks = picks[: max(count * 2, 6)]
             good: list[str] = []
-            if picks:
+            now0 = time.time()
+            fresh_picks = [k for k in picks
+                           if k in self.alive and now0 - self.alive[k].get("ts", 0) < 180]
+            if len(fresh_picks) >= count:
+                # همین چند دقیقه پیش تست شده‌اند ⇒ دوباره اسکن نمی‌کنیم (جواب بی‌درنگ)
+                good = fresh_picks
+            elif picks:
                 _c, _f = self._scan_keys(picks, budget=min(10.0, max(3.0, t_end - time.monotonic())),
                                          workers=min(16, len(picks)), stop_after=count, timeout=min(6.0, SCAN_TIMEOUT),
                                          stop_level=want_lv)

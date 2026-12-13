@@ -1305,7 +1305,7 @@ def _fam_web_candidates(query: str, titles: list, artists: list, deadline: float
             # سایت پشتِ Cloudflare است ⇒ از راهِ خواننده می‌خوانیم
             left = deadline - time.monotonic()
             if left > 6:
-                txt = _fam_reader_get(u, timeout=min(12.0, max(5.0, left)))
+                txt = _fam_reader_get(u, timeout=min(10.0, max(5.0, left)))
                 if txt:
                     html = txt
                     medias = [{"url": _fam_clean_url(x), "ctx": "", "own": False}
@@ -1610,7 +1610,7 @@ def _fam_collect(site_list, queries, deadline, allow_variant, titles, artists, m
                                     allow_variant)] = wq
             try:
                 # سایت‌های کُند نباید کلِ جستجو را معطل کنند
-                for f in as_completed(list(futs.keys()), timeout=9):
+                for f in as_completed(list(futs.keys()), timeout=7):
                     try:
                         out.extend(f.result() or [])
                     except Exception as e:
@@ -1620,7 +1620,7 @@ def _fam_collect(site_list, queries, deadline, allow_variant, titles, artists, m
             # اگر سایت‌ها جوابِ قاطع دادند ⇒ منتظرِ نتیجهٔ وب نمی‌مانیم
             if wfuts and not (out and out[0]["score"] >= 0.9):
                 try:
-                    for f in as_completed(list(wfuts.keys()), timeout=12):
+                    for f in as_completed(list(wfuts.keys()), timeout=10):
                         try:
                             out.extend(f.result() or [])
                         except Exception as e:
@@ -24950,7 +24950,7 @@ def _msg_to_html(msg: types.Message) -> str:
 # ردیف‌های نسخهٔ آماده در همان جدول help_buttons با src=1 ذخیره می‌شوند و مثل بقیه قابل‌ویرایش‌اند.
 HELP_SRC_KEY = "help_source"          # مقدار: custom (پیش‌فرض) | builtin
 HELP_BUILTIN_PER_ROW = 2
-HELP_BUILTIN_REV = "5"               # با هر تغییر در متن/عنوان نسخهٔ آماده این عدد را بالا ببر تا موقع روشن‌شدن ربات دوباره ساخته شود
+HELP_BUILTIN_REV = "6"               # با هر تغییر در متن/عنوان نسخهٔ آماده این عدد را بالا ببر تا موقع روشن‌شدن ربات دوباره ساخته شود
 
 def _HS(title, body):
     return {"title": title, "body": body.strip(), "children": None}
@@ -25460,7 +25460,8 @@ _HELP_BUILTIN.append(_HF("🎵 موسیقی", """
 آهنگ‌یابی و متن و لینک و ارسال آهنگ
 یکی از بخش‌های زیر رو بزن تا ببینی چطوره
 
-<i>اسم خواننده و آهنگ و متن رو هیچ‌وقت حدسی یا از حافظه نمی‌گم، فقط از منبع واقعی</i>
+<i>اسم خواننده و آهنگ و متن رو هیچ‌وقت حدسی یا از حافظه نمی‌گم، فقط از منبع واقعی
+ارسالِ فایلِ کاملِ آهنگ هم با سرچ در سایت‌های موزیک و سرچِ وب انجام می‌شه</i>
 """, [
     _HS("🔍 آهنگ‌یاب", """
 <b>🔍 آهنگ‌یاب</b>
@@ -25526,19 +25527,21 @@ _HELP_BUILTIN.append(_HF("🎵 موسیقی", """
     _HS("📤 ارسال آهنگ", """
 <b>📤 ارسال آهنگ</b>
 
-آهنگ رو پیدا می‌کنم و پیش‌نمایشش رو می‌فرستم
+آهنگ رو پیدا می‌کنم و خودِ فایلش رو می‌فرستم
 
 <b>چطور استفاده کنم؟</b>
-اسم آهنگ رو بگو یا یه بیت ازش رو بنویس
-پیش‌نمایش رسمی ۳۰ ثانیه‌ای رو با لینک اسپاتیفای و اپل موزیک می‌فرستم
+اسم آهنگ و خواننده رو بنویس (بهتره فارسی باشه)
+یا یه بیت از آهنگ رو بنویس
 
 <b>مثال</b>
-<code>نخود آهنگ فلان رو بفرست</code>
+<code>نخود آهنگ نگاه محسن یگانه رو بفرست</code>
 <code>نخود آهنگی که میگه فلان بیت رو بفرست</code>
 
 <b>خوبه بدونی</b>
-<blockquote>آهنگ کامل نمی‌فرستم
-اگه از پیدا شدنش مطمئن نباشم، فایلی نمی‌فرستم و صادقانه می‌گم</blockquote>
+<blockquote>اول توی سایت‌های موزیک فارسی (موزیکدل، رز موزیک، آپ موزیک، آپارات موزیک، سویل موزیک، ۳۶۵ موزیک و …)
+سرچ می‌کنم؛ اگر اونجا نبود یه سرچِ عمومیِ وب می‌زنم و از صفحهٔ اول و دومِ نتیجه فایل رو برمی‌دارم.
+اگه همه‌جا نبود، پیش‌نمایش رسمی ۳۰ ثانیه‌ای رو با لینک اسپاتیفای و اپل‌موزیک می‌فرستم.
+فایلِ کامل فقط وقتی می‌فرستم که اسمِ آهنگ و خواننده درست باشه؛ وگرنه صادقانه می‌گم پیدا نشد</blockquote>
 """),
 ]))
 
@@ -37244,7 +37247,7 @@ _FULLSONG_MAX_BYTES = _env_int_simple("FULL_SONG_MAX_MB", 45, 5, 49) * 1024 * 10
 _FULLSONG_DL_MAX_BYTES = _env_int_simple("FULL_SONG_DL_MAX_MB", 100, 10, 400) * 1024 * 1024
 _FULLSONG_MAX_SEC = _env_int_simple("FULL_SONG_MAX_MIN", 12, 1, 30) * 60
 _FULLSONG_MIN_SCORE = 0.7
-_FULLSONG_BUDGET_SEC = 110
+_FULLSONG_BUDGET_SEC = 85
 _FULLSONG_SEM = threading.Semaphore(2)
 # سایت‌های موزیک فارسی (ماژول fa_music.py)
 _FAMUSIC_ON = os.environ.get("FA_MUSIC", "1").strip().lower() not in ("0", "false", "off", "no")
@@ -37644,14 +37647,36 @@ def _agent_t_send_song(st: "_AgentState", args: dict) -> str:
             _agent_t_finish(st, {"text": head + "\nبرای همین فایلی نفرستادم؛ اگه درسته بگو تا بفرستم."})
             return "done"
         _wait_set(st.msg.chat.id, st.wait_msg, "دارم آهنگش رو می‌فرستم…")
-        hit = picked_hit or _songsend_itunes_pick(title, artist)
-        links = ""
+        # ── سرعت: پیدا کردنِ نسخهٔ کامل، پیش‌نمایشِ اپل و لینک‌ها هم‌زمان انجام می‌شن
+        _names = [(title, artist)]
+        _full = None
+        _hit = picked_hit
+        _links = ""
+        _ex = ThreadPoolExecutor(max_workers=3)
         try:
-            _la = _music_link_request("لینک apple music spotify soundcloud رو بده", head, st.uid, None)
-            if _la and "http" in _la:
-                links = _la.strip()
-        except Exception as e:
-            logger.warning(f"[SONG-SEND] links failed: {_err_cause(e)}")
+            f_it = None if picked_hit else _ex.submit(_songsend_itunes_pick, title, artist)
+            f_full = _ex.submit(_fullsong_fetch, _names) if _FULLSONG_ON else None
+            f_lnk = _ex.submit(_music_link_request, "لینک apple music spotify soundcloud رو بده", head, st.uid, None)
+            if f_it is not None:
+                try:
+                    _hit = f_it.result()
+                except Exception as e:
+                    logger.warning(f"[SONG-SEND] itunes failed: {_err_cause(e)}")
+            try:
+                _la = f_lnk.result()
+                if _la and "http" in _la:
+                    _links = _la.strip()
+            except Exception as e:
+                logger.warning(f"[SONG-SEND] links failed: {_err_cause(e)}")
+            if f_full is not None:
+                try:
+                    _full = f_full.result()
+                except Exception as e:
+                    logger.warning(f"[SONG-SEND] full failed: {_err_cause(e)}")
+        finally:
+            _ex.shutdown(wait=False)
+        hit = _hit
+        links = _links
         kb = None
         if links:                                               # لینک‌ها دکمهٔ شیشه‌ای زیر آهنگ می‌شوند، نه متن خام توی کپشن
             try:
@@ -37662,14 +37687,7 @@ def _agent_t_send_song(st: "_AgentState", args: dict) -> str:
         sent = None
         if _FULLSONG_ON:                                        # اول نسخهٔ کامل از منابع مجاز
             _wait_set(st.msg.chat.id, st.wait_msg, "دارم نسخهٔ کامل آهنگ رو پیدا می‌کنم…")
-            _names = [(title, artist)]
-            if hit and hit.get("trackName"):
-                _names.append((str(hit.get("trackName")), str(hit.get("artistName") or "")))
-            try:
-                full = _fullsong_fetch(_names)
-            except Exception as e:
-                logger.warning(f"[SONG-SEND] full failed: {_err_cause(e)}")
-                full = None
+            full = _full
             if full:
                 _wait_set(st.msg.chat.id, st.wait_msg, "دارم آهنگ رو می‌فرستم…")
                 cap = (html.escape(head, quote=False)
