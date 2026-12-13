@@ -34,9 +34,23 @@ tg_proxy.py — منبع زنده + اسکنر پروکسی MTProto تلگرام
   PROXY_PROBE_URL=...        (اختیاری، مؤثرترین راه) آدرس iran_probe.py که روی یک ماشین «داخل ایران» اجرا می‌شود و پروکسی‌ها را از دید ایران چک می‌کند
   PROXY_PROBE_TOKEN=...      توکن مشترک با iran_probe.py
   PROXY_PROBE_TIMEOUT=25     مهلت هر تماس با پروب (ثانیه)
+  PROXY_SOCKS5=1             خاموش/روشنِ اسکنِ SOCKS5 (پیش‌فرض روشن)
 
 بازخورد کاربرها: زیر هر پروکسی دکمهٔ ✅ (وصل شد) و ❌ (وصل نشد) هست. رأی‌ها ذخیره می‌شود؛ پروکسیِ تأییدشده جلوتر می‌آید و پروکسیِ
 گزارش‌شده چند ساعت کنار می‌رود. این تنها سیگنالِ واقعیِ «از داخل ایران وصل می‌شود؟» است وقتی پروب نداریم.
+
+نسخهٔ ۲ — چه چیزی درست شد:
+  ۱) SOCKS5 هم اضافه شد: MTProxyهای عمومی را تلگرام و ISPها زیاد می‌سوزانند، ولی SOCKS5 را خودِ تلگرام پشتیبانی
+     می‌کند و کمتر بلوک می‌شود. اسکنش واقعی است: تونل SOCKS5 باز می‌شود، بعد همان ClientHello‌ای که تلگرام روی
+     «secure transport» می‌فرستد به دیتاسنتر فرستاده می‌شود و جوابِ TLS دیتاسنتر ⇒ یعنی تلگرام از این تونل کار می‌کند.
+     در پاسخ، MTProxy و SOCKS5 قاطی داده می‌شوند تا اگر یکی از دو راه بسته باشد، آنِ دیگری کار کند.
+  ۲) «padded intermediate» درست شد: طولِ پیام باید مضرب ۴ بماند (قبلاً با شانس ۷۵٪ خراب می‌شد).
+  ۳) secretهای base64 در لیست‌های متنی هم پذیرفته می‌شوند (قبلاً کامل دور ریخته می‌شدند ⇒ کاندیدای کمتر).
+  ۴) اولویتِ اسکن بر اساسِ نرخِ زنده‌مانیِ هر منبع است ⇒ لیست‌های تازه‌تر زودتر اسکن می‌شوند.
+  ۵) هر پروکسی که به کاربر داده می‌شود، درست همان لحظه دوباره چک می‌شود.
+
+.nenv نکتهٔ مهم: اسکن از سرورِ ربات انجام می‌شود. پروکسیِ سالم از دیدِ سرور ممکن است داخل ایران بسته باشد؛
+برای همین مسیرِ «پروب ایران» (PROXY_PROBE_URL) و رأیِ کاربرها در رتبه‌بندی اثر دارد.
 """
 from __future__ import annotations
 
@@ -212,6 +226,21 @@ DEFAULT_SOURCES = [
     "https://raw.githubusercontent.com/shablin/mtproto-proxy/main/data/valid_proxy.txt",
 ]
 
+# ── SOCKS5 ───────────────────────────────────────────────────────────────────
+# MTProxyهای عمومی را تلگرام/ISPها زیاد می‌سوزانند؛ SOCKS5 را خودِ تلگرام پشتیبانی می‌کند و
+# کمتر بلوک می‌شود. پس کنار MTProxy، چند لیست SOCKS5 هم اسکن می‌شوند (با هندشیکِ واقعی تا دیتاسنتر).
+SOCKS_ENABLED = _env_bool("PROXY_SOCKS5", True)
+SOCKS_SOURCES = [
+    "https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/socks5.txt",
+    "https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/socks5.txt",
+    "https://raw.githubusercontent.com/ShiftyTR/Proxy-List/master/socks5.txt",
+    "https://raw.githubusercontent.com/mmpx12/proxy-list/master/socks5.txt",
+    "https://raw.githubusercontent.com/roosterkid/openproxylist/main/SOCKS5_RAW.txt",
+]
+SOCKS_DC_IPS = ["149.154.167.51", "149.154.175.50", "149.154.167.91", "91.108.56.130", "91.108.4.204"]
+SOCKS_MAX_SCAN = int(_env_num("PROXY_SOCKS_MAX_SCAN", 500, 50, 5000))
+SOCKS_FETCH_GAP = 10 * 60
+
 # پورت‌های سرویس‌های معروف که نباید به‌خاطر یک لیست خارجی بهشان وصل شویم
 _BLOCKED_PORTS = frozenset({22, 23, 25, 53, 110, 135, 139, 143, 445, 465, 587, 993, 995,
                             1433, 3306, 3389, 5432, 6379, 9200, 11211, 27017})
@@ -243,6 +272,11 @@ _LINK_RE = re.compile(r"(?:tg://proxy|https?://(?:t|telegram)\.me/proxy)\?[^\s\"
 _HOSTPORT_RE = re.compile(
     r"(?<![\w.\-])((?:\d{1,3}\.){3}\d{1,3}|[a-z0-9](?:[a-z0-9\-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9\-]*[a-z0-9])?)+)"
     r":(\d{2,5})[:|,\s]+(?:mtproto[:|,\s]+)?([0-9a-fA-F]{32,})(?![0-9a-zA-Z])", re.I)
+# لیست‌های متنیِ ساده secret را به‌صورت base64 هم می‌دهند (که قبلاً کامل دور ریخته می‌شد)
+_HOSTPORT_B64_RE = re.compile(
+    r"(?<![\w.\-])((?:\d{1,3}\.){3}\d{1,3}|[a-z0-9](?:[a-z0-9\-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9\-]*[a-z0-9])?)+)"
+    r":(\d{2,5})[:|,\s]+(?:mtproto[:|,\s]+)?"
+    r"((?=[A-Za-z0-9+/=_-]{24,}[A-Z+/=_-])[A-Za-z0-9+/=_-]{24,})(?![0-9a-zA-Z])")
 _HOST_OK_RE = re.compile(r"^(?=.{1,253}$)[a-z0-9](?:[a-z0-9\-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9\-]{0,61}[a-z0-9])?)*$")
 
 
@@ -253,8 +287,11 @@ def _norm_secret(s: str) -> str | None:
     if re.fullmatch(r"[0-9a-fA-F]{32,}", s) and len(s) % 2 == 0:
         return s.lower()
     try:
-        raw = base64.urlsafe_b64decode(s + "=" * (-len(s) % 4))
-        return raw.hex() if len(raw) >= 16 else None
+        t = s.replace("+", "-").replace("/", "_")     # base64 استاندارد هم پذیرفته شود
+        raw = base64.urlsafe_b64decode(t + "=" * (-len(t) % 4))
+        if len(raw) < 16:
+            return None
+        return raw.hex()
     except (binascii.Error, ValueError):
         return None
 
@@ -297,20 +334,36 @@ def _min_level() -> int:
     return min(MIN_LEVEL, LV_FULL if HAS_CRYPTO else LV_TLS)
 
 
-def _key(server: str, port: int, secret: str) -> str:
+def _src_name(url: str) -> str:
+    """نامِ کوتاهِ منبع (برای سنجشِ نرخِ زنده‌مانیِ هر لیست)."""
+    try:
+        u = url.split("//", 1)[-1]
+        return "/".join(u.split("/")[1:4]) if u.startswith("raw.githubusercontent.com/") else u.split("/")[0]
+    except Exception:
+        return url[:60]
+
+
+def _key(server: str, port: int, secret: str, kind: str = "mtproto") -> str:
+    if kind == "socks5":
+        return f"socks5|{server}:{port}"
     return f"{server}:{port}:{secret}"
 
 
-def _add(out: dict, server, port, secret) -> None:
+def _add(out: dict, server, port, secret, kind: str = "mtproto") -> None:
     host = _valid_host(str(server or ""))
     try:
         p = int(str(port).strip())
     except (TypeError, ValueError):
         return
-    sec = _norm_secret(str(secret or ""))
-    if not host or not (1 <= p <= 65535) or p in _BLOCKED_PORTS or not sec or secret_info(sec) is None:
+    if not host or not (1 <= p <= 65535) or p in _BLOCKED_PORTS:
         return
-    out[_key(host, p, sec)] = {"server": host, "port": p, "secret": sec}
+    if kind == "socks5":
+        out[_key(host, p, "", kind)] = {"server": host, "port": p, "secret": "", "kind": "socks5"}
+        return
+    sec = _norm_secret(str(secret or ""))
+    if not sec or secret_info(sec) is None:
+        return
+    out[_key(host, p, sec, kind)] = {"server": host, "port": p, "secret": sec, "kind": "mtproto"}
 
 
 def _walk_json(node, out: dict, depth: int = 0) -> None:
@@ -346,11 +399,48 @@ def parse_text(text: str) -> list[dict]:
         _add(out, (q.get("server") or [""])[0], (q.get("port") or [""])[0], (q.get("secret") or [""])[0])
     for m in _HOSTPORT_RE.finditer(t):
         _add(out, m.group(1), m.group(2), m.group(3))
+    for m in _HOSTPORT_B64_RE.finditer(t):
+        _add(out, m.group(1), m.group(2), m.group(3))
+    return list(out.values())
+
+
+def parse_socks_text(text: str) -> list[dict]:
+    """لیست socks5 (ip:port یا socks5://ip:port) → [{server, port, secret:"", kind:"socks5"}]."""
+    out: dict = {}
+    if not text:
+        return []
+    for raw in re.split(r"[\s,;]+", text):
+        raw = (raw or "").strip()
+        if not raw:
+            continue
+        if raw.lower().startswith("socks5://"):
+            raw = raw[8:]
+        elif raw.lower().startswith("socks4://"):
+            continue
+        m = re.fullmatch(r"((?:\d{1,3}\.){3}\d{1,3}|[A-Za-z0-9.\-]+):(\d{1,5})", raw)
+        if not m:
+            continue
+        host = m.group(1).lower().rstrip(".")
+        try:
+            port = int(m.group(2))
+        except ValueError:
+            continue
+        if not (1 <= port <= 65535) or port in _BLOCKED_PORTS:
+            continue
+        h = _valid_host(host)
+        if not h:
+            continue
+        out[f"{h}:{port}"] = {"server": h, "port": port, "secret": "", "kind": "socks5"}
     return list(out.values())
 
 
 def tme_link(item: dict) -> str:
     return f"https://t.me/proxy?server={item['server']}&port={item['port']}&secret={item['secret']}"
+
+
+def socks_link(item: dict) -> str:
+    """لینک SOCKS5 (تلگرام: Settings → Advanced → Proxy → SOCKS5)."""
+    return f"socks5://{item['server']}:{item['port']}"
 
 
 # ----------------------------------------------------------------------------- اسکن یک پروکسی
@@ -502,7 +592,9 @@ def _req_pq_frame(padded: bool):
     msg_id = (int(time.time()) << 32) | (random.getrandbits(20) << 2)
     payload = b"\x00" * 8 + struct.pack("<Q", msg_id) + struct.pack("<I", len(body)) + body
     if padded:
-        payload += os.urandom(random.randint(0, 3))
+        pad = (-len(payload)) % 4               # «padded intermediate»: طول باید مضرب ۴ بماند
+        if pad:
+            payload += os.urandom(pad)
     return struct.pack("<I", len(payload)) + payload, nonce
 
 
@@ -599,6 +691,81 @@ def check_proxy(server: str, port: int, secret_hex: str, timeout: float = SCAN_T
     return level, ms
 
 
+def check_socks5(server: str, port: int, timeout: float = SCAN_TIMEOUT):
+    """SOCKS5 → دیتاسنتر تلگرام: (level, ms) یا None.
+
+    سطح ۳ = تونل باز شد و TLS تا دیتاسنتر جواب داد ⇒ تلگرام می‌تواند از این پروکسی وصل شود."""
+    if port in _BLOCKED_PORTS:
+        return None
+    r = _resolve_public(server, port)
+    if r is None:
+        return None
+    fam, ip = r
+    t_all = time.monotonic()
+    deadline = t_all + timeout
+    try:
+        s = socket.socket(fam, socket.SOCK_STREAM)
+        s.settimeout(min(5.0, timeout))
+        t0 = time.monotonic()
+        s.connect((ip, port))
+    except OSError:
+        try:
+            s.close()
+        except Exception:
+            pass
+        return None
+    try:
+        s.settimeout(max(0.5, deadline - time.monotonic()))
+        s.sendall(b"\x05\x01\x00")                       # greeting: فقط «بدون احراز هویت»
+        rep = s.recv(2)
+        if len(rep) < 2 or rep[0] != 0x05 or rep[1] != 0x00:
+            return None                                     # یا روشِ احراز هویتِ دیگری می‌خواهد
+        for dc in SOCKS_DC_IPS:
+            if time.monotonic() > deadline - 2:
+                break
+            try:
+                s.sendall(b"\x05\x01\x00\x01" + socket.inet_aton(dc) + struct.pack(">H", 443))
+                rep = s.recv(10)
+                if len(rep) < 2 or rep[1] != 0x00:
+                    continue
+                # از این لحظه تونل باز است؛ حالا همان ClientHello‌ای را می‌فرستیم که تلگرام
+                # روی «secure transport» می‌فرستد. اگر دیتاسنتر جوابِ TLS داد ⇒ تونل سالم است.
+                hello, _cr = _tls_client_hello(b"\x00" * 16, "www.telegram.org")
+                s.sendall(hello)
+                b0 = s.recv(1)
+                if b0 and b0[0] == 0x16:
+                    return LV_FULL, int((time.monotonic() - t0) * 1000)
+                # جوابِ نامعتبر ⇒ این تونل به دیتاسنتر نمی‌رسد
+                raise ConnectionError("dc-not-tls")
+            except Exception:
+                try:
+                    s.close()
+                except Exception:
+                    pass
+                try:
+                    s = socket.socket(fam, socket.SOCK_STREAM)
+                    s.settimeout(min(5.0, timeout))
+                    s.connect((ip, port))
+                    s.settimeout(max(0.5, deadline - time.monotonic()))
+                    s.sendall(b"\x05\x01\x00")
+                    rep = s.recv(2)
+                    if len(rep) < 2 or rep[1] != 0x00:
+                        return None
+                except Exception:
+                    return None
+        return None
+    except (OSError, ConnectionError, ValueError, socket.timeout):
+        return None
+    except Exception as e:  # pragma: no cover
+        log.debug(f"[PROXY] socks probe error {type(e).__name__}: {e}")
+        return None
+    finally:
+        try:
+            s.close()
+        except Exception:
+            pass
+
+
 # ----------------------------------------------------------------------------- دریافت منبع‌ها
 def _http_text(url: str, timeout: float = 14.0, max_bytes: int = 6_000_000) -> str:
     with requests.get(url, headers={"User-Agent": _UA, "Accept": "*/*"}, timeout=timeout, stream=True) as r:
@@ -641,6 +808,7 @@ class ProxyPool:
         self.last_fetch = 0.0
         self.last_cycle = 0.0
         self.src_stats: dict[str, str] = {}
+        self.src_alive: dict[str, int] = {}      # src → تعداد پروکسیِ سالمِ همین منبع
         self.votes: dict[str, dict] = {}              # key → {"ok": n, "bad": n, "ts": آخرین رأی}
         self._voters: dict[str, dict] = {}            # key → {uid: True/False} (فقط حافظه؛ یک نفر یک رأی)
         self._sid: dict[str, str] = {}                # شناسهٔ کوتاه دکمه → key
@@ -655,7 +823,12 @@ class ProxyPool:
         try:
             with open(self.path, "r", encoding="utf-8") as f:
                 d = json.load(f)
-            self.cands = {k: v for k, v in (d.get("cands") or {}).items() if isinstance(v, dict) and "server" in v}
+            self.cands = {}
+            for k, v in (d.get("cands") or {}).items():
+                if not isinstance(v, dict) or "server" not in v:
+                    continue
+                v.setdefault("kind", "socks5" if k.startswith("socks5|") else "mtproto")
+                self.cands[k] = v
             self.alive = {k: v for k, v in (d.get("alive") or {}).items() if k in self.cands}
             self.last_fetch = float(d.get("last_fetch") or 0)
             self.last_cycle = float(d.get("last_cycle") or 0)
@@ -707,6 +880,23 @@ class ProxyPool:
             with ThreadPoolExecutor(max_workers=min(6, max(1, len(srcs)))) as ex:
                 list(ex.map(one, srcs))
             now = time.time()
+            # ── منابعِ SOCKS5
+            socks_srcs = list(SOCKS_SOURCES) if SOCKS_ENABLED else []
+            s_results: dict[str, list[dict]] = {}
+            s_stats: dict[str, str] = {}
+
+            def one_socks(u: str):
+                try:
+                    items = parse_socks_text(_http_text(u))
+                    s_results[u] = items
+                    s_stats[u] = f"ok {len(items)}"
+                except Exception as e:
+                    s_stats[u] = f"err {type(e).__name__}: {str(e)[:60]}"
+
+            if socks_srcs:
+                with ThreadPoolExecutor(max_workers=min(5, len(socks_srcs))) as ex:
+                    list(ex.map(one_socks, socks_srcs))
+                stats.update(s_stats)
             new = 0
             with self._lock:
                 self.src_stats = stats
@@ -715,8 +905,18 @@ class ProxyPool:
                         k = _key(it["server"], it["port"], it["secret"])
                         c = self.cands.get(k)
                         if c is None:
-                            self.cands[k] = {**it, "src": u.split("/")[2] if "//" in u else u, "seen": now,
-                                             "last": now, "checks": 0, "fails": 0, "last_check": 0}
+                            self.cands[k] = {**it, "kind": "mtproto", "src": _src_name(u),
+                                             "seen": now, "last": now, "checks": 0, "fails": 0, "last_check": 0}
+                            new += 1
+                        else:
+                            c["last"] = now
+                for u, items in s_results.items():
+                    for it in items:
+                        k = _key(it["server"], it["port"], "", "socks5")
+                        c = self.cands.get(k)
+                        if c is None:
+                            self.cands[k] = {**it, "kind": "socks5", "src": _src_name(u),
+                                             "seen": now, "last": now, "checks": 0, "fails": 0, "last_check": 0}
                             new += 1
                         else:
                             c["last"] = now
@@ -749,7 +949,11 @@ class ProxyPool:
             if not c:
                 return 0
             server, port, secret = c["server"], c["port"], c["secret"]
-        res = check_proxy(server, port, secret, timeout or SCAN_TIMEOUT)
+        kind = c.get("kind", "mtproto")
+        if kind == "socks5":
+            res = check_socks5(server, port, max(timeout or SCAN_TIMEOUT, 12))
+        else:
+            res = check_proxy(server, port, secret, timeout or SCAN_TIMEOUT)
         now = time.time()
         with self._lock:
             c = self.cands.get(key)
@@ -764,6 +968,12 @@ class ProxyPool:
                     c["streak"] = 0
             if res:
                 self.alive[key] = {"level": res[0], "ms": res[1], "ts": now}
+                try:
+                    src = c.get("src") or ""
+                    if src:
+                        self.src_alive[src] = self.src_alive.get(src, 0) + 1
+                except Exception:
+                    pass
                 return res[0]
             self.alive.pop(key, None)
             return 0
@@ -817,9 +1027,17 @@ class ProxyPool:
             retry = [k for k, c in self.cands.items()
                      if c.get("checks", 0) > 0 and k not in self.alive
                      and now - c.get("last_check", 0) > min(6 * 3600, 1200 * (2 ** min(c.get("fails", 0), 5)))]
+        # منبعی که امروز پروکسیِ سالم داده، اولویت دارد ⇒ کاندیداهای تازه‌اش جلوتر
+        fresh.sort(key=lambda k: -self.src_alive.get((self.cands.get(k) or {}).get("src", ""), 0))
         random.shuffle(fresh)
         random.shuffle(retry)
-        return (recheck[:150] + fresh + retry)[:max_items]
+        socks = [k for k in fresh if (self.cands.get(k) or {}).get("kind") == "socks5"]
+        mtp = [k for k in fresh if (self.cands.get(k) or {}).get("kind") != "socks5"]
+        # سهمِ SOCKS جدا نگه داشته می‌شود (اسکنش گران‌تر است) و MTProxy هم جای خودش را دارد
+        n_socks = max(20, int(max_items * 0.4))
+        n_mtp = max(20, int(max_items * 0.55))
+        out = recheck[:150] + mtp[:n_mtp] + socks[:n_socks]
+        return (out + retry)[:max_items]
 
     def background_cycle(self) -> None:
         """کار زمان‌بند: منبع‌ها را بگیر، کاندیداها را اسکن کن، کش را ذخیره کن."""
@@ -970,7 +1188,11 @@ class ProxyPool:
 
     def _mode_rank(self, key: str) -> int:
         c = self.cands.get(key)
-        return _MODE_RANK.get((secret_info(c["secret"]) or ("?",))[0], 3) if c else 3
+        if not c:
+            return 3
+        if c.get("kind") == "socks5":
+            return 1                     # SOCKS5 معمولاً کمتر بلوک می‌شود ⇒ بعد از FakeTLS
+        return _MODE_RANK.get((secret_info(c["secret"]) or ("?",))[0], 3)
 
     def _item(self, key: str) -> dict:
         c, a = self.cands[key], self.alive[key]
@@ -978,8 +1200,10 @@ class ProxyPool:
         ok, bad = self._votes_get(key, now)
         sid = self.short_id(key)
         self._sid[sid] = key
+        kind = c.get("kind", "mtproto")
         return {"server": c["server"], "port": c["port"], "secret": c["secret"], "level": a["level"], "ms": a["ms"],
-                "mode": (secret_info(c["secret"]) or ("?",))[0], "key": key, "sid": sid,
+                "kind": kind, "mode": (secret_info(c["secret"]) or ("?",))[0] if kind != "socks5" else "socks5",
+                "key": key, "sid": sid,
                 "ok_votes": ok, "bad_votes": bad,
                 "iran": bool(a.get("iran_ok") and now - float(a.get("iran_ts") or 0) < IRAN_TTL_SEC)}
 
@@ -1008,7 +1232,19 @@ class ProxyPool:
                                  if k in self.cands and now - a["ts"] <= ALIVE_TTL_SEC and a["level"] >= min_lv
                                  and not self._banned(k, now)),
                                 key=lambda k: self._rank_key(k, now))
-                fresh_first = [k for k in ranked if k not in given] or ranked
+                _mt = [k for k in ranked if (self.cands.get(k) or {}).get("kind") != "socks5" and k not in given]
+                _sk = [k for k in ranked if (self.cands.get(k) or {}).get("kind") == "socks5" and k not in given]
+                if not _mt:
+                    _mt = [k for k in ranked if (self.cands.get(k) or {}).get("kind") != "socks5"]
+                if not _sk:
+                    _sk = [k for k in ranked if (self.cands.get(k) or {}).get("kind") == "socks5"]
+                # قاطی‌کردنِ دو نوع تا اگر یکی از راه‌ها بسته باشد، آنِ دیگری کار کند
+                fresh_first, i_m, i_s = [], 0, 0
+                while i_m < len(_mt) or i_s < len(_sk):
+                    if i_m < len(_mt):
+                        fresh_first.append(_mt[i_m]); i_m += 1
+                    if i_s < len(_sk) and len(fresh_first) % 2 == 0:
+                        fresh_first.append(_sk[i_s]); i_s += 1
             # ترتیب = رتبه (ایران‌تأییدشده ← رأی کاربرها ← سطح ← FakeTLS ← پایداری)؛ چرخش داخل هر رده با jitter است
             picks = fresh_first[: max(count * 4, 12)]
             if PROBE_URL and picks:
@@ -1053,8 +1289,11 @@ class ProxyPool:
                         if k in self.alive and self.alive[k]["level"] >= min_lv and not self._banned(k, now3)]
                 good.sort(key=lambda k: self._rank_key(k, now3))
                 # تا جای ممکن هر پاسخ شبکه‌های متفاوت بدهد (چند پورت/secret از یک IP یا یک /24 = یک نقطهٔ خرابی/مسدودی)
+                # و MTProxy/SOCKS5 را قاطی می‌دهد تا شانسِ وصل شدن بالا برود (یکی از دو راه بسته می‌شود)
+                mtp = [k for k in good if (self.cands.get(k) or {}).get("kind") != "socks5"]
+                sk = [k for k in good if (self.cands.get(k) or {}).get("kind") == "socks5"]
                 chosen, nets = [], set()
-                for k in good:
+                for k in mtp + sk:
                     h = self._net_of(self.cands[k]["server"])
                     if h not in nets:
                         nets.add(h)
@@ -1063,6 +1302,23 @@ class ProxyPool:
                         break
                 if len(chosen) < count:
                     chosen += [k for k in good if k not in chosen][: count - len(chosen)]
+                # اگر هر دو نوع موجودند ⇒ سهمِ SOCKS5 را جدا کن (یک راه بسته شود، آنِ دیگری کار می‌کند)
+                if mtp and sk:
+                    want_sk = max(1, count // 3)
+                    sk_pick, mtp_pick = [], []
+                    for k in sk:
+                        h = self._net_of(self.cands[k]["server"])
+                        if h not in nets:
+                            nets.add(h)
+                            sk_pick.append(k)
+                        if len(sk_pick) >= want_sk:
+                            break
+                    for k in mtp:
+                        if k in chosen and k not in sk_pick:
+                            mtp_pick.append(k)
+                        if len(mtp_pick) >= count - len(sk_pick):
+                            break
+                    chosen = mtp_pick + sk_pick
                 items = [self._item(k) for k in chosen]
                 for k in chosen:
                     given[k] = time.time()
@@ -1086,7 +1342,12 @@ class ProxyPool:
             by = {"full": 0, "tls": 0, "tcp": 0}
             for a in self.alive.values():
                 by[LEVEL_NAME.get(a["level"], "tcp")] += 1
+            n_socks = sum(1 for c in self.cands.values() if c.get("kind") == "socks5")
+            n_socks_alive = sum(1 for k, a in self.alive.items()
+                                if (self.cands.get(k) or {}).get("kind") == "socks5")
             return {"cands": len(self.cands), "alive": len(self.alive), "by_level": by,
+                    "socks": n_socks, "socks_alive": n_socks_alive,
+                    "src_alive": dict(self.src_alive),
                     "last_fetch": self.last_fetch, "last_cycle": self.last_cycle,
                     "sources": dict(self.src_stats), "crypto": HAS_CRYPTO, "aes": AES_BACKEND,
                     "votes_ok": sum(int(v.get("ok") or 0) for v in self.votes.values()),

@@ -29,9 +29,11 @@ NOKHOD BOT v1.5  (نخود)
 — پروکسی تلگرام (MTProto): منبع زنده + اسکنر واقعی (tg_proxy.py)؛ «پروکسی بده» / «نخود پروکسی بده» / عامل (ابزار get_proxy)؛ دکمهٔ «پروکسی دیگه»؛ ادمین: /proxystat /proxyscan
 — پیدا کردن اسم آهنگ/شعر/فیلم از روی یک بیت یا جمله («این آهنگ از کیه؟»)
 — لینک اسپاتیفای آهنگ (با جستجوی وب، بدون کلید/API؛ «نخود لینک آهنگ X رو بده»)
-— دانلود و ارسال آهنگ: «نخود آهنگ X از Y رو بفرست» ← جستجو در سایت‌های موزیک فارسی (موزیکدل، رز موزیک،
-  آپ موزیک، آپارات موزیک، نیک موزیک …) و دانلود خودِ فایل، وگرنه SoundCloud با دانلود آزاد و Internet Archive با
-  مجوز آزاد؛ اگر هیچ‌کدام نشد ← پیش‌نمایش ۳۰ ثانیه‌ای + لینک‌ها (FULL_SONG=0 خاموشش می‌کند، FA_MUSIC=0 فقط سایت‌های فارسی)
+— دانلود و ارسال آهنگ: «نخود آهنگ X از Y رو بفرست» ← جستجو در ۱۴ سایت موزیک فارسی (موزیکدل، رز موزیک، آپ موزیک،
+  آپارات موزیک، نیک موزیک، سویل موزیک، موزیکفا، پاپ موزیک، بیرموزیک، بیاموزیک، بونگ موزیک، بروزیک، هپی سونگز، موزیک پانو)
+  با سه لایه (REST API وردپرس ← جستجوی HTML سایت ← DuckDuckGo با قید site:) و دانلود خودِ فایل با راستی‌آزمایی تگِ ID3؛
+  وگرنه SoundCloud با دانلود آزاد و Internet Archive با مجوز آزاد؛ اگر هیچ‌کدام نشد ← پیش‌نمایش ۳۰ ثانیه‌ای + لینک‌ها
+  (FULL_SONG=0 خاموشش می‌کند، FA_MUSIC=0 فقط سایت‌های فارسی)
 — آب‌وهوا (/هوا؛ شهر از روی «تنظیم پرامپت شخصی» کاربر خوانده می‌شود)
 — قالب‌بندی کد با افکت code تلگرام (بلوک <pre><code>)
 — امکان جانبی: قیمت لحظه‌ای ارز، رمزارز، طلا، سکه و نفت (داده از ارز.txt و APIهای قیمت)
@@ -257,36 +259,32 @@ except Exception as _ls_err:  # pragma: no cover
 
 # ============================================================================================
 #  موتور «دانلود آهنگ از سایت‌های موزیک فارسی» (داخل همین فایل — نیازی به فایل جدا نیست)
-#  جستجوی نام آهنگ در موزیکدل / رز موزیک / آپ موزیک / آپارات موزیک / نیک موزیک / موزیکفا /
-#  پاپ موزیک / بیرموزیک ← باز کردن صفحهٔ آهنگ ← درآوردن لینک مستقیم mp3/m4a ← دانلود.
+#  جستجوی نام آهنگ در موزیکدل / رز موزیک / آپ موزیک / آپارات موزیک / نیک موزیک / سویل موزیک /
+#  موزیکفا / پاپ موزیک / بیرموزیک / بیاموزیک / بونگ موزیک / بروزیک / هپی سونگز / موزیک پانو / ۳۶۵ موزیک
+#  ← باز کردن صفحهٔ آهنگ ← درآوردن لینک مستقیم mp3/m4a ← دانلود.
+#  سه لایهٔ جستجو: REST API وردپرس → جستجوی HTML خودِ سایت → DuckDuckGo با قید site:
 #  همهٔ نام‌ها با پیشوند _fam_ تا با بقیهٔ کد ربات قاطی نشود.
 # ============================================================================================
-#!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-موتور «پیدا کردن و دانلود آهنگ از سایت‌های موزیک فارسی».
+موتور «پیدا کردن و دانلود آهنگ از سایت‌های موزیک فارسی» (نسخهٔ ۲ — سریع و گسترده).
 
-کارش: جستجوی نام آهنگ در چند سایت موزیک (موزیکدل، رز موزیک، آپ موزیک، آپارات موزیک،
-نیک موزیک، موزیکفا، پاپ موزیک، بیرموزیک …)، باز کردن صفحهٔ آهنگ، درآوردن لینک مستقیم
-فایل صوتی و دانلودش با سقف حجم.
+لایه‌های جستجو:
+  ۱) WP REST API  (/wp-json/wp/v2/search) — یک درخواست JSON، عنوان و لینک همهٔ نتایج را می‌دهد.
+     عنوانِ نتیجه خودش «دانلود آهنگ <اسم> … <خواننده>» است ⇒ تطبیق دقیق بدون باز کردن صفحه.
+  ۲) جستجوی HTML خودِ سایت (/?s= یا /search?query=) — سایت‌های غیروردپرسی.
+  ۳) DuckDuckGo با قید site:<دامنه> — سایت‌هایی که جستجوی داخلی‌شان خراب/بسته است.
+  ۴) صفحهٔ آهنگ ← لینک مستقیم mp3/m4a ← دانلود (بررسی magic bytes + سقف حجم).
 
-طراحی:
-— هر سایت فقط یک «قالب جستجو» و یک «دامنه» دارد؛ بقیه‌اش با قاعده‌های عمومی
-  (پیدا کردن لینک صفحهٔ آهنگ، استخراج لینک مستقیم از HTML) انجام می‌شود، پس سایت
-  تازه با یک خط به _fam_SITES اضافه می‌شود.
-— امتیازدهی سخت‌گیرانه: اسم آهنگ + خواننده باید داخل عنوان/توضیح صفحه یا نام فایل
-  پیدا شود؛ ریمیکس/کاور/لایو/تیزر هم فقط وقتی کاربر خواسته باشد قبول می‌شود.
-— بدون وابستگی تازه: فقط requests (+ BeautifulSoup اگر نصب باشد، وگرنه regex).
-
-پایتون ۳.۸+  |  وابستگی: requests  |  اختیاری: beautifulsoup4
+سرعت: همهٔ سایت‌ها هم‌زمان (ThreadPoolExecutor)، نتایج و صفحه‌ها کش می‌شوند،
+فقط چند صفحهٔ واقعاً محتمل باز می‌شود، و به‌محض پیدا شدن تطبیقِ قاطع کار تمام می‌شود.
 """
 
 import html as _fam_html
 import urllib.parse as _fam_up
 
-
 _fam_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-      "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
+           "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
 
 _fam__SESSION = requests.Session()
 _fam__SESSION.headers.update({
@@ -294,72 +292,147 @@ _fam__SESSION.headers.update({
     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
     "Accept-Language": "fa-IR,fa;q=0.9,en;q=0.7",
 })
+try:
+    import requests.adapters as _fam_adapters
+    _fam__SESSION.mount("https://", _fam_adapters.HTTPAdapter(pool_connections=16, pool_maxsize=32))
+    _fam__SESSION.mount("http://", _fam_adapters.HTTPAdapter(pool_connections=8, pool_maxsize=16))
+except Exception:
+    pass
 
 # ──────────────────────────────────────────────────────────────────────────────
 # فهرست سایت‌ها
-#   key      : شناسهٔ کوتاه (برای .env: FA_MUSIC_SITES)
-#   label    : نامی که در کپشنِ فایل ارسالی به کاربر نشان داده می‌شود
-#   base     : دامنهٔ اصلی (لینک‌های نتایج باید داخل همین دامنه باشند)
-#   search   : قالب‌های جستجو؛ {q} = کوئریِ urlencode‌شده. اولین قالبی که نتیجه بدهد
-#              استفاده می‌شود.
+#   key     : شناسه (برای .env: FA_MUSIC_SITES)
+#   label   : نامی که در کپشنِ فایل ارسالی به کاربر می‌آید
+#   bases   : دامنه‌های سایت (هرکدام که جواب دهد استفاده می‌شود)
+#   wp      : اگر True اول از REST API وردپرس شروع می‌شود
+#   search  : قالب‌های جستجوی HTML ({q} = کوئری urlencode‌شده)
+#   engine  : اگر True و جستجوی داخلی چیزی نداد، با موتور جستجو و قید site: دنبال می‌شود
 # ──────────────────────────────────────────────────────────────────────────────
 _fam_SITES = [
-    {"key": "musicdel", "label": "موزیکدل", "base": "https://musicdel.ir",
-     "search": ["https://musicdel.ir/?s={q}"]},
-    {"key": "rozmusic", "label": "رز موزیک", "base": "https://roz-music.ir",
-     "search": ["https://roz-music.ir/?s={q}", "https://rozmusic.com/?s={q}"]},
-    {"key": "upmusics", "label": "آپ موزیک", "base": "https://upmusics.com",
-     "search": ["https://upmusics.com/?s={q}", "https://upmusics.com/search?query={q}"]},
-    {"key": "aparat", "label": "آپارات موزیک", "base": "https://aparatmusic.com",
-     "search": ["https://aparatmusic.com/search?query={q}"]},
-    {"key": "nicmusic", "label": "نیک موزیک", "base": "https://nicmusic.net",
-     "search": ["https://nicmusic.net/?s={q}"]},
-    {"key": "musicsfa", "label": "موزیکفا", "base": "https://musics-fa.com",
-     "search": ["https://musics-fa.com/?s={q}"]},
-    {"key": "popmusic", "label": "پاپ موزیک", "base": "https://pop-music.ir",
-     "search": ["https://pop-music.ir/?s={q}"]},
-    {"key": "birmusic", "label": "بیرموزیک", "base": "https://bir-music.com",
-     "search": ["https://bir-music.com/?s={q}"]},
+    {"key": "musicdel", "label": "موزیکدل", "bases": ["https://musicdel.ir"], "wp": True,
+     "search": ["https://musicdel.ir/?s={q}"], "engine": True},
+    {"key": "rozmusic", "label": "رز موزیک", "bases": ["https://roz-music.ir", "https://rozmusic.com"],
+     "wp": True, "search": ["https://roz-music.ir/?s={q}", "https://rozmusic.com/?s={q}"], "engine": True},
+    {"key": "sevil", "label": "سویل موزیک", "bases": ["https://sevilmusics.com"], "wp": True,
+     "search": ["https://sevilmusics.com/?s={q}"], "engine": True},
+    {"key": "upmusics", "label": "آپ موزیک", "bases": ["https://upmusics.com"], "wp": False,
+     "search": ["https://upmusics.com/?s={q}", "https://upmusics.com/search?query={q}"], "engine": True},
+    {"key": "aparat", "label": "آپارات موزیک", "bases": ["https://aparatmusic.com"], "wp": False,
+     "search": ["https://aparatmusic.com/search?query={q}"], "engine": True},
+    {"key": "nicmusic", "label": "نیک موزیک", "bases": ["https://nicmusic.net"], "wp": False,
+     "search": ["https://nicmusic.net/?s={q}"], "engine": True},
+    {"key": "musicsfa", "label": "موزیکفا", "bases": ["https://musics-fa.com"], "wp": False,
+     "search": ["https://musics-fa.com/?s={q}"], "engine": True},
+    {"key": "popmusic", "label": "پاپ موزیک", "bases": ["https://pop-music.ir"], "wp": False,
+     "search": ["https://pop-music.ir/?s={q}"], "engine": True},
+    {"key": "birmusic", "label": "بیرموزیک", "bases": ["https://bir-music.com"], "wp": False,
+     "search": ["https://bir-music.com/?s={q}"], "engine": True},
+    {"key": "biamusic", "label": "بیاموزیک", "bases": ["https://biamusic.ir"], "wp": False,
+     "search": ["https://biamusic.ir/?s={q}"], "engine": True},
+    {"key": "boongmusic", "label": "بونگ موزیک", "bases": ["https://boongmusic.ir"], "wp": False,
+     "search": ["https://boongmusic.ir/?s={q}"], "engine": True},
+    {"key": "beroosic", "label": "بروزیک", "bases": ["https://beroosic.ir"], "wp": False,
+     "search": ["https://beroosic.ir/?s={q}"], "engine": True},
+    {"key": "happysongs", "label": "هپی سونگز", "bases": ["https://happysongs.ir"], "wp": True,
+     "search": ["https://happysongs.ir/?s={q}"], "engine": True},
+    {"key": "muzikpano", "label": "موزیک پانو", "bases": ["https://muzikpano.ir"], "wp": False,
+     "search": ["https://muzikpano.ir/?s={q}"], "engine": True},
+    {"key": "365music", "label": "۳۶۵ موزیک", "bases": ["https://365music.ir"], "wp": True,
+     "search": ["https://365music.ir/?s={q}"], "engine": True},
 ]
 
-# پسوندهای فایل صوتی که در HTML سایت‌ها پیدا می‌شوند
+# پسوندهای فایل صوتی
 _fam__AUD_EXT = r"(?:mp3|m4a|opus|aac|wav|flac)"
 _fam__MEDIA_RE = re.compile(r"https?://[^\s\"'<>\\)]+?\." + _fam__AUD_EXT + r"(?:\?[^\s\"'<>\\)]*)?", re.I)
 _fam__SRC_RE = re.compile(r"(?:src|href|data-src|content|url)\s*[=:]\s*[\"']([^\"'>]+?\." + _fam__AUD_EXT + r"(?:\?[^\"'>]*)?)[\"']", re.I)
 _fam__AUDIO_TAG_RE = re.compile(r"<(?:audio|source|video)[^>]+src=[\"']([^\"']+)[\"']", re.I)
+_fam__JSONLD_RE = re.compile(r"\"(?:contentUrl|embedUrl|audio)\"\s*:\s*\"([^\"]+)\"", re.I)
 
-# پیام‌هایی که می‌گویند فایل «کاملِ» آهنگ نیست (تیزر/سوت/پیش‌نمایش ۳۰ ثانیه)
+# فایل‌هایی که «نسخهٔ کاملِ» آهنگ نیستند (تیزر/سوت/پیش‌نمایش)
 _fam__JUNK_RE = re.compile(
     r"(?:teaser|trailer|preview|snippet|clip|intro\s*mp3|30\s*sec|ringtone|sample|audition)\b"
     r"|تیزر|مه ?باش|پیش ?نمایش|رینگ ?تون|نمونه", re.I)
 
-# چیزهایی که «نسخهٔ دیگر» آهنگ‌اند و نباید بی‌اجازهٔ کاربر فرستاده شوند
+# «نسخه‌های دیگر» آهنگ که نباید بی‌اجازهٔ کاربر فرستاده شوند
 _fam__VARIANT_RE = re.compile(
-    r"\b(?:remix|cover|karaoke|instrumental|live|slowed|reverb|sped|nightcore|8d|mashup|acoustic|bootleg|rework|lofi|flip|demo|mix)\b"
-    r"|ریمیکس|کاور|کارائوکه|بی ?کلام|اجرای زنده|دمو|ریمیک", re.I)
+    r"\b(?:remix|cover|karaoke|instrumental|live|slowed|reverb|sped|nightcore|8d|mashup|acoustic|bootleg|rework|lofi|flip|demo)\b"
+    r"|ریمیکس|ریمیک|کاور|کارائوکه|بی ?کلام|اجرای زنده|دمو", re.I)
 
-# لینک‌هایی که صفحهٔ آهنگ نیستند
+# مسیرهایی که صفحهٔ آهنگ نیستند
 _fam__BAD_PATH = re.compile(
     r"(?:/wp-|/wp-json|/feed/?$|/tag/|/category/|/author/|/page/|/comments?/|/attachment/|/search|/sitemap|/privacy|/terms|/contact"
-    r"|/login|/register|/shop|/cart|/checkout|/tag-|/page-|/author-|/feed-|/category-)",
+    r"|/login|/register|/shop|/cart|/checkout|/tag-|/page-|/author-|/feed-|/category-|/playlist/|/genre/)",
     re.I)
+
+# نشانه‌های صفحهٔ آهنگ در مسیر لینک
+_fam__SONG_PATH_RE = re.compile(
+    r"(?:single-tracks|/single/|/track/|/tracks/|/song/|/songs/|/music/|/muzik|/download/|/release/|/post/|/article/)", re.I)
+
+# نتیجه‌هایی که آهنگِ تکی نیستند (آلبوم/پلی‌لیست) ⇒ اولویت پایین‌تر
+_fam__ALBUM_RE = re.compile(r"(?:دانلود\s*آلبوم|آلبوم|پلی ?لیست|مجموعه|playlist)\b|album", re.I)
 
 # «۳۲۰» و «۱۲۸» و … در نام فایل یا لینک
 _fam__QUAL_RE = re.compile(r"(?:^|[^0-9])(320|256|192|160|128|96|64)(?:k|kb)?(?:[^0-9]|$)", re.I)
 
 _fam__PERSIAN_RE = re.compile(r"[\u0600-\u06FF]")
 
+# محدودکردنِ درخواست‌های هم‌زمان به هر دامنه (۲ تا) — وگرنه سایت‌ها ۴۰۳ می‌دهند
+_fam__HOST_SEM: dict = {}
+
+
+_fam__HOST_LAST: dict = {}
+
+
+def _fam_host_sem(host: str):
+    sem = _fam__HOST_SEM.get(host)
+    if sem is None:
+        sem = threading.Semaphore(2)
+        _fam__HOST_SEM[host] = sem
+    return sem
+
+
+def _fam_host_wait(host: str) -> None:
+    """فاصلهٔ حداقلی بین درخواست‌ها به یک دامنه (تا سایت ما را بلاک نکند)."""
+    gap = 0.4
+    now = time.monotonic()
+    last = _fam__HOST_LAST.get(host, 0.0)
+    wait = gap - (now - last)
+    if wait > 0:
+        time.sleep(min(wait, 1.5))
+    _fam__HOST_LAST[host] = time.monotonic()
+
+
+# کش سبک: کلید → (زمان، مقدار)
+_fam__CACHE: dict = {}
+_fam__CACHE_TTL = 300          # نتایج جستجو
+_fam__CACHE_TTL_PAGE = 900     # صفحه‌های HTML
+
 # سایت‌هایی که چند بار خطا دادند (۴۰۳/timeout) تا نیم‌ساعت دوباره امتحان نشوند
-_SITE_DEAD: dict = {}
-
-_fam__ZWNJ = "\u200c"
+_fam__SITE_DEAD: dict = {}
 
 
-def _fam__log(msg: str) -> None:
+def _fam_log(msg: str) -> None:
     try:
         print(f"[FA-MUSIC] {msg}", flush=True)
     except Exception:
         pass
+
+
+def _fam_cache_get(key, ttl):
+    hit = _fam__CACHE.get(key)
+    if not hit:
+        return None
+    ts, val = hit
+    if time.time() - ts > ttl:
+        return None
+    return val
+
+
+def _fam_cache_put(key, val):
+    _fam__CACHE[key] = (time.time(), val)
+    if len(_fam__CACHE) > 400:                      # سقف حافظه
+        for k in list(_fam__CACHE.keys())[:200]:
+            _fam__CACHE.pop(k, None)
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -377,7 +450,7 @@ def _fam_norm(s: str) -> str:
     s = _fam_html.unescape(str(s))
     s = _fam__DIAC.sub("", s)
     s = s.replace("ي", "ی").replace("ك", "ک").replace("ة", "ه").replace("ۀ", "ه")
-    s = s.replace("‌", " ").replace("\xa0", " ")
+    s = s.replace("‌", " ").replace("\xa0", " ").replace("_", " ").replace("-", " ")
     s = _fam__AR_DIG.sub(lambda m: str(ord(m.group(0)[0]) - 0x0660), s)
     s = s.lower().strip()
     s = _fam__PUNCT.sub(" ", s)
@@ -403,22 +476,61 @@ def _fam_has_persian(s: str) -> bool:
 # ──────────────────────────────────────────────────────────────────────────────
 # HTTP
 # ──────────────────────────────────────────────────────────────────────────────
-def _fam__get(url: str, timeout: int = 15, referer: str = ""):
-    """GET با کنترل خطا → (status, text) ; خطا → (0, '')"""
+def _fam_get(url: str, timeout: int = 12, referer: str = "", deadline: float = 0.0):
+    """GET با سقف زمانِ کل → (status, text) ; خطا → (0, '')"""
     try:
         h = {"Referer": referer} if referer else {}
-        r = _fam__SESSION.get(url, timeout=timeout, headers=h, allow_redirects=True)
+        _host = _fam_host(url)
+        with _fam_host_sem(_host):
+            _fam_host_wait(_host)
+            r = _fam__SESSION.get(url, timeout=(5, timeout), stream=True, headers=h, allow_redirects=True)
         if r.status_code != 200:
+            try:
+                r.close()
+            except Exception:
+                pass
             return r.status_code, ""
-        if not r.encoding or r.encoding.lower() == "iso-8859-1":
-            r.encoding = r.apparent_encoding or "utf-8"
-        return r.status_code, r.text
+        chunks, total = [], 0
+        for chunk in r.iter_content(65536):
+            if not chunk:
+                continue
+            total += len(chunk)
+            if total > 4_000_000:
+                break
+            if deadline and time.monotonic() > deadline:
+                try:
+                    r.close()
+                except Exception:
+                    pass
+                return 0, ""
+            chunks.append(chunk)
+        enc = r.encoding
+        if not enc or enc.lower() == "iso-8859-1":
+            enc = r.apparent_encoding or "utf-8"
+        try:
+            r.close()
+        except Exception:
+            pass
+        return 200, b"".join(chunks).decode(enc, "replace")
     except Exception as e:
-        _fam__log(f"GET خطا: {type(e).__name__}: {str(e)[:120]} ← {url[:110]}")
+        _fam_log(f"GET خطا: {type(e).__name__}: {str(e)[:100]} ← {url[:100]}")
         return 0, ""
 
 
-def _fam__abs(base: str, href: str) -> str:
+def _fam_get_json(url: str, timeout: int = 12):
+    try:
+        _host = _fam_host(url)
+        with _fam_host_sem(_host):
+            _fam_host_wait(_host)
+            r = _fam__SESSION.get(url, timeout=timeout, allow_redirects=True)
+        if r.status_code != 200:
+            return None
+        return r.json()
+    except Exception:
+        return None
+
+
+def _fam_abs(base: str, href: str) -> str:
     href = (href or "").strip()
     if not href or href.startswith(("#", "javascript:", "mailto:", "data:")):
         return ""
@@ -428,7 +540,7 @@ def _fam__abs(base: str, href: str) -> str:
         return ""
 
 
-def _fam__host(url: str) -> str:
+def _fam_host(url: str) -> str:
     try:
         h = (_fam_up.urlparse(url).hostname or "").lower()
         return h[4:] if h.startswith("www.") else h
@@ -437,83 +549,359 @@ def _fam__host(url: str) -> str:
 
 
 # ──────────────────────────────────────────────────────────────────────────────
-# ۱) پیدا کردن صفحه‌های آهنگ در صفحهٔ نتایج جستجو
-# ──────────────────────────────────────────────────────────────────────────────
-def _fam__anchors_in(page_html: str, base_url: str, site_host: str) -> list:
-    """[(لینک صفحهٔ آهنگ, متنِ همان نتیجه)] — متن لازم است تا بتوان قبل از باز کردن صفحه، تطبیق را سنجید."""
-    out, seen = [], set()
-
-    def _add(u, text):
-        if not u or u in seen:
-            return
-        seen.add(u)
-        out.append((u, re.sub(r"\s+", " ", (text or ""))[:400]))
-
-    items = []
-    try:
-        from bs4 import BeautifulSoup  # اختیاری
-        soup = BeautifulSoup(page_html, "html.parser")
-        for a in soup.find_all("a"):
-            href = a.get("href") or ""
-            ctx = ""
-            par = a
-            for _ in range(3):                       # متنِ لی/آرتیکلِ والد = عنوان + خلاصهٔ نتیجه
-                par = getattr(par, "parent", None)
-                if par is None:
-                    break
-                txt = par.get_text(" ", strip=True)
-                if len(txt) > len(a.get_text(" ", strip=True)) + 15:
-                    ctx = txt
-                    break
-            items.append((href, (a.get_text(" ", strip=True) + " " + ctx)[:400]))
-    except Exception:
-        for m in re.finditer(r"<a[^>]+href=[\"']([^\"']+)[\"'][^>]*>(.*?)</a>", page_html or "", re.I | re.S):
-            txt = re.sub(r"<[^>]+>", " ", m.group(2))
-            items.append((m.group(1), re.sub(r"\s+", " ", _fam_html.unescape(txt))[:400]))
-
-    for href, text in items:
-        u = _fam__abs(base_url, href)
-        if not u:
-            continue
-        h = _fam__host(u)
-        if not h or not (h == site_host or h.endswith("." + site_host)):
-            continue
-        path = _fam_up.urlparse(u).path
-        if _fam__BAD_PATH.search(path):
-            continue
-        if not re.search(r"\d{3,}", path) and not re.search(
-                r"(?:track|song|music|single|melody|_fam_download)", path, re.I):
-            continue
-        _add(u.split("#")[0], text)
-    return out
-
-
-# ──────────────────────────────────────────────────────────────────────────────
-# ۲) استخراج لینک مستقیم فایل صوتی از صفحهٔ آهنگ
+# ۱) لینک مستقیم فایل صوتی
 # ──────────────────────────────────────────────────────────────────────────────
 def _fam_media_links(page_html: str, page_url: str) -> list:
-    """لینک‌های مستقیم صوتیِ داخل صفحه، مرتب‌شده از بهترین کیفیت به بدترین."""
-    found = []
-    for rx in (_fam__MEDIA_RE, _fam__SRC_RE, _fam__AUDIO_TAG_RE):
-        for m in rx.finditer(page_html or ""):
-            u = m.group(1) if m.lastindex else m.group(0)
-            u = _fam_html.unescape(u).strip()
-            if not u.lower().startswith("http"):
-                u = _fam__abs(page_url, u)
-            if not u or not u.lower().split("?")[0].endswith((".mp3", ".m4a", ".opus", ".aac", ".wav", ".flac")):
+    """لینک‌های مستقیم صوتی به‌همراه «مالکشان» (پست/آیتمِ خودِ لینک).
+
+    صفحهٔ آهنگ معمولاً پست‌های مرتبط هم دارد و لینکِ فایلِ آن‌ها داخل همان صفحه است؛
+    پس هر لینک به پستِ خودش نسبت داده می‌شود (تیتر + خواننده + اینکه در پستِ اصلی است یا نه)
+    تا فایلِ آهنگِ دیگری اشتباه فرستاده نشود.
+    خروجی: [{"url", "ctx", "own": bool}]"""
+    found, seen = [], set()
+
+    def _is_audio(u):
+        return bool(u) and u.lower().split("?")[0].endswith(
+            (".mp3", ".m4a", ".opus", ".aac", ".wav", ".flac"))
+
+    def _add(u, ctx, own):
+        if not u or not _is_audio(u) or u in seen:
+            return
+        seen.add(u)
+        found.append({"url": u, "ctx": re.sub(r"\s+", " ", (ctx or ""))[:300], "own": bool(own)})
+
+    try:
+        from bs4 import BeautifulSoup
+        soup = BeautifulSoup(page_html or "", "html.parser")
+        h1 = soup.find("h1")
+        main_art = None
+        if h1 is not None:
+            main_art = h1.find_parent("article") or h1.find_parent("main")
+        for a in soup.find_all("a"):
+            href = a.get("href") or a.get("data-src") or a.get("data-audio") or ""
+            u = href if href.lower().startswith("http") else _fam_abs(page_url, href)
+            if not _is_audio(u):
                 continue
-            if u not in found:
-                found.append(u)
+            art = a.find_parent("article")
+            own = bool(main_art is not None and art is not None and (art is main_art or main_art in art.parents))
+            ctx = ""
+            if art is not None:
+                head = art.find(["h1", "h2", "h3", "h4"])
+                if head:
+                    ctx = head.get_text(" ", strip=True)
+            if not ctx:
+                node = a
+                for _ in range(6):
+                    node = getattr(node, "parent", None)
+                    if node is None:
+                        break
+                    head = node.find(["h1", "h2", "h3", "h4", "h5"])
+                    if head:
+                        ctx = head.get_text(" ", strip=True)
+                        break
+            if not ctx:
+                p = a.parent
+                if p is not None:
+                    ctx = p.get_text(" ", strip=True)[:200]
+            _add(u, ctx, own)
+    except Exception:
+        pass
+
+    if not found:                       # فالبک: لینک‌های داخل اسکریپت/JSON
+        for rx in (_fam__MEDIA_RE, _fam__SRC_RE, _fam__AUDIO_TAG_RE, _fam__JSONLD_RE):
+            for m in rx.finditer(page_html or ""):
+                u = m.group(1) if m.lastindex else m.group(0)
+                u = _fam_html.unescape(u).strip()
+                if not u.lower().startswith("http"):
+                    u = _fam_abs(page_url, u)
+                _add(u, "", False)
     return found
 
 
-def _fam__quality(url: str) -> int:
+def _fam_id3_tags(path: str) -> tuple:
+    """(عنوان, خواننده) از تگ‌های ID3v2 فایل mp3 — برای راستی‌آزماییِ فایلِ دانلودشده."""
+    try:
+        with open(path, "rb") as fh:
+            head = fh.read(10)
+            if len(head) < 10 or head[:3] != b"ID3":
+                return "", ""
+            ver = head[3]
+            size = 0
+            for b in head[6:10]:
+                size = (size << 7) | (b & 0x7F)
+            if ver == 4:
+                fh.seek(10)
+            else:
+                fh.seek(10)
+            data = fh.read(size)
+        out = {}
+        i = 0
+        idlen = 3 if ver == 2 else 4
+        hdr = 6 if ver == 2 else 10
+        while i + hdr <= len(data):
+            fid = data[i:i + idlen].decode("latin-1", "ignore").strip("\x00")
+            if not fid or not fid.isalnum():
+                break
+            if ver == 2:
+                fsz = int.from_bytes(data[i + 3:i + 6], "big")
+                i += 6
+            else:
+                raw = data[i + 4:i + 8]
+                fsz = 0
+                for b in raw:
+                    fsz = (fsz << 7) | (b & 0x7F) if ver == 4 else (fsz << 8) | b
+                i += 10
+            payload = data[i:i + fsz]
+            i += fsz
+            if fid in ("TIT2", "TT2"):
+                out["title"] = _fam_id3_text(payload)
+            elif fid in ("TPE1", "TP1"):
+                out["artist"] = _fam_id3_text(payload)
+            elif fid in ("TALB", "TAL"):
+                out["album"] = _fam_id3_text(payload)
+        return (out.get("title", ""), out.get("artist", ""))
+    except Exception:
+        return "", ""
+
+
+def _fam_id3_text(payload: bytes) -> str:
+    try:
+        if not payload:
+            return ""
+        enc = payload[0]
+        raw = payload[1:]
+        if enc == 0:
+            return raw.decode("latin-1", "ignore").strip("\x00")
+        if enc == 1:
+            return raw.decode("utf-16", "ignore").strip("\x00")
+        if enc == 2:
+            return raw.decode("utf-16-be", "ignore").strip("\x00")
+        return raw.decode("utf-8", "ignore").strip("\x00")
+    except Exception:
+        return ""
+
+
+# کلمه‌های عمومی که در عنوانِ پست‌ها می‌آید و اطلاعاتی دربارهٔ خودِ آهنگ نمی‌دهد
+_fam__GENERIC = {"دانلود", "آهنگ", "اهنگ", "موزیک", "کیفیت", "متن", "کامل", "ویو", "پخش",
+                 "آنلاین", "از", "با", "جدید", "متن", "mp3", "music", "song", "track", "download",
+                 "online", "play", "320", "128", "64", "free", "best", "quality"}
+
+
+# تبدیلِ تقریبیِ حروفِ فارسی به لاتین — برای مقایسهٔ اسم‌هایی که در دو خط نوشته شده‌اند
+_fam__TRANS = {
+    "\u0627": "a", "\u0622": "a", "\u0628": "b", "\u067e": "p", "\u062a": "t", "\u062b": "s",
+    "\u062c": "j", "\u0686": "ch", "\u062d": "h", "\u062e": "kh", "\u062f": "d", "\u0630": "z",
+    "\u0631": "r", "\u0632": "z", "\u0698": "zh", "\u0633": "s", "\u0634": "sh", "\u0635": "s",
+    "\u0636": "z", "\u0637": "t", "\u0638": "z", "\u0639": "", "\u063a": "gh", "\u0641": "f",
+    "\u0642": "gh", "\u0643": "k", "\u06af": "g", "\u0644": "l", "\u0645": "m", "\u0646": "n",
+    "\u0648": "o", "\u0647": "h", "\u06cc": "i", "\u0626": "i", "\u0621": "", "\u0629": "h",
+    "\u06c0": "h", "\u064a": "i",
+}
+
+
+def _fam_translit(s: str) -> str:
+    """متن ⇒ شکلِ لاتینِ تقریبی (برای مقایسهٔ فارسی↔لاتین)."""
+    s = _fam_norm(s)
+    s = "".join(_fam__TRANS.get(c, c) for c in s)
+    return "".join(c for c in s if c.isalnum())
+
+
+def _fam_name_match(name_c: str, want_names: list) -> float:
+    """۰..۱ — نامِ متن با نام‌های خواسته‌شده چقدر می‌خواند؟ (خط‌مستقل، فازی)"""
+    import difflib
+    a = _fam_translit(name_c)
+    if not a:
+        return 0.0
+    best = 0.0
+    for n in (want_names or []):
+        if not n:
+            continue
+        b = _fam_translit(n)
+        if not b:
+            continue
+        best = max(best, difflib.SequenceMatcher(None, a, b).ratio())
+    return best
+
+
+def _fam_cover_strict(hay_tokens: set, needles: list) -> float:
+    """پوششِ سخت‌گیرانه: همهٔ توکن‌های نام باید در متن باشند (برای نامِ خواننده).
+
+    دلیل: «امیر محمد» و «امیر علیزاده» هر دو توکنِ «امیر» دارند؛ اگر با نسبت بسنجیم،
+    آهنگِ خوانندهٔ دیگر هم قبول می‌شود."""
+    best = 0.0
+    for n in needles:
+        tt = [x for x in n if x not in _fam__GENERIC]
+        if not tt:
+            continue
+        hit = sum(1 for x in tt if x in hay_tokens)
+        best = max(best, hit / len(tt))
+    return best
+
+
+def _fam_best_cover(hay_tokens: set, needles: list) -> float:
+    best = 0.0
+    for n in needles:
+        tt = [x for x in n if x not in _fam__GENERIC]
+        if not tt:
+            continue
+        best = max(best, _fam_cover(hay_tokens, tt))
+    return best
+
+
+def _fam_pick_name(text_c: str, want_names: list) -> str:
+    """نزدیک‌ترین نامِ خواسته‌شده به تگِ فایل (با ترجیح نامِ فارسی) — برای نمایشِ تمیز."""
+    best, best_r = "", 0.0
+    for n in (want_names or []):
+        if not n:
+            continue
+        r = _fam_name_match(text_c, [n])
+        if r > best_r or (r == best_r and best and _fam_has_persian(n) and not _fam_has_persian(best)):
+            best, best_r = n, r
+    return best if best_r >= 0.5 else ""
+
+
+def _fam_tag_ok(t_title: str, t_artist: str, titles: list, artists: list) -> bool:
+    """آیا تگِ داخلِ فایل با آهنگِ خواسته‌شده می‌خواند؟
+
+    چون نگارشِ لاتینِ نام‌ها همیشه دقیق نیست («Roode Sookhte» ≠ «Rod Sokhteh») و خطِ
+    فارسی/لاتین هم فرق دارد، اینجا از تطبیقِ فازی روی شکلِ لاتینِ تقریبی استفاده می‌شود."""
+    t_m = _fam_name_match(t_title, titles)
+    a_m = _fam_name_match(t_artist, artists)
+    if t_m >= 0.62:
+        return True
+    if a_m >= 0.70 and t_m >= 0.40:
+        return True
+    # اگر عنوان نخواند ولی خواننده خواند ⇒ احتمالاً همان آهنگ است (تگِ عنوان خراب است)
+    if a_m >= 0.78:
+        return True
+    return False
+
+
+def _fam_same_script_score(t_title: str, t_artist: str, titles: list, artists: list):
+    """امتیازِ تگِ فایل با نام‌هایی که با خطِ تگ هم‌خوان‌اند (فارسی↔فارسی، لاتین↔لاتین).
+
+    اگر هیچ نامِ هم‌خطی نبود ⇒ None (یعنی قابل‌سنجش نیست)."""
+    script = _fam_has_persian(t_title) or _fam_has_persian(t_artist)
+    t_same = [t for t in (titles or []) if t and _fam_has_persian(t) == script]
+    a_same = [a for a in (artists or []) if a and _fam_has_persian(a) == script]
+    if not t_same and not a_same:
+        return None
+    return _fam_score_text(f"{t_title} {t_artist}", t_same or list(titles or []),
+                           a_same or list(artists or []))
+
+
+def _fam_same_script(a: str, b: str) -> bool:
+    """دو نام در یک خط/الفبا هستند؟ (تا بشود فارسی را با فارسی و لاتین را با لاتین سنجید)"""
+    fa_a = bool(_fam__PERSIAN_RE.search(a or ""))
+    fa_b = bool(_fam__PERSIAN_RE.search(b or ""))
+    return fa_a == fa_b
+
+
+def _fam_split_owner(text: str, want_artists: list = None):
+    """«دانلود آهنگ محسن چاوشی رود سوخته» ← (رود سوخته، محسن چاوشی)
+
+    وقتی قالبِ «… از …» نبود، نامِ خواننده با کمکِ نامِ خواسته‌شده از متن جدا می‌شود."""
+    t = re.sub(r"^\s*دانلود\s*آهنگ\s*", "", (text or "").strip())
+    t = re.sub(r"\s*\(.*?\).*$", "", t).strip()
+    t = re.sub(r"\s*\|.*$", "", t).strip()
+    if not t:
+        return "", ""
+    toks = t.split()
+    best = None
+    for a in (want_artists or []):
+        at = _fam_tokens(a)
+        if not at or len(at) > len(toks):
+            continue
+        for i in range(0, len(toks) - len(at) + 1):
+            win = toks[i:i + len(at)]
+            r = difflib_ratio(" ".join(win), " ".join(at))
+            if r >= 0.55 and (best is None or r > best[0]):
+                best = (r, i, len(at), a)
+    if not best:
+        return t[:120], ""
+    _r, i, ln, a = best
+    song = " ".join(toks[:i] + toks[i + ln:]).strip()
+    return (song[:120] or t[:120]), a
+
+
+def difflib_ratio(a: str, b: str) -> float:
+    import difflib
+    return difflib.SequenceMatcher(None, _fam_norm(a), _fam_norm(b)).ratio()
+
+
+def _fam_parse_owner(text: str, want_artists: list = None) -> tuple:
+    """متنِ یک پست ← (عنوان، خواننده)؛ الگوها: «دانلود آهنگ X از Y»، «Artist - Title» و
+    «دانلود آهنگ <خواننده> <آهنگ>» (با کمکِ نامِ خوانندهٔ خواسته‌شده)."""
+    t, a = "", ""
+    m = _fam__PAGEDL_RE.search(text or "")
+    if m:
+        t = re.sub(r"\s*\|\s*.*$", "", m.group(1)).strip()
+        a = re.sub(r"\s*\|\s*.*$", "", m.group(2)).strip()
+    if not t:
+        m = _fam__FILENAME_RE.search(_fam_up.unquote(text or ""))
+        if m:
+            stem = m.group(1).replace("%20", " ").strip()
+            if "-" in stem:
+                aa, tt = stem.split("-", 1)
+                t, a = tt.strip()[:120], aa.strip()[:80]
+    if not t and want_artists:
+        t, a = _fam_split_owner(text, want_artists)
+    return t, a
+
+
+def _fam_media_ok(media: dict, titles: list, artists: list):
+    """آیا این فایلِ صوتی همان آهنگِ خواسته‌شده است؟ → (ok, score)
+
+    ctx = تیترِ پستِ مالکِ لینک؛ own = لینک در پستِ اصلیِ همین صفحه است."""
+    ctx = media.get("ctx") or ""
+    fname = _fam_up.unquote(media.get("url") or "")
+    ct, ca = _fam_parse_owner(ctx, artists)
+    ft, fa = _fam_parse_owner(fname, artists)
+    want_t = [_fam_tokens(t) for t in (titles or []) if t]
+    want_a = [_fam_tokens(a) for a in (artists or []) if a]
+    want_t = [x for x in want_t if x]
+    want_a = [x for x in want_a if x]
+
+    # ۱) خواننده‌ای که از خودِ مالک درمی‌آید باید با خوانندهٔ خواسته‌شده بخواند
+    for owner_art in (ca, fa):
+        if owner_art and want_a:
+            ot = _fam_tokens(owner_art)
+            if ot and _fam_same_script(owner_art, " ".join(artists or [])):
+                if _fam_cover_strict(set(ot), want_a) < 1.0:
+                    return False, 0.0
+
+    # ۲) عنوان باید بخواند (یا لینک در پستِ اصلیِ همین صفحه باشد)
+    title_ok = False
+    score = 0.0
+    for cand_t, owner_art in ((ct, ca), (ft, fa)):
+        if not cand_t:
+            continue
+        tt = _fam_tokens(cand_t)
+        if not tt:
+            continue
+        cov = _fam_best_cover(set(tt), want_t)
+        if cov >= 0.8:
+            title_ok = True
+            acov = _fam_best_cover(set(_fam_tokens(owner_art or "")), want_a) if (owner_art and want_a) else 0.0
+            score = max(score, min(1.0, 0.65 + 0.35 * acov))
+    if not title_ok:
+        # اگر تیترِ مالک نامِ آهنگِ دیگری را می‌گوید ⇒ این فایل مالِ آهنگِ خواسته‌شده نیست
+        ct_tokens = [x for x in _fam_tokens(ct) if x not in _fam__GENERIC] if ct else []
+        if ct and len(ct_tokens) >= 2:
+            return False, 0.0
+        if media.get("own"):
+            return True, 0.62                     # لینک در پستِ اصلیِ همین صفحه است
+        return False, 0.0
+    return True, score
+
+
+def _fam_quality(url: str) -> int:
     """کیفیت از نام فایل (۳۲۰/۲۵۶/۱۲۸/۶۴). بدون نشانه = فرض ۳۲۰ (فایل اصلی سایت)."""
     m = _fam__QUAL_RE.search(_fam_up.unquote(url))
     return int(m.group(1)) if m else 320
 
 
-def _fam__size_of(url: str) -> int:
+def _fam_size_of(url: str) -> int:
     """Content-Length اگر سرور بدهد (بدون دانلود کامل)."""
     try:
         r = _fam__SESSION.head(url, timeout=8, allow_redirects=True)
@@ -526,44 +914,52 @@ def _fam__size_of(url: str) -> int:
 
 
 # ──────────────────────────────────────────────────────────────────────────────
-# ۳) امتیازدهی تطبیق
+# ۲) امتیازدهی تطبیق (روی متن آزادِ عنوان/توضیح صفحه)
 # ──────────────────────────────────────────────────────────────────────────────
-def _fam__cover(tokens_hay: set, tokens_needle: list) -> float:
+def _fam_cover(tokens_hay: set, tokens_needle: list) -> float:
     if not tokens_needle:
         return 0.0
     hit = sum(1 for t in tokens_needle if t in tokens_hay)
     return hit / len(tokens_needle)
 
 
-def _fam__parse_page_meta(page_html: str) -> dict:
-    """عنوان/توضیح/نام فایل از صفحه."""
-    out = {"title": "", "desc": "", "og": ""}
-    m = re.search(r"<title[^>]*>(.*?)</title>", page_html or "", re.I | re.S)
-    if m:
-        out["title"] = _fam_html.unescape(re.sub(r"<[^>]+>", " ", m.group(1))).strip()
-    m = re.search(r"<meta[^>]+name=[\"']description[\"'][^>]+content=[\"']([^\"']+)[\"']", page_html or "", re.I)
-    if not m:
-        m = re.search(r"<meta[^>]+content=[\"']([^\"']+)[\"'][^>]+name=[\"']description[\"']", page_html or "", re.I)
-    if m:
-        out["desc"] = _fam_html.unescape(m.group(1)).strip()
-    m = re.search(r"<meta[^>]+property=[\"']og:title[\"'][^>]+content=[\"']([^\"']+)[\"']", page_html or "", re.I)
-    if m:
-        out["og"] = _fam_html.unescape(m.group(1)).strip()
-    return out
+def _fam_score_text(text: str, want_titles: list, want_artists: list, allow_variant: bool = False) -> float:
+    """امتیاز ۰..۱ اینکه این متن همان آهنگِ خواسته است.
+
+    • عنوان: پوششِ توکن‌های نامِ آهنگ (اگر پوشش کم باشد ⇒ امتیاز ضرب می‌شود)
+    • خواننده: پوششِ سخت‌گیرانه (همهٔ توکن‌ها) تا آهنگِ خوانندهٔ دیگر رد شود"""
+    if not text:
+        return 0.0
+    h = set(_fam_tokens(text))
+    if not h:
+        return 0.0
+    if not allow_variant and _fam__VARIANT_RE.search(text):
+        return 0.0
+    wt = [_fam_tokens(t) for t in (want_titles or []) if t]
+    wt = [x for x in wt if x]
+    wa = [_fam_tokens(a) for a in (want_artists or []) if a]
+    wa = [x for x in wa if x]
+    cov_t = _fam_best_cover(h, wt)
+    if not cov_t:
+        return 0.0
+    cov_a = _fam_cover_strict(h, wa) if wa else cov_t
+    sc = 0.45 * cov_t + 0.45 * cov_a + 0.10
+    if wa and cov_a < 1.0:
+        sc *= (0.35 + 0.65 * cov_a)             # خواننده کامل نخوانده ⇒ سنگین‌تر جریمه
+    if cov_t < 0.8:
+        sc *= (cov_t / 0.8) if cov_t else 0.0  # عنوان ناقص ⇒ جریمه
+    return min(1.0, sc)
 
 
+# ──────────────────────────────────────────────────────────────────────────────
+# ۳) استخراج نامِ آهنگ/خواننده از صفحه (برای کپشن و متادیتای فایل)
+# ──────────────────────────────────────────────────────────────────────────────
 _fam__PAGEDL_RE = re.compile(r"دانلود\s*آهنگ\s*(.+?)\s*از\s*(.+?)(?:\s*با\s*متن|\s*\||$)")
 _fam__FILENAME_RE = re.compile(r"([^/\\]+?)\.(?:mp3|m4a|opus|aac|wav|flac)\b", re.I)
 
 
-def _fam__guess_title_artist(meta: dict, media_url: str) -> tuple:
-    """(اسم آهنگ، خواننده) از متن صفحه یا نام فایل."""
-    pairs = _fam__pairs_from(meta, [media_url] if media_url else [])
-    return pairs[0] if pairs else ((meta.get("og") or meta.get("title") or "")[:120], "")
-
-
-def _fam__pairs_from(meta: dict, medias: list) -> list:
-    """نام‌های (آهنگ، خواننده) که از صفحه درمی‌آیند: عنوان فارسی صفحه + نام فایل لاتین."""
+def _fam_pairs_from(meta: dict, medias: list) -> list:
+    """نام‌های (آهنگ، خواننده) از صفحه: «دانلود آهنگ X از Y» و نامِ فایل لاتین «Artist - Title»."""
     pairs = []
     hay = f"{meta.get('og', '')} {meta.get('title', '')} {meta.get('desc', '')}"
     for m in _fam__PAGEDL_RE.finditer(hay):
@@ -583,7 +979,6 @@ def _fam__pairs_from(meta: dict, medias: list) -> list:
             t = re.sub(r"\s*\(.*?\)\s*$", "", t).strip().replace("_", " ")
             if t:
                 pairs.append((t[:120], a[:80]))
-    # تکراری‌ها حذف
     out, seen = [], set()
     for p in pairs:
         k = _fam_norm(p[0]) + "|" + _fam_norm(p[1])
@@ -594,126 +989,318 @@ def _fam__pairs_from(meta: dict, medias: list) -> list:
     return out
 
 
-def _fam__match_score(pairs: list, want_titles: list, want_artists: list, allow_variant: bool = False) -> float:
-    """امتیاز ۰..۱ اینکه این صفحه همان آهنگِ خواسته است.
+_fam__SITE_TAGS = ("موزیکدل", "موزیکفا", "سویل موزیک", "رز موزیک", "آپ موزیک", "نیک موزیک",
+                   "MyYazdMusic.com", "yazd-music", "musicdel", "sevil", "SevilMusic")
 
-    قاعده: اگر خواننده‌ی خواسته‌شده معلوم است و در هیچ‌کدام از نام‌های صفحه نیامده،
-    امتیاز شدیداً پایین می‌آید (تا آهنگِ هم‌نامِ خوانندهٔ دیگر فرستاده نشود)."""
-    wt = [_fam_tokens(t) for t in (want_titles or []) if t]
-    wa = [_fam_tokens(a) for a in (want_artists or []) if a]
-    wt = [t for t in wt if t]
-    wa = [t for t in wa if t]
-    best = 0.0
-    for t, a in pairs:
-        if not allow_variant and (_fam__VARIANT_RE.search(t or "") or _fam__VARIANT_RE.search(a or "")):
-            continue
-        ht, ha = set(_fam_tokens(t)), set(_fam_tokens(a))
-        cov_t = max([_fam__cover(ht, x) for x in wt], default=0.0)
-        if not cov_t:
-            continue
-        cov_a = max([_fam__cover(ha, x) for x in wa], default=0.0) if wa else cov_t
-        sc = 0.5 * cov_t + (0.45 * cov_a if wa else 0.45 * cov_t)
-        if wa and cov_a == 0:
-            sc *= 0.35                       # خواننده نخوانده ← به‌احتمال زیاد آهنگِ دیگری است
-        elif wa and cov_a >= 0.5 and cov_t >= 0.8:
-            sc += 0.1
-        best = max(best, min(1.0, sc))
-    return best
+
+def _fam_clean_tag(t: str) -> str:
+    """تگِ ID3 بعضی سایت‌ها نامِ خودشان را هم می‌چسبانند ⇒ پاکش می‌کنیم.
+
+    فقط براکت‌هایی که نامِ سایت/سایتِ دیگری‌اند حذف می‌شوند؛ بقیه (خودِ نامِ آهنگ) می‌ماند."""
+    def _br(m):
+        inner = m.group(1) or ""
+        if re.search(r"(?:music|موزیک|مuzik|www\.|https?://|\.com|\.ir|\.net|song|download|آهنگ\s*سایت|سایت)", inner, re.I):
+            return " "
+        return " " + inner + " "
+
+    s = re.sub(r"\[([^\]]*)\]", _br, t or "")
+    s = re.sub(r"\(([^)]*)\)", _br, s)
+    for w in _fam__SITE_TAGS:
+        s = s.replace(w, " ")
+    return re.sub(r"\s+", " ", s).strip(" -–—|~")
+
+
+def _fam_guess_title_artist(meta: dict, media_url: str) -> tuple:
+    pairs = _fam_pairs_from(meta, [media_url] if media_url else [])
+    return pairs[0] if pairs else ((meta.get("og") or meta.get("title") or "")[:120], "")
+
+
+def _fam_parse_page_meta(page_html: str) -> dict:
+    out = {"title": "", "desc": "", "og": ""}
+    m = re.search(r"<title[^>]*>(.*?)</title>", page_html or "", re.I | re.S)
+    if m:
+        out["title"] = _fam_html.unescape(re.sub(r"<[^>]+>", " ", m.group(1))).strip()
+    m = re.search(r"<meta[^>]+name=[\"']description[\"'][^>]+content=[\"']([^\"']+)[\"']", page_html or "", re.I)
+    if not m:
+        m = re.search(r"<meta[^>]+content=[\"']([^\"']+)[\"'][^>]+name=[\"']description[\"']", page_html or "", re.I)
+    if m:
+        out["desc"] = _fam_html.unescape(m.group(1)).strip()
+    m = re.search(r"<meta[^>]+property=[\"']og:title[\"'][^>]+content=[\"']([^\"']+)[\"']", page_html or "", re.I)
+    if m:
+        out["og"] = _fam_html.unescape(m.group(1)).strip()
+    return out
 
 
 # ──────────────────────────────────────────────────────────────────────────────
-# ۴) جستجو در یک سایت
+# ۴) لایهٔ ۱ — REST API وردپرس
 # ──────────────────────────────────────────────────────────────────────────────
-def _fam__pairs_from_text(text: str) -> list:
-    """نام‌های (آهنگ، خواننده) از متن آزاد (مثل عنوانِ نتیجهٔ جستجو)."""
-    pairs = []
-    for m in _fam__PAGEDL_RE.finditer(text or ""):
-        t = re.sub(r"\s*\|\s*.*$", "", m.group(1)).strip()
-        a = re.sub(r"\s*\|\s*.*$", "", m.group(2)).strip()
-        if t and a:
-            pairs.append((t[:120], a[:80]))
-    if not pairs:
-        s = re.sub(r"^\s*دانلود\s*آهنگ\s*", "", (text or "").strip())[:120]
-        s = re.sub(r"\s*با\s*متن.*$", "", s).strip()
-        s = re.sub(r"\s*\|\s*.*$", "", s).strip()
-        if s:
-            pairs.append((s, ""))
-    return pairs
+def _fam_wp_artist_archive(base: str, artist: str, deadline: float = 0.0):
+    """آرشیوِ کاملِ آهنگ‌های یک خواننده در وردپرس: برچسبِ خواننده ← همهٔ پست‌هایش.
 
-
-def _fam__text_score(text: str, want_titles: list, want_artists: list, allow_variant: bool = False) -> float:
-    """امتیاز تطبیق یک متنِ نتیجهٔ جستجو (بدون باز کردن صفحه)."""
-    return _fam__match_score(_fam__pairs_from_text(text), want_titles, want_artists, allow_variant)
-
-
-def _fam_search_site(site: dict, query: str, limit: int = 6, deadline: float = 0.0,
-                allow_variant: bool = False, titles=None, artists=None) -> list:
-    """جستجوی یک سایت ← فهرست کاندیداها (dict). هر کاندیدا یک صفحهٔ آهنگِ قابل‌دانلود است."""
-    base = site.get("base", "").rstrip("/")
-    site_host = _fam__host(base)
-    key = site.get("key")
-    if _SITE_DEAD.get(key, 0) > time.time():
+    این عمیق‌ترین لایهٔ جستجوست: «همهٔ آهنگ‌های این خواننده» در یک درخواست،
+    بعد نامِ آهنگ در بینشان پیدا می‌شود (حتی اگر عنوانِ سایت متفاوت باشد).
+    → [(لینک، عنوانِ نتیجه)]"""
+    artist = (artist or "").strip()
+    if not artist or (deadline and time.monotonic() > deadline):
         return []
-    fails = 0
-    results = []
-    for tmpl in site.get("search", []):
-        if deadline and time.monotonic() > deadline:
-            break
-        url = tmpl.replace("{q}", _fam_up.quote(query))
-        st, html = _fam__get(url, timeout=18)
-        if st != 200 or not html:
-            fails += 1
-            _fam__log(f"{site.get('key')}: جستجو جواب نداد ({st}) ← {url[:90]}")
-            if st in (0, 403, 401, 503):
-                _SITE_DEAD[key] = time.time() + 1800      # این سایت از این سرور بسته است؛ نیم‌ساعت دیگر امتحان نشود
-                break
+    ck = ("wptags", base, artist)
+    tags = _fam_cache_get(ck, _fam__CACHE_TTL)
+    if tags is None:
+        tags = _fam_get_json(base.rstrip("/") + "/wp-json/wp/v2/tags?search=" +
+                             _fam_up.quote(artist) + "&per_page=10", timeout=12) or []
+        _fam_cache_put(ck, tags)
+    if not isinstance(tags, list):
+        return []
+    want = set(_fam_tokens(artist))
+    best, best_n = None, 0
+    for t in tags:
+        if not isinstance(t, dict):
             continue
-        anchors = _fam__anchors_in(html, url, site_host)
-        if not anchors:
+        name = str(t.get("name") or "")
+        cnt = int(t.get("count") or 0)
+        if cnt < 3:
             continue
-        # نمره‌دهی از روی متنِ نتیجه (قبل از باز کردن صفحه) تا فقط چند صفحهٔ محتمل باز شود
-        scored = []
-        for idx, (lk, txt) in enumerate(anchors):
-            sc = _fam__text_score(txt, titles or [query], artists or [], allow_variant)
-            scored.append((-sc, idx, lk, txt))
-        scored.sort()
-        _fam__log(f"{site.get('key')}: {len(anchors)} نتیجه برای «{query}»")
-        picks, seen_pk = [], set()
-        for s_ in scored:
-            if len(picks) >= 4:
-                break
-            if s_[0] <= -0.6 or len(picks) < 2:
-                if s_[2] not in seen_pk:
-                    seen_pk.add(s_[2])
-                    picks.append(s_)
-        for _neg, _idx, lk, txt in picks:
+        tt = set(_fam_tokens(name))
+        if want and not (want & tt):
+            continue
+        if cnt > best_n:
+            best, best_n = t, cnt
+    if not best:
+        return []
+    ck2 = ("wpposts", base, str(best.get("id")))
+    posts = _fam_cache_get(ck2, _fam__CACHE_TTL)
+    if posts is None:
+        posts = []
+        for pg in range(1, 4):                    # تا ۳ صفحه (۱۰۰ تایی) از آرشیوِ خواننده
             if deadline and time.monotonic() > deadline:
                 break
-            st2, ph = _fam__get(lk, timeout=15, referer=url)
-            if st2 != 200 or not ph:
-                continue
-            medias = _fam_media_links(ph, lk)
-            if not medias:
-                continue
-            meta = _fam__parse_page_meta(ph)
-            pairs = _fam__pairs_from(meta, medias)
-            sc = _fam__match_score(pairs, titles or [query], artists or [], allow_variant)
-            if sc <= 0:
-                sc = max(sc, _fam__text_score(txt, titles or [query], artists or [], allow_variant) * 0.9)
-            results.append({"site": site.get("key"), "label": site.get("label"),
-                            "page_url": lk, "media": medias, "meta": meta, "score": sc,
-                            "pairs": pairs})
-            if len(results) >= limit:
+            batch = _fam_get_json(base.rstrip("/") + f"/wp-json/wp/v2/posts?tags={best.get('id')}"
+                                  f"&per_page=100&page={pg}&_fields=id,title,link", timeout=15) or []
+            if not isinstance(batch, list) or not batch:
                 break
-        if results:
-            break
-    return results
+            posts.extend(batch)
+            if len(batch) < 100:
+                break
+        _fam_cache_put(ck2, posts)
+    out = []
+    for p in (posts if isinstance(posts, list) else []):
+        if not isinstance(p, dict):
+            continue
+        u = p.get("link") or ""
+        t = (p.get("title") or {})
+        t = t.get("rendered", "") if isinstance(t, dict) else str(t)
+        if u and t:
+            out.append((u, re.sub(r"<[^>]+>", " ", str(t)).strip()[:250]))
+    _fam_log(f"آرشیوِ خواننده در {base}: {len(out)} آهنگ")
+    return out
+
+
+def _fam_wp_search(base: str, query: str, deadline: float = 0.0, limit: int = 25):
+    """(/wp-json/wp/v2/search) → [(لینک, عنوانِ نتیجه)]"""
+    if deadline and time.monotonic() > deadline:
+        return []
+    url = (base.rstrip("/") + "/wp-json/wp/v2/search?search=" + _fam_up.quote(query) +
+           "&per_page=40&subtype=post")
+    data = _fam_cache_get(("wp", base, query), _fam__CACHE_TTL)
+    if data is None:
+        data = _fam_get_json(url, timeout=12)
+        if data is None:
+            alt = (base.rstrip("/") + "/wp-json/wp/v2/posts?search=" + _fam_up.quote(query) +
+                   f"&per_page={limit}&_fields=id,title,link")
+            data = _fam_get_json(alt, timeout=12)
+            if data:
+                data = [{"title": (p.get("title") or {}).get("rendered", ""), "url": p.get("link", "")}
+                        for p in data if isinstance(p, dict)]
+        if data is not None:
+            _fam_cache_put(("wp", base, query), data)
+    if not isinstance(data, list):
+        return []
+    out = []
+    for it in data:
+        if not isinstance(it, dict):
+            continue
+        u = it.get("url") or it.get("link") or ""
+        t = it.get("title") or ""
+        if isinstance(t, dict):
+            t = t.get("rendered", "")
+        if u and t:
+            out.append((u, re.sub(r"<[^>]+>", " ", str(t)).strip()[:250]))
+    return out
 
 
 # ──────────────────────────────────────────────────────────────────────────────
-# ۵) دانلود
+# ۵) لایهٔ ۲ — جستجوی HTML خودِ سایت
 # ──────────────────────────────────────────────────────────────────────────────
-def _fam__looks_audio(path: str) -> bool:
+def _fam_anchors_in(page_html: str, base_url: str, site_host: str) -> list:
+    """[(لینک صفحهٔ آهنگ, متنِ همان نتیجه)]"""
+    out, seen = [], set()
+
+    def _add(u, text):
+        if not u or u in seen:
+            return
+        seen.add(u)
+        out.append((u, re.sub(r"\s+", " ", (text or ""))[:400]))
+
+    items = []
+    try:
+        from bs4 import BeautifulSoup
+        soup = BeautifulSoup(page_html, "html.parser")
+        for a in soup.find_all("a"):
+            href = a.get("href") or ""
+            ctx = ""
+            par = a
+            for _ in range(3):
+                par = getattr(par, "parent", None)
+                if par is None:
+                    break
+                txt = par.get_text(" ", strip=True)
+                if len(txt) > len(a.get_text(" ", strip=True)) + 15:
+                    ctx = txt
+                    break
+            items.append((href, (a.get_text(" ", strip=True) + " " + ctx)[:400]))
+    except Exception:
+        for m in re.finditer(r"<a[^>]+href=[\"']([^\"']+)[\"'][^>]*>(.*?)</a>", page_html or "", re.I | re.S):
+            txt = re.sub(r"<[^>]+>", " ", m.group(2))
+            items.append((m.group(1), re.sub(r"\s+", " ", _fam_html.unescape(txt))[:400]))
+
+    for href, text in items:
+        u = _fam_abs(base_url, href)
+        if not u:
+            continue
+        h = _fam_host(u)
+        if not h or not (h == site_host or h.endswith("." + site_host)):
+            continue
+        path = _fam_up.urlparse(u).path
+        if _fam__BAD_PATH.search(path):
+            continue
+        is_song = bool(_fam__SONG_PATH_RE.search(path)) or bool(re.search(r"\d{3,}", path))
+        if not is_song and "دانلود آهنگ" not in text:
+            continue
+        _add(u.split("#")[0], text)
+    return out
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# ۶) لایهٔ ۳ — DuckDuckGo با قید site:
+# ──────────────────────────────────────────────────────────────────────────────
+def _fam_ddg(q: str, limit: int = 8):
+    """جستجوی DDG (اگر پکیج نصب باشد) → [(لینک, عنوان)]"""
+    try:
+        try:
+            from ddgs import DDGS
+        except ImportError:
+            from duckduckgo_search import DDGS
+        out = []
+        with DDGS(timeout=8) as d:
+            for r in (d.text(q, max_results=limit) or []):
+                u = (r.get("href") or r.get("url") or "").strip()
+                t = (r.get("title") or r.get("body") or "").strip()
+                if u:
+                    out.append((u, t[:250]))
+        return out
+    except Exception:
+        return []
+
+
+def _fam_engine_search(site: dict, query: str, limit: int = 8):
+    """موتور جستجو با قید site: → [(لینک, عنوان)]"""
+    hosts = [h for h in (_fam_host(b) for b in (site.get("bases") or [])) if h]
+    if not hosts:
+        return []
+    q = " OR ".join(f"site:{h} {query}" for h in hosts)
+    rows = _fam_ddg(q, limit)
+    if not rows:                                     # اگر DDG نبود ⇒ موتور داخلی ربات
+        try:
+            fn = globals().get("_search_web")
+            if callable(fn):
+                for r in (fn(q, limit) or []):
+                    if isinstance(r, dict):
+                        u = (r.get("href") or r.get("url") or "").strip()
+                        t = (r.get("title") or r.get("body") or "").strip()
+                        if u:
+                            rows.append((u, t[:250]))
+        except Exception as e:
+            _fam_log(f"موتور جستجو خطا: {type(e).__name__}: {str(e)[:90]}")
+    out = []
+    for u, t in rows:
+        hu = _fam_host(u)
+        if not any(hu == h or hu.endswith("." + h) for h in hosts):
+            continue
+        if u not in [x[0] for x in out]:
+            out.append((u, t))
+    return out
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# ۷) جستجوی یک سایت → کاندیداها
+# ──────────────────────────────────────────────────────────────────────────────
+def _fam_search_site(site: dict, query: str, limit: int = 6, deadline: float = 0.0,
+                     allow_variant: bool = False, titles=None, artists=None, use_engine: bool = True) -> list:
+    """کاندیداها: [{site,label,page_url,text,score}] — فقط متن و لینک؛ صفحه بعداً باز می‌شود."""
+    key = site.get("key")
+    if _fam__SITE_DEAD.get(key, 0) > time.time():
+        return []
+    cands, seen = [], set()
+
+    def _push(u, txt):
+        if not u or u in seen:
+            return
+        seen.add(u)
+        sc = _fam_score_text(txt, titles or [query], artists or [], allow_variant)
+        if _fam__ALBUM_RE.search(txt or ""):
+            sc *= 0.5                                   # آلبوم/پلی‌لیست = فایلِ چندآهنگی، نه تک‌آهنگ
+        cands.append({"site": key, "label": site.get("label"), "page_url": u,
+                      "text": txt, "score": sc})
+
+    # ── لایهٔ ۱: REST وردپرس
+    if site.get("wp"):
+        for base in site.get("bases") or []:
+            if deadline and time.monotonic() > deadline:
+                break
+            for u, t in _fam_wp_search(base, query, deadline):
+                _push(u, t)
+            # آرشیوِ کاملِ خواننده (لایهٔ عمیق)
+            if artists and not (deadline and time.monotonic() > deadline):
+                for u, t in _fam_wp_artist_archive(base, artists[0], deadline):
+                    _push(u, t)
+            if cands:
+                break
+
+    # ── لایهٔ ۲: جستجوی HTML
+    if not cands:
+        for tmpl in site.get("search") or []:
+            if deadline and time.monotonic() > deadline:
+                break
+            url = tmpl.replace("{q}", _fam_up.quote(query))
+            ck = ("html", url)
+            html = _fam_cache_get(ck, _fam__CACHE_TTL)
+            if html is None:
+                st, html = _fam_get(url, timeout=9, deadline=deadline)
+                if st != 200 or not html:
+                    if st in (0, 403, 401, 503):
+                        _fam__SITE_DEAD[key] = time.time() + 1800
+                    continue
+                _fam_cache_put(ck, html)
+            host = _fam_host(url)
+            for u, txt in _fam_anchors_in(html, url, host):
+                _push(u, txt)
+            if cands:
+                break
+
+    # ── لایهٔ ۳: موتور جستجو با قید site:
+    if not cands and use_engine and site.get("engine"):
+        for u, t in _fam_engine_search(site, query):
+            _push(u, t)
+
+    cands.sort(key=lambda c: -c["score"])
+    _fam_log(f"{key}: {len(cands)} کاندیدا برای «{query}»")
+    return cands[:max(limit, 6)]
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# ۸) دانلود
+# ──────────────────────────────────────────────────────────────────────────────
+def _fam_looks_audio(path: str) -> bool:
     """آیا فایل واقعاً صوتی است؟ (بعضی سایت‌ها به‌جای فایل، صفحهٔ HTML برمی‌گردانند)"""
     try:
         with open(path, "rb") as fh:
@@ -722,56 +1309,47 @@ def _fam__looks_audio(path: str) -> bool:
         return False
     if head[:3] == b"ID3":
         return True
-    if len(head) >= 2 and head[0] == 0xFF and (head[1] & 0xE0) == 0xE0:      # فریم MP3
+    if len(head) >= 2 and head[0] == 0xFF and (head[1] & 0xE0) == 0xE0:
         return True
-    if head[:4] in (b"fLaC",):                                                # flac
+    if head[:4] in (b"fLaC", b"OggS", b"RIFF"):
         return True
-    if len(head) >= 12 and head[4:8] == b"ftyp":                               # m4a/mp4
-        return True
-    if head[:4] == b"OggS":
-        return True
-    if head[:4] == b"RIFF":
-        return True
-    if head[:5] == b"\xff\xfb\x00\x00\x00"[:5]:
+    if len(head) >= 12 and head[4:8] == b"ftyp":
         return True
     return False
 
 
 def _fam_download(url: str, dest_dir: str, max_bytes: int, referer: str = "", deadline: float = 0.0):
-    """دانلود با سقف حجم → (path, size) یا None."""
+    """دانلود با سقف حجم → (path, size) یا None"""
     ext = os.path.splitext(_fam_up.urlparse(url).path)[1].lower()
     if ext not in (".mp3", ".m4a", ".opus", ".aac", ".wav", ".flac"):
         ext = ".mp3"
     dest = os.path.join(dest_dir, "fa" + ext)
+    total = 0
     try:
         h = {"Referer": referer} if referer else {}
-        with _fam__SESSION.get(url, timeout=(12, 90), stream=True, headers=h, allow_redirects=True) as r:
+        with _fam__SESSION.get(url, timeout=(10, 30), stream=True, headers=h, allow_redirects=True) as r:
             if r.status_code != 200:
-                _fam__log(f"دانلود {r.status_code} ← {url[:100]}")
+                _fam_log(f"دانلود {r.status_code} ← {url[:100]}")
                 return None
-            total = 0
+            started = time.monotonic()
             with open(dest, "wb") as fh:
                 for chunk in r.iter_content(65536):
                     if not chunk:
                         continue
                     total += len(chunk)
                     if total > max_bytes:
-                        _fam__log(f"حجم از سقف گذشت ({total // 1024}KB) ← کنار گذاشته شد")
+                        _fam_log(f"حجم از سقف گذشت ({total // 1024}KB) ← کنار گذاشته شد")
                         return None
                     if deadline and time.monotonic() > deadline:
                         return None
+                    if time.monotonic() - started > 7:      # دانلودِ کند ⇒ سراغ فایلِ بعدی
+                        _fam_log("دانلود خیلی کند بود ⇒ کنار گذاشته شد")
+                        return None
                     fh.write(chunk)
     except Exception as e:
-        _fam__log(f"دانلود خطا: {type(e).__name__}: {str(e)[:120]}")
+        _fam_log(f"دانلود خطا: {type(e).__name__}: {str(e)[:110]}")
         return None
-    if total < 20_000:
-        try:
-            os.remove(dest)
-        except OSError:
-            pass
-        return None
-    if not _fam__looks_audio(dest):
-        _fam__log("فایل دانلودشده صوتی نیست (صفحهٔ خطا/HTML) ← کنار گذاشته شد")
+    if total < 20_000 or not _fam_looks_audio(dest):
         try:
             os.remove(dest)
         except OSError:
@@ -780,8 +1358,20 @@ def _fam_download(url: str, dest_dir: str, max_bytes: int, referer: str = "", de
     return dest, total
 
 
+def _fam_fetch_page(url: str, referer: str = "", deadline: float = 0.0):
+    """صفحهٔ آهنگ (با کش) → (status, html)"""
+    ck = ("page", url)
+    hit = _fam_cache_get(ck, _fam__CACHE_TTL_PAGE)
+    if hit is not None:
+        return 200, hit
+    st, html = _fam_get(url, timeout=10, referer=referer, deadline=deadline)
+    if st == 200 and html:
+        _fam_cache_put(ck, html)
+    return st, html
+
+
 # ──────────────────────────────────────────────────────────────────────────────
-# ۶) API اصلی
+# ۹) API اصلی
 # ──────────────────────────────────────────────────────────────────────────────
 def _fam_set_sites(keys: list) -> list:
     """محدود کردن فهرست سایت‌ها (مثلاً با .env: FA_MUSIC_SITES=musicdel,rozmusic)."""
@@ -792,7 +1382,7 @@ def _fam_set_sites(keys: list) -> list:
     return out or list(_fam_SITES)
 
 
-def _fam__queries(title: str, artist: str, extra: list = None) -> list:
+def _fam_queries(title: str, artist: str, extra: list = None) -> list:
     """کوئری‌های جستجو به ترتیب اولویت (نوشتار اصلی اول، نام‌های جایگزین بعد)."""
     q = []
     t, a = (title or "").strip(), (artist or "").strip()
@@ -815,10 +1405,38 @@ def _fam__queries(title: str, artist: str, extra: list = None) -> list:
     return out
 
 
+def _fam_collect(site_list, queries, deadline, allow_variant, titles, artists, max_sites_per_query=14):
+    """جستجوی هم‌زمانِ سایت‌ها روی چند کوئری → فهرست کاندیداها"""
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+    out = []
+    for qi, query in enumerate(queries):
+        if time.monotonic() > deadline - 8:
+            break
+        sites = site_list[:max_sites_per_query] if qi else site_list
+        ex = ThreadPoolExecutor(max_workers=min(12, max(1, len(sites))))
+        try:
+            futs = {ex.submit(_fam_search_site, s, query, 6, deadline, allow_variant, titles, artists, False): s
+                    for s in sites}
+            # سایت‌های کُند نباید کلِ جستجو را معطل کنند
+            for f in as_completed(futs, timeout=9):
+                try:
+                    out.extend(f.result() or [])
+                except Exception as e:
+                    _fam_log(f"جستجوی سایت خطا: {type(e).__name__}: {str(e)[:90]}")
+        except Exception:
+            pass
+        finally:
+            ex.shutdown(wait=False, cancel_futures=True)
+        out.sort(key=lambda c: -c["score"])
+        if out and out[0]["score"] >= 0.9:
+            break
+    return out
+
+
 def _fam_find_and_download(title: str, artist: str = "", out_dir: str = "", max_bytes: int = 50 * 1024 * 1024,
-                       deadline: float = 0.0, sites: list = None, allow_variant: bool = False,
-                       extra_queries: list = None, min_score: float = 0.55,
-                       extra_titles: list = None, extra_artists: list = None):
+                           deadline: float = 0.0, sites: list = None, allow_variant: bool = False,
+                           extra_queries: list = None, min_score: float = 0.55,
+                           extra_titles: list = None, extra_artists: list = None):
     """پیدا کردن و دانلود آهنگ ← dict(path, title, artist, source, page_url, quality) یا None.
 
     title/artist : اسم آهنگ/خواننده (فارسی یا لاتین)
@@ -827,6 +1445,7 @@ def _fam_find_and_download(title: str, artist: str = "", out_dir: str = "", max_
     deadline     : time.monotonic() deadline
     allow_variant: اگر True، ریمیکس/لایو/کاور هم قبول می‌شود
     """
+    from concurrent.futures import ThreadPoolExecutor
     if not title and not extra_titles:
         return None
     if not deadline:
@@ -834,56 +1453,166 @@ def _fam_find_and_download(title: str, artist: str = "", out_dir: str = "", max_
     titles = [t for t in ([title] + list(extra_titles or [])) if t]
     artists = [a for a in ([artist] + list(extra_artists or [])) if a]
     site_list = sites if sites else _fam_SITES
-    best = None
+    queries = _fam_queries(title, artist, extra_queries)
 
-    for query in _fam__queries(title, artist, extra_queries):
-        if time.monotonic() > deadline - 5:
-            break
-        for site in site_list:
-            if time.monotonic() > deadline - 5:
-                break
-            try:
-                cands = _fam_search_site(site, query, limit=4, deadline=deadline,
-                                    allow_variant=allow_variant, titles=titles, artists=artists)
-            except Exception as e:
-                _fam__log(f"{site.get('key')} خطا: {type(e).__name__}: {str(e)[:100]}")
-                continue
-            for c in cands:
-                if c["score"] >= min_score and (best is None or c["score"] > best["score"]):
-                    best = c
-            if best and best["score"] >= 0.85:
-                break
-        if best and best["score"] >= 0.9:
-            break
+    # ── مرحلهٔ ۱: جستجوی محلیِ همهٔ سایت‌ها (هم‌زمان)
+    _t0 = time.monotonic()
+    all_cands = _fam_collect(site_list, queries, deadline, allow_variant, titles, artists)
+    _fam_log(f"مرحلهٔ جستجو: {time.monotonic() - _t0:.1f}s، {len(all_cands)} کاندیدا")
+    if (not all_cands or (all_cands and all_cands[0]["score"] < 0.5)) and time.monotonic() < deadline - 15:
+        # ── مرحلهٔ ۲: موتور جستجو با قید site: (فقط سایت‌هایی که چیزی ندادند)
+        eng_sites = [s for s in site_list if s.get("engine")][:6]
+        with ThreadPoolExecutor(max_workers=min(6, max(1, len(eng_sites)))) as ex:
+            futs = [ex.submit(_fam_engine_search, s, queries[0], 8) for s in eng_sites]
+            for f in futs:
+                try:
+                    for u, t in (f.result() or []):
+                        sc = _fam_score_text(t, titles, artists, allow_variant)
+                        all_cands.append({"site": "engine", "label": "جستجوی وب", "page_url": u,
+                                          "text": t, "score": sc})
+                except Exception:
+                    pass
+        all_cands.sort(key=lambda c: -c["score"])
 
-    if not best:
-        _fam__log(f"چیزی با حداقل امتیاز {min_score} پیدا نشد")
+    if not all_cands:
+        _fam_log("هیچ کاندیدایی پیدا نشد")
         return None
+    all_cands.sort(key=lambda c: -c["score"])
 
-    # بهترین کیفیت را انتخاب کن
-    medias = sorted(best["media"], key=lambda u: (_fam__quality(u), _fam__size_of(u)), reverse=True)
-    media = None
-    for m in medias:
-        if _fam__JUNK_RE.search(_fam_up.unquote(m)):
+    _t1 = time.monotonic()
+    # ── مرحلهٔ ۳: فقط چند صفحهٔ محتمل را باز می‌کنیم (هم‌زمان)
+    picked, seen_pages = [], set()
+    for c in all_cands:
+        if c["page_url"] in seen_pages:
             continue
-        media = m
-        break
-    if not media:
+        seen_pages.add(c["page_url"])
+        picked.append(c)
+        if len(picked) >= 6:
+            break
+    _fam_log(f"{len(picked)} صفحهٔ محتمل باز می‌شود (بهترین امتیاز {all_cands[0]['score']:.2f})")
+
+    pages = {}
+    with ThreadPoolExecutor(max_workers=min(6, len(picked))) as ex:
+        futs = {ex.submit(_fam_fetch_page, c["page_url"], "", deadline): c for c in picked}
+        for f, c in futs.items():
+            try:
+                pages[c["page_url"]] = f.result()
+            except Exception:
+                pages[c["page_url"]] = (0, "")
+            if time.monotonic() > deadline - 20:
+                for f2 in futs:
+                    f2.cancel()
+                break
+
+    _fam_log(f"مرحلهٔ صفحه‌ها: {time.monotonic() - _t1:.1f}s")
+    _t2 = time.monotonic()
+    # ── مرحلهٔ ۴: انتخاب لینکِ صوتیِ درست (با نسبت‌دادن به پستِ خودش)
+    accepted = []
+    for c in picked:
+        if time.monotonic() > deadline - 12:
+            break
+        st, html = pages.get(c["page_url"], (0, ""))
+        if st != 200 or not html:
+            continue
+        medias = _fam_media_links(html, c["page_url"])
+        if not medias:
+            continue
+        meta = _fam_parse_page_meta(html)
+        page_hay = " ".join([meta.get("og", ""), meta.get("title", ""), meta.get("desc", ""),
+                             c.get("text", "")])
+        page_sc = _fam_score_text(page_hay, titles, artists, allow_variant)
+        if page_sc < min_score:
+            # اگر متنِ صفحه با نامِ خواسته‌شده (فازی و خط‌مستقل) می‌خواند ⇒ امتیاز می‌گیرد
+            mt, ma = _fam_parse_owner(meta.get("og") or meta.get("title") or "", artists)
+            fm = _fam_name_match(mt, titles)
+            fa = _fam_name_match(ma, artists) if ma else 0.0
+            if fm >= 0.62 and (fa >= 0.6 or not artists):
+                page_sc = max(page_sc, 0.85)
+        distinct = {_fam_up.unquote(m["url"]).lower() for m in medias}
+        scored = []
+        for m in medias:
+            ok, sc = _fam_media_ok(m, titles, artists)
+            if not ok and len(distinct) == 1 and page_sc >= 0.9 and m.get("own"):
+                ok, sc = True, page_sc          # فقط یک فایل در صفحه و خودِ صفحه قطعی است
+            if ok:
+                scored.append((sc, m))
+        if not scored:
+            continue
+        scored.sort(key=lambda x: -x[0])
+        if page_sc < min_score:
+            continue                      # خودِ صفحه آهنگِ خواسته‌شده نیست ⇒ فایل‌هایش هم نیست
+        for top_sc, top_m in scored[:3]:
+            if top_sc < min_score:
+                break
+            accepted.append({"site": c["site"], "label": c["label"], "page_url": c["page_url"],
+                             "media": top_m["url"], "meta": meta, "score": max(top_sc, page_sc)})
+    accepted.sort(key=lambda x: -x["score"])
+    if not accepted:
+        _fam_log(f"هیچ صفحهٔ قابل‌دانلودی با امتیاز ≥ {min_score} نبود")
         return None
-    if not os.path.isdir(out_dir):
-        os.makedirs(out_dir, exist_ok=True)
-    got = _fam_download(media, out_dir, max_bytes, referer=best["page_url"], deadline=deadline)
-    if not got:
-        return None
-    path, size = got
-    t, a = _fam__guess_title_artist(best["meta"], media)
-    if not t:
-        t = title
-    if not a:
-        a = artist
-    _fam__log(f"✔ {best['label']}: {a!r} / {t!r} — {size // 1024}KB (امتیاز {best['score']:.2f})")
-    return {"path": path, "title": t, "artist": a, "source": best["label"], "site": best["site"],
-            "page_url": best["page_url"], "quality": _fam__quality(media), "size": size, "score": best["score"]}
+
+    _fam_log(f"مرحلهٔ انتخاب فایل: {time.monotonic() - _t2:.1f}s")
+    # ── مرحلهٔ ۵: دانلود (و راستی‌آزمایی با تگ‌های ID3) — چند فایل امتحان می‌شود
+    for cand in accepted[:4]:
+        if time.monotonic() > deadline - 6:
+            break
+        media = cand["media"]
+        if not os.path.isdir(out_dir):
+            os.makedirs(out_dir, exist_ok=True)
+        _fam_log(f"دانلود: {media[:120]}")
+        got = _fam_download(media, out_dir, max_bytes, referer=cand["page_url"], deadline=deadline)
+        if not got:
+            continue
+        path, size = got
+        t_tag, a_tag = _fam_id3_tags(path)
+        if t_tag or a_tag:
+            # ۱) تگِ داخلِ فایل باید با آهنگِ خواسته‌شده بخواند
+            t_c = _fam_clean_tag(t_tag)
+            a_c = _fam_clean_tag(a_tag)
+            same_sc = _fam_same_script_score(t_c, a_c, titles, artists)
+            # ۲) و با نامِ فایل سازگار باشد (تشخیص فایلِ خراب/جایگزین)
+            stem = os.path.basename(_fam_up.unquote(media))
+            stem = re.sub(r"\.(mp3|m4a|opus|aac|wav|flac)$", "", stem, flags=re.I)
+            tag_file = _fam_score_text(f"{t_c} {a_c}", [stem], [])
+            # اگر نامِ خواسته‌شده و تگِ فایل در دو خطِ متفاوت‌اند ⇒ قابل‌سنجش نیست و
+            # فقط به سازگاریِ تگ با نامِ فایل تکیه می‌کنیم
+            _bad = not _fam_tag_ok(t_c, a_c, titles, artists)
+            if not _bad and same_sc is not None and same_sc < 0.25:
+                _bad = tag_file < 0.45
+            if _bad:
+                _fam_log(f"تگِ فایل نخواند ({t_tag!r}/{a_tag!r}) ⇒ کنار گذاشته شد")
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+                continue
+        t, a = _fam_guess_title_artist(cand["meta"], media)
+        t, a = _fam_clean_tag(t), _fam_clean_tag(a)
+        t_tag = _fam_clean_tag(t_tag)
+        a_tag = _fam_clean_tag(a_tag)
+        # اگر تگِ فایل با نامِ خواسته‌شده می‌خواند ⇒ همان نامِ خواسته‌شده (ترجیحاً فارسی) نمایش داده می‌شود
+        if t_tag:
+            mt = _fam_pick_name(t_tag, titles)
+            ma = _fam_pick_name(a_tag, artists)
+            if mt:
+                t = mt
+                if (titles and mt != titles[0] and _fam_has_persian(titles[0])
+                        and not _fam_has_persian(mt)):
+                    t = titles[0]                     # نامِ فارسیِ اصلی نمایش داده می‌شود
+            if ma:
+                a = ma
+                if (artists and ma != artists[0] and _fam_has_persian(artists[0])
+                        and not _fam_has_persian(ma)):
+                    a = artists[0]
+        if not t or t.startswith("دانلود") or t.startswith("Download"):
+            t = t_tag or title
+        if not a:
+            a = a_tag or artist
+        _fam_log(f"✔ {cand['label']}: {a!r} / {t!r} — {size // 1024}KB (امتیاز {cand['score']:.2f})")
+        return {"path": path, "title": t, "artist": a, "source": cand["label"], "site": cand["site"],
+                "page_url": cand["page_url"], "quality": _fam_quality(media), "size": size,
+                "score": cand["score"]}
+    return None
 
 _HAS_FAMUSIC = True
 
@@ -1575,7 +2304,7 @@ def _err_cause(e, n: int = 110) -> str:
 
 from concurrent.futures import TimeoutError as _FutTimeout
 BOT_VERSION = "5.0.2"   # ورژن ربات؛ در پیام «ربات روشن شد» (خط دوم) نمایش داده می‌شود
-AI_BUILD = "2026-12-13-r22-fa-music-download"   # برای اطمینان از اینکه نسخهٔ جدید روی سرور آمده؛ در لاگ [AI] start و [STARTUP] چاپ می‌شود
+AI_BUILD = "2026-12-13-r24-proxy-socks5-fix"   # برای اطمینان از اینکه نسخهٔ جدید روی سرور آمده؛ در لاگ [AI] start و [STARTUP] چاپ می‌شود
 _AI_CALL_POOL = ThreadPoolExecutor(max_workers=48, thread_name_prefix="ai-call")
 from concurrent.futures import wait as _fut_wait, FIRST_COMPLETED as _FUT_FIRST
 
@@ -11824,10 +12553,10 @@ _AI_SELF_FEATURES = (
     "تلگرام فهرست اعضا را به ربات نمی‌دهد پس «همه اعضا» یعنی مدیرها و کسانی که ربات پیامشان را دیده؛ تگ‌ها ۱۰ نفر ۱۰ نفر می‌آیند، سقف ۳۰۰ نفر، و بین دو تگ ۶۰ ثانیه فاصله لازم است. غیرادمین بنویسد بی‌صدا نادیده گرفته می‌شود و ربات باید در گروه ادمین باشد.\n"
     "صدا زدن یک نفر مشخص: «نخود به نیما بگو بیاد» یا ریپلای روی پیام کسی و «نخود بهش بگو ...»؛ تا ۳ نفر در یک درخواست و هرگز همهٔ گروه.\n"
     "ری‌اکشن: «نخود روی پیامم ری‌اکشن قلب بزن» (بوس، آتیش، لایک، خنده ...)؛ ری‌اکشن خودکار به حس پیام هم دارم؛ ادمین‌ها با /react وضعیت را می‌بینند و با /react on یا /react off خاموش و روشنش می‌کنند.\n"
-    "پروکسی تلگرام: «پروکسی بده» یا «۳ تا پروکسی بدید» یا /proxy؛ ۱ تا ۵ تا (پیش‌فرض ۳) با دکمهٔ اتصال و دکمهٔ «پروکسی دیگه»؛ فقط پروکسی تلگرامه، نه VPN.\n"
+    "پروکسی تلگرام: «پروکسی بده» یا «۳ تا پروکسی بدید» یا /proxy؛ ۱ تا ۵ تا (پیش‌فرض ۳) با دکمهٔ اتصال (MTProxy) و دکمهٔ «کپی» (SOCKS5) و دکمهٔ «پروکسی دیگه»؛ فقط پروکسی تلگرامه، نه VPN.\n"
     "نقشه: /map یا /لوکیشن یا /نقشه یا مثلاً «کافهٔ نزدیک ... کجاست». خواندن لینک: /read لینک و سؤال (یا ریپلای روی پیام لینک‌دار و /read).\n"
     "فایل: هر چیزی را می‌توانم به txt، md، html، json، csv، xml، yaml، pdf، docx، xlsx یا فایل کد تبدیل کنم؛ فایل pdf، docx، xlsx، csv، json، متنی و کد را هم می‌خوانم.\n"
-    "آهنگ بیشتر: «نخود آهنگ X رو بفرست» یا «نخود یه آهنگ دلی بفرست» (خودم انتخاب می‌کنم) فایل آهنگ را می‌فرستم؛ اگر نسخهٔ کاملش پیدا شود (از سایت‌های موزیک فارسی مثل موزیکدل/رز موزیک/آپ موزیک، یا SoundCloud/آرشیو با دانلود آزاد) خودِ فایل کامل ارسال می‌شود و اسم سایت در کپشن می‌آید، وگرنه پیش‌نمایش رسمی ۳۰ ثانیه‌ای با دکمهٔ لینک اسپاتیفای/اپل‌موزیک (هرگز ادعا نکن فایل کامل فرستاده‌ای و اسم فایل داخل [ ] ننویس)؛ «آهنگ این ریل چیه» با لینک ریل یا ریپلای روی ویدیو.\n"
+    "آهنگ بیشتر: «نخود آهنگ X رو بفرست» یا «نخود یه آهنگ دلی بفرست» (خودم انتخاب می‌کنم) فایل آهنگ را می‌فرستم؛ اگر نسخهٔ کاملش پیدا شود (از سایت‌های موزیک فارسی: موزیکدل، رز موزیک، آپ موزیک، آپارات موزیک، نیک موزیک، سویل موزیک، موزیکفا و … — یا SoundCloud/آرشیو با دانلود آزاد) خودِ فایل کامل ارسال می‌شود و اسم سایت در کپشن می‌آید، وگرنه پیش‌نمایش رسمی ۳۰ ثانیه‌ای با دکمهٔ لینک اسپاتیفای/اپل‌موزیک (هرگز ادعا نکن فایل کامل فرستاده‌ای و اسم فایل داخل [ ] ننویس)؛ «آهنگ این ریل چیه» با لینک ریل یا ریپلای روی ویدیو.\n"
     "حافظه: گفتگوی گروه را تا حدود ۲۴ ساعت (۴۰ پیام آخر) یادم می‌ماند. جوین اجباری و ضد اسپم هم دارم (۵ درخواست در ۵ ثانیه محدودیت موقت می‌آورد).\n"
     "مدیریت گروه (ادمین): «پنل» (امنیت فایل‌ها و روزنامهٔ شبانه)؛ /enforce وضعیت، /enforce on و /enforce off برای اقدام خودکار روی فایل خطرناک.\n"
     "فهرست کامل دستورها: «راهنما گروه».\n"
@@ -28573,7 +29302,7 @@ _PX_ICON = {3: "✅", 2: "🟢", 1: "🟡"}
 
 
 def _px_render(res: dict, n: int):
-    """نتیجهٔ tg_proxy.get_working → (متن HTML، کیبورد). زیر هر پروکسی: [🔌 اتصال] [✅ وصل شد] [❌ نشد]."""
+    """نتیجهٔ tg_proxy.get_working → (متن HTML، کیبورد). زیر هر پروکسی: [🔌 اتصال] یا [📋 کپی] + [✅] [❌]."""
     items = res.get("items") or []
     if not items:
         err = res.get("err")
@@ -28584,10 +29313,12 @@ def _px_render(res: dict, n: int):
         else:
             txt = "الان هیچ پروکسی سالمی پیدا نکردم 😕 چند دقیقه دیگه دوباره بگو."
         return txt, None
+
     lines = ["🛡 <b>پروکسی‌های تلگرام</b> (اسکن‌شده)", ""]
-    kb = InlineKeyboardMarkup(row_width=3)
     levels = set()
     any_iran = False
+    n_socks = 0
+    specs = []                      # هر ردیف: (نوع, برچسب, داده)
     for i, it in enumerate(items, 1):
         lv = int(it.get("level") or 1)
         levels.add(lv)
@@ -28598,23 +29329,63 @@ def _px_render(res: dict, n: int):
             extra, any_iran = " 🇮🇷", True
         elif int(it.get("ok_votes") or 0) > 0:
             extra = " 👍" + str(int(it["ok_votes"])).translate(_PX_DIGITS)
-        lines.append(f"{icon} {num}) <code>{html.escape(str(it['server']))}</code> : <code>{it['port']}</code>{extra}")
+        kind = it.get("kind") or "mtproto"
+        host = html.escape(str(it["server"]))
+        port = it["port"]
         sid = it.get("sid") or ""
-        row = [InlineKeyboardButton(f"🔌 اتصال {num}", url=_tgp.tme_link(it))]
-        if sid:
-            row += [InlineKeyboardButton("✅ وصل شد", callback_data=f"{_PX_CB}v:1:{sid}"),
-                    InlineKeyboardButton("❌ نشد", callback_data=f"{_PX_CB}v:0:{sid}")]
-        kb.row(*row)
-    kb.add(InlineKeyboardButton("🔄 پروکسی دیگه", callback_data=f"{_PX_CB}more:{n}"))
+        if kind == "socks5":
+            n_socks += 1
+            lines.append(f"🧦 {num}) <b>SOCKS5</b> · <code>{host}</code> : <code>{port}</code>{extra}")
+            specs.append(("copy", f"📋 کپی {num}", f"{it['server']}:{port}", sid))
+        else:
+            lines.append(f"{icon} {num}) <b>MTProto</b> · <code>{host}</code> : <code>{port}</code>{extra}")
+            specs.append(("url", f"🔌 اتصال {num}", _tgp.tme_link(it), sid))
+
+    def _build(with_copy: bool):
+        kb = InlineKeyboardMarkup(row_width=3)
+        for typ, label, data, sid in specs:
+            row = []
+            if typ == "copy":
+                if with_copy:
+                    row.append(InlineKeyboardButton(label, copy_text=data))
+            else:
+                row.append(InlineKeyboardButton(label, url=data))
+            if sid:
+                row += [InlineKeyboardButton("✅ وصل شد", callback_data=f"{_PX_CB}v:1:{sid}"),
+                        InlineKeyboardButton("❌ نشد", callback_data=f"{_PX_CB}v:0:{sid}")]
+            if row:
+                kb.row(*row)
+        kb.add(InlineKeyboardButton("🔄 پروکسی دیگه", callback_data=f"{_PX_CB}more:{n}"))
+        return kb
+
+    kb = None
+    try:
+        kb = _build(True)
+    except Exception as e:                      # نسخهٔ قدیمی Bot API دکمهٔ copy_text را نمی‌شناسد
+        logger.info(f"[PROXY] دکمهٔ کپی پشتیبانی نشد: {_err_cause(e)}")
+        try:
+            kb = _build(False)
+        except Exception:
+            kb = None
+    if n_socks and kb is None:
+        lines.append("🧦 SOCKS5: آدرس را دستی کپی کن و در تلگرام "
+                     "<b>Settings → Advanced → Proxy → Add proxy → SOCKS5</b> بگذار.")
+        lines.append("")
+
     lines.append("")
-    lines.append("روی «اتصال» بزن تا خودش توی تلگرام اضافه بشه؛ بعدش ✅ یا ❌ بزن تا دفعهٔ بعد بهترین‌ها اول بیان.")
+    if n_socks:
+        lines.append("🧦 SOCKS5: دکمهٔ «کپی» را بزن، بعد توی تلگرام: "
+                     "<b>Settings → Advanced → Proxy → Add proxy → SOCKS5</b> و آدرس کپی‌شده را بذار.")
+        lines.append("")
+    lines.append("روی «اتصال» بزن تا MTProxy خودش توی تلگرام اضافه بشه؛ بعدش ✅ یا ❌ بزن تا دفعهٔ بعد بهترین‌ها اول بیان.")
     if levels != {3}:
         lines.append("✅ وصل‌شدن تا تلگرام تأیید شد · 🟢 کلید تأیید شد · 🟡 فقط پورت بازه (تأیید ضعیف‌تر)")
     if any_iran:
         lines.append("🇮🇷 = از دید ایران هم تست شده · 👍 = بقیه گفتن وصل شد")
         lines.append("<i>اگه یکی وصل نشد بعدی رو امتحان کن.</i>")
     else:
-        lines.append("<i>اسکن از سرور ربات انجام شده، نه از ایران؛ پس ممکنه بعضی‌ها روی اینترنت تو وصل نشن. چندتا رو امتحان کن و نتیجه رو با ✅/❌ بگو.</i>")
+        lines.append("<i>اسکن از سرور ربات انجام شده، نه از ایران؛ پس ممکنه بعضی‌ها روی اینترنت تو وصل نشن. "
+                     "چندتا رو امتحان کن و نتیجه رو با ✅/❌ بگو.</i>")
     return "\n".join(lines), kb
 
 
@@ -28769,6 +29540,7 @@ def handle_proxy_admin(msg: types.Message):
     bot.reply_to(msg, (
         f"🛡 <b>استخر پروکسی</b>\nکاندیدا: {s['cands']} | سالم: {s['alive']} "
         f"(full {lv['full']} / tls {lv['tls']} / tcp {lv['tcp']})\n"
+        f"SOCKS5: کاندیدا {s.get('socks', 0)} | سالم {s.get('socks_alive', 0)}\n"
         f"آخرین دریافت منبع: {_px_ago(s['last_fetch'])} | آخرین دور اسکن: {_px_ago(s['last_cycle'])}\n"
         f"هندشیک MTProto (AES): {'فعال' if s['crypto'] else 'خاموش'} — بک‌اند: {s.get('aes', '?')}" + ("" if s.get('aes') == 'cryptography' else " (داخلی؛ برای سرعت بیشتر pip install cryptography)") + "\n"
         f"حداقل سطحِ دادن: {s['min_level']} | رأی کاربرها: ✅{s['votes_ok']} / ❌{s['votes_bad']} | "
