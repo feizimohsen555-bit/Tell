@@ -26,7 +26,6 @@ NOKHOD BOT v1.5  (نخود)
   گروه: /gif on|off (GIF_REPLY=0 خاموشش می‌کند)
 — ویس: تبدیل ویس به متن (/متن)، خلاصه (/خلاصه)، و پاسخ صوتی (ElevenLabs / edge-tts)؛ ویسِ گروه که کلمهٔ اولش «نخود» باشد = مثل پیام متنی «نخود ...» اجرا/جواب داده می‌شود
 — ترجمهٔ متن و ویس («نخود ترجمه کن»)
-— پروکسی تلگرام (MTProto): منبع زنده + اسکنر واقعی (tg_proxy.py)؛ «پروکسی بده» / «نخود پروکسی بده» / عامل (ابزار get_proxy)؛ دکمهٔ «پروکسی دیگه»؛ ادمین: /proxystat /proxyscan
 — پیدا کردن اسم آهنگ/شعر/فیلم از روی یک بیت یا جمله («این آهنگ از کیه؟»)
 — لینک اسپاتیفای آهنگ (با جستجوی وب، بدون کلید/API؛ «نخود لینک آهنگ X رو بده»)
 — دانلود و ارسال آهنگ: «نخود آهنگ X از Y رو بفرست» ← اول در ۱۵ سایت موزیک فارسی (موزیکدل، رز موزیک، آپ موزیک،
@@ -1932,16 +1931,6 @@ def _fam_find_and_download(title: str, artist: str = "", out_dir: str = "", max_
 _HAS_FAMUSIC = True
 
 
-# ماژول پروکسی تلگرام (فایل مستقل tg_proxy.py کنار bot.py): منبع زنده + اسکنر MTProto. اگر نبود فقط همین قابلیت غیرفعال می‌شود.
-try:
-    import tg_proxy as _tgp
-    _HAS_TGPROXY = True
-except Exception as _tgp_err:  # pragma: no cover
-    _tgp = None
-    _HAS_TGPROXY = False
-    _MOD_IMPORT_ERR["tg_proxy"] = _merr(_tgp_err)
-    print(f"[PROXY] ماژول بارگذاری نشد: {_tgp_err}", file=sys.stderr)
-
 # ماژول روزنامهٔ شبانه (فایل مستقل newspaper_service.py کنار bot.py). اگر نبود، فقط همین قابلیت غیرفعال می‌شود.
 try:
     import newspaper_service
@@ -2607,8 +2596,6 @@ def _err_cause(e, n: int = 110) -> str:
         hint = "اتصال از وسط قطع شد (Reset)؛ معمولاً فیلترینگ یا شبکهٔ ناپایدار"
     elif "certificate" in low or "ssl" in low:
         hint = "خطای TLS/گواهی"
-    elif "proxy" in low:
-        hint = "خطای پروکسی"
     elif "refused" in low or "unreachable" in low:
         hint = "اتصال رد شد/مسیر در دسترس نیست"
     else:
@@ -2619,7 +2606,7 @@ def _err_cause(e, n: int = 110) -> str:
 
 from concurrent.futures import TimeoutError as _FutTimeout
 BOT_VERSION = "5.0.2"   # ورژن ربات؛ در پیام «ربات روشن شد» (خط دوم) نمایش داده می‌شود
-AI_BUILD = "2026-12-13-r28-music-cf-reader-preview-policy"   # برای اطمینان از اینکه نسخهٔ جدید روی سرور آمده؛ در لاگ [AI] start و [STARTUP] چاپ می‌شود
+AI_BUILD = "2026-12-13-r29-no-proxy-md-fmt-chart-v2"   # برای اطمینان از اینکه نسخهٔ جدید روی سرور آمده؛ در لاگ [AI] start و [STARTUP] چاپ می‌شود
 _AI_CALL_POOL = ThreadPoolExecutor(max_workers=48, thread_name_prefix="ai-call")
 from concurrent.futures import wait as _fut_wait, FIRST_COMPLETED as _FUT_FIRST
 
@@ -6560,8 +6547,33 @@ CHART_DARK = {
 
 def _chart_theme(mode: str = "dark") -> dict:
     return CHART_LIGHT if (mode or "").lower() == "light" else CHART_DARK
-_FONT_REGULAR_PATH = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
-_FONT_BOLD_PATH = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
+# فونت‌ها به ترتیبِ اولویت؛ هرکدام که روی سرور باشد استفاده می‌شود
+_FONT_REGULAR_CANDIDATES = (
+    "/app/fonts/Vazirmatn-Regular.ttf",
+    "/usr/share/fonts/truetype/vazirmatn/Vazirmatn-Regular.ttf",
+    "/usr/share/fonts/truetype/noto/NotoSansArabic-Regular.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+)
+_FONT_BOLD_CANDIDATES = (
+    "/app/fonts/Vazirmatn-Bold.ttf",
+    "/usr/share/fonts/truetype/vazirmatn/Vazirmatn-Bold.ttf",
+    "/usr/share/fonts/truetype/noto/NotoSansArabic-Bold.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+)
+
+
+def _first_existing(paths: tuple) -> str:
+    for p_ in paths:
+        try:
+            if os.path.exists(p_):
+                return p_
+        except Exception:
+            pass
+    return paths[-1]
+
+
+_FONT_REGULAR_PATH = _first_existing(_FONT_REGULAR_CANDIDATES)
+_FONT_BOLD_PATH = _first_existing(_FONT_BOLD_CANDIDATES)
 
 # ابعاد بخش هدر بالای نمودار (پیکسل، در مقیاس نهایی تصویر خروجی)
 HEADER_WIDTH = 1400
@@ -7902,14 +7914,16 @@ def _draw_chart_panel(p_unique, ts_unique, dt_unique, x, y, line_color: str, the
 
 def _draw_header_panel(item: dict, price: float | None, diff: float | None,
                         pct: float | None, hi: float | None, lo: float | None,
-                        theme: str = "dark", bg_top=None) -> "Image.Image":
+                        theme: str = "dark", bg_top=None, last_time: str = "") -> "Image.Image":
     """
-    هدرِ کارت — نسخهٔ مینیمال:
-      ردیف ۱ : آیکون + نام (+ زیرنویسِ کد/برند)  ............  بجِ تغییر (راست)
-      خط جداکنندهٔ نازک
-      ردیف ۲ : قیمتِ بزرگ
-      ردیف ۳ : یک خطِ کم‌رنگ «بیشینه / کمینه» (بدون چیپ و بدون برچسبِ انگلیسی)
-    چیپ‌های اضافهٔ «24H» و «HIGH/LOW» حذف شدند تا هدر شلوغ نباشد.
+    هدرِ کارت — نسخهٔ «پریمیوم» و مینیمال:
+
+      ▔▔▔ (نوارِ رنگیِ بالای کارت)
+      [آیکون]  Bitcoin                          [▼ 524 (0.81%)]
+               BTC · @nokhudbot
+      ─────────────────────────────────────────────
+      64,500                                  ۱۴:۳۲
+      کمینه 64,212  ├──────●────────┤  بیشینه 65,897
     """
     from PIL import Image, ImageDraw, ImageFilter
 
@@ -7931,13 +7945,14 @@ def _draw_header_panel(item: dict, price: float | None, diff: float | None,
         ).crop((0, 0, HEADER_WIDTH, HEADER_HEIGHT))
     base = bg_top.convert("RGBA").resize((W, H), Image.Resampling.BICUBIC)
 
-    f_name = _load_font(_FONT_BOLD_PATH, s(46))
+    f_name = _load_font(_FONT_BOLD_PATH, s(48))
     f_meta = _load_font(_FONT_REGULAR_PATH, s(26))
     f_diff = _load_font(_FONT_BOLD_PATH, s(34))
-    f_pct = _load_font(_FONT_BOLD_PATH, s(28))
-    f_price = _load_font(_FONT_BOLD_PATH, s(96))
-    f_hl = _load_font(_FONT_REGULAR_PATH, s(27))
-    f_hlv = _load_font(_FONT_BOLD_PATH, s(27))
+    f_pct = _load_font(_FONT_REGULAR_PATH, s(28))
+    f_price = _load_font(_FONT_BOLD_PATH, s(100))
+    f_hl = _load_font(_FONT_REGULAR_PATH, s(26))
+    f_hlv = _load_font(_FONT_BOLD_PATH, s(28))
+    f_time = _load_font(_FONT_REGULAR_PATH, s(24))
 
     meas = ImageDraw.Draw(Image.new("L", (1, 1)))
 
@@ -7960,8 +7975,17 @@ def _draw_header_panel(item: dict, price: float | None, diff: float | None,
             pts = [(x0, cy - h / 2.0), (x0 + w, cy - h / 2.0), (x0 + w / 2.0, cy + h / 2.0)]
         tris.append((pts, color))
 
-    pad_x, top_y, icon_size = 60, 54, 104
+    pad_x, top_y, icon_size = 60, 52, 104
     right_x = HEADER_WIDTH - pad_x
+
+    # ── نوارِ رنگیِ بالای کارت (با محو شدن به سمت چپ) ────────────────────────
+    _bar_h = 7
+    _bar = Image.new("RGBA", (W, s(_bar_h)), tuple(acc_rgb) + (255,))
+    _mask = Image.new("L", (W, 1))
+    for _x in range(W):
+        _mask.putpixel((_x, 0), int(255 * min(1.0, 0.35 + 0.65 * (_x / W) ** 2.2)))
+    _bar.putalpha(_mask.resize((W, s(_bar_h))))
+    base.alpha_composite(_bar, (0, 0))
 
     # ── آیکون: حلقهٔ نازک + هالهٔ خیلی ملایم ─────────────────────────────────
     cx, cy_i = pad_x + icon_size / 2.0, top_y + icon_size / 2.0
@@ -7977,7 +8001,7 @@ def _draw_header_panel(item: dict, price: float | None, diff: float | None,
     # ── نام + زیرنویس ────────────────────────────────────────────────────────
     text_x = pad_x + icon_size + 28
     name_text = item.get("en") or item.get("fa") or (item.get("ab") or "").upper()
-    texts.append((text_x, top_y + 30, name_text, f_name, th["text"], "lm"))
+    texts.append((text_x, top_y + 28, name_text, f_name, th["text"], "lm"))
     meta_parts = []
     code_text = (item.get("ab") or "").upper()
     if code_text:
@@ -7985,7 +8009,7 @@ def _draw_header_panel(item: dict, price: float | None, diff: float | None,
     if CHART_BRAND:
         meta_parts.append(CHART_BRAND)
     if meta_parts:
-        texts.append((text_x, top_y + 74, " · ".join(meta_parts), f_meta, th["subtle"], "lm"))
+        texts.append((text_x, top_y + 72, " · ".join(meta_parts), f_meta, th["subtle"], "lm"))
 
     # ── بجِ تغییر (راستِ ردیفِ اول) ───────────────────────────────────────────
     if diff is None:
@@ -8017,26 +8041,43 @@ def _draw_header_panel(item: dict, price: float | None, diff: float | None,
     if pct_s:
         texts.append((cx + val_w, b_cy + 1, f" ({pct_s})", f_pct, accent, "lm"))
 
-    # ── خط جداکنندهٔ نازک ────────────────────────────────────────────────────
-    sep_y = 182
-    sep_col = tuple(_mix_rgb(th["bg"], th["text"], 0.16)) + (255,)
+    # ── خط جداکننده ───────────────────────────────────────────────────────────
+    sep_y = 186
+    sep_col = tuple(_mix_rgb(th["bg"], th["text"], 0.15)) + (255,)
     sd.rectangle((s(pad_x), s(sep_y), s(right_x), s(sep_y + 1)), fill=sep_col)
 
-    # ── قیمتِ بزرگ ───────────────────────────────────────────────────────────
+    # ── قیمتِ بزرگ + زمانِ به‌روزرسانی ────────────────────────────────────────
     price_str = fmt_item_price(price, item) if price is not None else "—"
-    texts.append((pad_x, 272, price_str, f_price, th["text"], "lm"))
+    texts.append((pad_x, 268, price_str, f_price, th["text"], "lm"))
+    if last_time:
+        texts.append((right_x, 262, last_time, f_time, th["subtle"], "rm"))
 
-    # ── یک خطِ کم‌رنگ: بیشینه / کمینه (بدون چیپ) ───────────────────────────
-    hl_cy = 392
-    hx = pad_x
-    hi_s = fmt_item_price(hi, item) if hi is not None else "—"
+    # ── نوارِ بازهٔ ۲۴ ساعته (کمینه ⟵ جای فعلی ⟶ بیشینه) ────────────────────
+    hl_cy = 396
     lo_s = fmt_item_price(lo, item) if lo is not None else "—"
-    # ترتیبِ خواندنِ فارسی: کمینه (چپ) … بیشینه (راست)
-    for label, val, val_c in (("کمینه", lo_s, CHART_DOWN_COLOR), ("بیشینه", hi_s, CHART_UP_COLOR)):
-        texts.append((hx, hl_cy, label, f_hl, th["subtle"], "lm"))
-        hx += tw(label, f_hl) + 10
-        texts.append((hx, hl_cy, val, f_hlv, val_c, "lm"))
-        hx += tw(val, f_hlv) + 30
+    hi_s = fmt_item_price(hi, item) if hi is not None else "—"
+    texts.append((pad_x, hl_cy, lo_s, f_hlv, CHART_DOWN_COLOR, "lm"))
+    texts.append((right_x, hl_cy, hi_s, f_hlv, CHART_UP_COLOR, "rm"))
+    # ریلِ نازک با نشانگرِ جای فعلی
+    rail_y = hl_cy + 26
+    rail_x0, rail_x1 = pad_x + tw(lo_s, f_hlv) + 16, right_x - tw(hi_s, f_hlv) - 16
+    if rail_x1 - rail_x0 > 120:
+        track = tuple(_mix_rgb(th["bg"], th["text"], 0.22)) + (255,)
+        sd.rounded_rectangle((s(rail_x0), s(rail_y - 2), s(rail_x1), s(rail_y + 2)),
+                             radius=s(2), fill=track)
+        try:
+            ratio = 0.0
+            if price is not None and hi is not None and lo is not None and hi > lo:
+                ratio = max(0.0, min(1.0, (price - lo) / (hi - lo)))
+        except Exception:
+            ratio = 0.0
+        mx = rail_x0 + (rail_x1 - rail_x0) * ratio
+        sd.rounded_rectangle((s(rail_x0), s(rail_y - 2), s(max(rail_x0 + 3, mx)), s(rail_y + 2)),
+                             radius=s(2), fill=tuple(acc_rgb) + (150,))
+        sd.ellipse((s(mx - 7), s(rail_y - 7), s(mx + 7), s(rail_y + 7)), fill=tuple(acc_rgb) + (255,))
+    # برچسبِ کمینه/بیشینه زیرِ اعداد
+    texts.append((pad_x, hl_cy + 44, "کمینهٔ ۲۴س", f_hl, th["subtle"], "lm"))
+    texts.append((right_x, hl_cy + 44, "بیشینهٔ ۲۴س", f_hl, th["subtle"], "rm"))
 
     # ── ترکیب ────────────────────────────────────────────────────────────────
     img = Image.alpha_composite(base, shapes)
@@ -8178,9 +8219,14 @@ def generate_chart_image(item: dict, theme: str = "dark"):
             # رنگ درخشش پس‌زمینه = همان رنگ تغییر قیمت هدر (سبز/قرمز)
             _hdr_accent = CHART_UP_COLOR if is_up else CHART_DOWN_COLOR
             composite = _make_card_background(HEADER_WIDTH, total_h, theme, _hdr_accent)
+            try:
+                _lt = _to_tehran(dt_arr[-1]).strftime("%H:%M")
+            except Exception:
+                _lt = ""
             header_img = _draw_header_panel(
                 item, price, diff, pct, hi_val, lo_val, theme=theme,
                 bg_top=composite.crop((0, 0, HEADER_WIDTH, HEADER_HEIGHT)),
+                last_time=_lt,
             )
             chart_img = _draw_chart_panel(p_unique, ts_unique, dt_unique, x, y, line_color, theme=theme)
             composite.alpha_composite(header_img, (0, 0))
@@ -12858,7 +12904,6 @@ _AI_SELF_FEATURES = (
     "تلگرام فهرست اعضا را به ربات نمی‌دهد پس «همه اعضا» یعنی مدیرها و کسانی که ربات پیامشان را دیده؛ تگ‌ها ۱۰ نفر ۱۰ نفر می‌آیند، سقف ۳۰۰ نفر، و بین دو تگ ۶۰ ثانیه فاصله لازم است. غیرادمین بنویسد بی‌صدا نادیده گرفته می‌شود و ربات باید در گروه ادمین باشد.\n"
     "صدا زدن یک نفر مشخص: «نخود به نیما بگو بیاد» یا ریپلای روی پیام کسی و «نخود بهش بگو ...»؛ تا ۳ نفر در یک درخواست و هرگز همهٔ گروه.\n"
     "ری‌اکشن: «نخود روی پیامم ری‌اکشن قلب بزن» (بوس، آتیش، لایک، خنده ...)؛ ری‌اکشن خودکار به حس پیام هم دارم؛ ادمین‌ها با /react وضعیت را می‌بینند و با /react on یا /react off خاموش و روشنش می‌کنند.\n"
-    "پروکسی تلگرام: «پروکسی بده» یا «۳ تا پروکسی بدید» یا /proxy؛ ۱ تا ۵ تا (پیش‌فرض ۳) با دکمهٔ اتصال (MTProxy) و دکمهٔ «کپی» (SOCKS5) و دکمهٔ «پروکسی دیگه»؛ فقط پروکسی تلگرامه، نه VPN.\n"
     "نقشه: /map یا /لوکیشن یا /نقشه یا مثلاً «کافهٔ نزدیک ... کجاست». خواندن لینک: /read لینک و سؤال (یا ریپلای روی پیام لینک‌دار و /read).\n"
     "فایل: هر چیزی را می‌توانم به txt، md، html، json، csv، xml، yaml، pdf، docx، xlsx یا فایل کد تبدیل کنم؛ فایل pdf، docx، xlsx، csv، json، متنی و کد را هم می‌خوانم.\n"
     "آهنگ بیشتر: «نخود آهنگ X رو بفرست» یا «نخود یه آهنگ دلی بفرست» (خودم انتخاب می‌کنم) فایل آهنگ را می‌فرستم؛ اگر نسخهٔ کاملش پیدا شود (از سایت‌های موزیک فارسی: موزیکدل، رز موزیک، آپ موزیک، آپارات موزیک، نیک موزیک، سویل موزیک، موزیکفا و … — یا SoundCloud/آرشیو با دانلود آزاد) خودِ فایل کامل ارسال می‌شود و اسم سایت در کپشن می‌آید، وگرنه پیش‌نمایش رسمی ۳۰ ثانیه‌ای با دکمهٔ لینک اسپاتیفای/اپل‌موزیک (هرگز ادعا نکن فایل کامل فرستاده‌ای و اسم فایل داخل [ ] ننویس)؛ «آهنگ این ریل چیه» با لینک ریل یا ریپلای روی ویدیو.\n"
@@ -12879,9 +12924,9 @@ def _asks_about_bot(text: str) -> bool:
         return False
 
 
-# «با چه دستوری تگ می‌کنی؟»، «چطور پروکسی بگیرم؟»، «تگ همه رو چی بزنم؟» → فقط فهرست دقیق امکانات (_AI_SELF_FEATURES)
+# «با چه دستوری تگ می‌کنی؟»، «تگ همه رو چی بزنم؟» → فقط فهرست دقیق امکانات (_AI_SELF_FEATURES)
 # به پرامپت می‌رود، نه کارت کامل (تا حجم پرامپت بالا نرود)
-_FEAT_WORDS = (r"تگ|منشن|صدا ?زدن|ری ?اکشن|react|پروکسی|proxy|فیلتر ?شکن|پنل|روزنامه|enforce|اسکن|/?read|"
+_FEAT_WORDS = (r"تگ|منشن|صدا ?زدن|ری ?اکشن|react|پنل|روزنامه|enforce|اسکن|/?read|"
                r"لوکیشن|نقشه|map|ترجمه|خلاصه|ویس|پاورپوینت|pdf|پی ?دی ?اف|فایل|آهنگ|معرفی|پرامپت ?شخصی|"
                r"مدل|جوین|عضویت ?اجباری|ضد ?اسپم|حافظه")
 _HOW_WORDS = (r"چطور(?!ه)|چجوری|چگونه|چه ?جوری|چی ?بزنم|چی ?بنویسم|چی ?بفرستم|کجا|میشه|می ?شه|می ?تونی|می ?تونم|"
@@ -13263,21 +13308,26 @@ def _ai_strip_markdown(text: str, code_html: bool = False) -> str:
     t = re.sub(r"```[ \t]*([^\n`]*)\n(.*)$", _keep_block, t, flags=re.S)      # بلوک بسته‌نشده (جواب بریده‌شده)
     t = re.sub(r"`{1,3}([^`\n]+)`{1,3}", _keep_inline, t)                      # `inline` و ```تک‌خطی```
 
-    # ۲) حذف مارک‌داون فقط روی متن معمولی
-    t = re.sub(r"(?<![\w*])\*{2,3}(?=[^\s*])(.+?)(?<=[^\s*])\*{2,3}(?![\w*])", r"\1", t, flags=re.S)  # **bold** و ***bold-italic***
-
-    def _und(m):                                   # __bold__ (نه __init__ / __name__)
-        inner = m.group(1)
-        return m.group(0) if re.fullmatch(r"[A-Za-z0-9_]+", inner) else inner
-
-    t = re.sub(r"(?<![\w])__(?=[^\s_])(.+?)(?<=[^\s_])__(?![\w])", _und, t, flags=re.S)
-    t = re.sub(r"(?m)^[ \t]{0,3}#{1,6}[ \t]+", "", t)               # ## عنوان
-    t = re.sub(r"(?m)^[ \t]*[-*•●▪◦][ \t]+", "", t)                 # بولت اول خط
-    t = re.sub(r"(?m)^[ \t]*(?:-{3,}|\*{3,}|_{3,})[ \t]*$", "", t)  # خط جداکننده
-    t = re.sub(r"(?m)[ \t]+$", "", t)
-
     if code_html:
+        # ── مسیرِ HTML: مارک‌داون دست‌نخورده می‌ماند تا _ai_md_to_tg آن را به افکتِ تلگرام تبدیل کند
         t = _ai_escape_keep_tags(t)
+        try:
+            t = _ai_md_to_tg(t)          # **بولد** ⇒ <b> · *مورب* ⇒ <i> · > نقل ⇒ <blockquote> · - بولت ⇒ •
+        except Exception:
+            pass
+    else:
+        # ── مسیرِ متن ساده: مارک‌داون فقط حذف می‌شود (برای آهنگ‌یاب/ویس)
+        t = re.sub(r"(?<![\w*])\*{2,3}(?=[^\s*])(.+?)(?<=[^\s*])\*{2,3}(?![\w*])", r"\1", t, flags=re.S)
+
+        def _und(m):                                   # __bold__ (نه __init__ / __name__)
+            inner = m.group(1)
+            return m.group(0) if re.fullmatch(r"[A-Za-z0-9_]+", inner) else inner
+
+        t = re.sub(r"(?<![\w])__(?=[^\s_])(.+?)(?<=[^\s_])__(?![\w])", _und, t, flags=re.S)
+        t = re.sub(r"(?m)^[ \t]{0,3}#{1,6}[ \t]+", "", t)               # ## عنوان
+        t = re.sub(r"(?m)^[ \t]*[-*•●▪◦][ \t]+", "", t)                 # بولت اول خط
+        t = re.sub(r"(?m)^[ \t]*(?:-{3,}|\*{3,}|_{3,})[ \t]*$", "", t)  # خط جداکننده
+    t = re.sub(r"(?m)[ \t]+$", "", t)
 
     # ۳) کدها را سر جایشان برگردان
     def _restore(m):
@@ -13294,6 +13344,65 @@ def _ai_strip_markdown(text: str, code_html: bool = False) -> str:
         return "<pre><code%s>%s</code></pre>" % (cls, esc)
 
     return re.sub(r"\x00(\d+)\x00", _restore, t)
+
+
+def _ai_md_to_tg(text: str) -> str:
+    """مارک‌داونِ متنِ جواب ⇒ افکت‌های HTMLِ تلگرام.
+
+    **درش** ⇒ <b> · *مورب* ⇒ <i> · ~~خط‌خورده~~ ⇒ <s> · ||راز|| ⇒ <tg-spoiler>
+    · [متن](لینک) ⇒ <a href> · # عنوان ⇒ <b> · > نقل ⇒ <blockquote> · - بولت ⇒ •
+    · خط جداکننده ⇒ ─────
+    (این تابع بعد از escape صدا زده می‌شود ⇒ تگ‌های تازه escape نمی‌شوند)"""
+    if not text or ("*" not in text and "~" not in text and "|" not in text
+                    and "[" not in text and ">" not in text and "#" not in text):
+        return text
+    out = []
+    lines = text.split("\n")
+    i = 0
+    while i < len(lines):
+        ln = lines[i]
+        # ── بلوکِ نقل (> ) ────────────────────────────────────────────────
+        if ln.lstrip().startswith("&gt;"):
+            buf = []
+            while i < len(lines) and lines[i].lstrip().startswith("&gt;"):
+                buf.append(re.sub(r"^\s*&gt;\s?", "", lines[i]))
+                i += 1
+            body = "<br>".join(x.strip() for x in buf if x.strip())
+            if body:
+                out.append(f"<blockquote>{body}</blockquote>")
+            continue
+        # ── خط جداکننده ───────────────────────────────────────────────────
+        if re.match(r"^\s*(-{3,}|\*{3,}|_{3,})\s*$", ln) and not ln.strip().startswith("&lt;pre"):
+            out.append("──────────")
+            i += 1
+            continue
+        # ── عنوانِ مارک‌داون ⇒ بولد ────────────────────────────────────────
+        m = re.match(r"^\s*#{1,6}\s+(.+?)\s*#*\s*$", ln)
+        if m:
+            out.append(f"<b>{m.group(1)}</b>")
+            i += 1
+            continue
+        # ── بولت ──────────────────────────────────────────────────────────
+        m = re.match(r"^(\s*)[-*•▪◦]\s+(.+)$", ln)
+        if m:
+            out.append(f"{m.group(1)}• {m.group(2)}")
+            i += 1
+            continue
+        out.append(ln)
+        i += 1
+    t = "\n".join(out)
+    # ── لینک‌ها ─────────────────────────────────────────────────────────
+    t = re.sub(r"\[([^\]\n]{1,120})\]\((https?://[^\s)]+)\)", r'<a href="\2">\1</a>', t)
+    # ── پرانتز ساده که لینک نیست ────────────────────────────────────────
+    t = re.sub(r"(?<![\w\"'(])https?://[^\s<>\)\]]+", lambda m: f'<a href="{m.group(0)}">{m.group(0)}</a>', t)
+    # ── بولد/مورب/خط‌خورده/اسپویلر ─────────────────────────────────────
+    t = re.sub(r"(?<![\w*])\*\*(?=\S)(.+?)(?<=\S)\*\*(?![\w*])", r"<b>\1</b>", t, flags=re.S)
+    t = re.sub(r"(?<![\w*\*])\*(?=\S)([^*\n]{1,300}?)(?<=\S)\*(?![\w*])", r"<i>\1</i>", t)
+    t = re.sub(r"~~(?=\S)(.+?)(?<=\S)~~", r"<s>\1</s>", t, flags=re.S)
+    t = re.sub(r"\|\|(?=\S)(.+?)(?<=\S)\|\|", r"<tg-spoiler>\1</tg-spoiler>", t, flags=re.S)
+    # ── __bold__ (مثل ** ولی با زیرخط) ────────────────────────────────────
+    t = re.sub(r"(?<![\w])__(?=\S)(.+?)(?<=\S)__(?![\w])", r"<b>\1</b>", t, flags=re.S)
+    return t
 
 
 def _ai_html_to_plain(s: str) -> str:
@@ -15079,6 +15188,8 @@ def _env_float(key: str, default: float) -> float:
 
 _WEB_HTTP_TIMEOUT = _env_float("WEB_HTTP_TIMEOUT_SEC", 4.5)
 _WEB_TOTAL_TIMEOUT = _env_float("WEB_TOTAL_TIMEOUT_SEC", 5.0)
+_WEB_CACHE_TTL = _env_float("WEB_CACHE_TTL_SEC", 180.0)     # نتیجِ جستجو ۳ دقیقه کش می‌شود
+_WEB_CACHE: dict = {}
 _WEB_DDG_GRACE = _env_float("WEB_DDG_GRACE_SEC", 1.0)
 _WEB_POOL = ThreadPoolExecutor(max_workers=max(16, int(_env_float("WEB_POOL_WORKERS", 32))), thread_name_prefix="web-search")        # درخواست‌های شبکه
 _SONG_POOL = ThreadPoolExecutor(max_workers=8, thread_name_prefix="song-multi")      # جستجوی هم‌زمانِ کوئری‌های آهنگ‌یاب
@@ -15833,6 +15944,59 @@ def _search_news_feeds(query: str, max_results: int = 5) -> list:
     return out
 
 
+def _search_bing_reader(query: str, max_results: int = 5) -> list:
+    """جستجوی بینگ از راهِ خواننده (r.jina.ai) — برای سرورهایی که موتورهای جستجو را بلاک می‌کنند.
+
+    لینک‌های ریدایرکتِ بینگ («/ck/a?…&u=a1…») دیکد می‌شوند تا آدرسِ واقعی به دست بیاید."""
+    import base64
+    try:
+        url = "https://www.bing.com/search?q=" + urllib.parse.quote(query)
+        txt = _reader_get(url, timeout=16)
+        if not txt:
+            return []
+        out, seen = [], set()
+        for m in re.finditer(r"\[([^\]]{2,140})\]\((https?://[^)\s]+)\)", txt):
+            raw_u = m.group(2)
+            if "bing.com/ck/a" in raw_u:
+                mm = re.search(r"[?&]u=a1([^&]+)", raw_u)
+                if not mm:
+                    continue
+                s_ = urllib.parse.unquote(mm.group(1)).replace("-", "+").replace("_", "/")
+                s_ += "=" * (-len(s_) % 4)
+                try:
+                    real = base64.b64decode(s_).decode("utf-8", "ignore")
+                except Exception:
+                    continue
+            else:
+                real = raw_u
+            if not real.startswith("http") or "bing.com" in real or "microsoft.com" in real:
+                continue
+            if real in seen:
+                continue
+            seen.add(real)
+            out.append({"title": re.sub(r"\s+", " ", m.group(1)).strip()[:200], "body": "",
+                        "href": real, "date": "", "src": "bing-reader"})
+            if len(out) >= max_results + 3:
+                break
+        return out
+    except Exception as e:
+        logger.info(f"[WEB] بینگ(خواننده) خطا: {_err_cause(e)}")
+        return []
+
+
+def _reader_get(url: str, timeout: float = 16.0) -> str:
+    """خواندنِ یک صفحه از راهِ خواننده (r.jina.ai) — برای سایت‌ها/موتورهایی که پشت Cloudflare هستند."""
+    try:
+        r = requests.get("https://r.jina.ai/" + url, timeout=timeout,
+                         headers={"User-Agent": "Mozilla/5.0 (compatible; NokhodBot/1.5)",
+                                  "Accept": "text/plain"})
+        if r.status_code == 200 and r.text:
+            return r.text
+    except Exception as e:
+        logger.info(f"[WEB] خواننده خطا: {type(e).__name__}")
+    return ""
+
+
 def _search_web(query: str, max_results: int = 5, fresh=None, event: bool = False, _relaxed: bool = False) -> list:
     """موتور جستجوی ربات: چند منبع هم‌زمان (نه پشت‌سرهم).
     • سؤال معمولی: DuckDuckGo + بینگ RSS + Yahoo + Mojeek (+ DDG-HTML اگر ddgs نبود/خالی داد)؛ نتایج ترکیب، بی‌تکرار و بر اساس
@@ -15845,6 +16009,12 @@ def _search_web(query: str, max_results: int = 5, fresh=None, event: bool = Fals
     t0 = time.time()
     if fresh is None:
         fresh = _web_is_fresh(query)
+    # ── کش: همان پرسشِ تکراری (در گروه‌ها خیلی تکرار می‌شود) ⇒ فوری جواب می‌دهد
+    _ck = (query.strip().lower(), int(max_results or 5), bool(fresh), bool(event))
+    _hit = _WEB_CACHE.get(_ck)
+    if _hit and (time.time() - _hit[0]) < _WEB_CACHE_TTL:
+        logger.info(f"[WEB] کش: {query[:40]!r} ({len(_hit[1])} نتیجه)")
+        return _hit[1]
     qc = _web_clean_q(query)          # نسخهٔ بدون نیم‌فاصله برای بینگ/گوگل‌نیوز/یاهو
     fetch_n = max(max_results, 8)     # از هر موتور بیشتر می‌گیریم؛ بعد از رتبه‌بندی به max_results بریده می‌شود
     # اولویت اول: SearXNG خصوصی. اگر نتیجهٔ کافی داد، موتورهای دیگر اصلاً اجرا نمی‌شوند؛ وگرنه فالبک (و نتایج SearXNG اول لیست می‌ماند)
@@ -15935,11 +16105,24 @@ def _search_web(query: str, max_results: int = 5, fresh=None, event: bool = Fals
         fresh, event, (f"searxng={len(_sx)} " if _SEARX_URL else "") + " ".join(f"{k}={len(_res(f)) if f.done() else 'pending'}" for k, f in jobs.items()), time.time() - t0, len(res),
         " || ".join(f"{r.get('date') or '-'} {(r.get('title') or '')[:40]}" for r in res[:3])))
     if res:
+        _WEB_CACHE[_ck] = (time.time(), res)
         return res
     if _use_fb and time.time() - _tfb < _total - 2:      # همه زود و خالی برگشتند (نه تایم‌اوت): اسکرپ HTML بینگ
         r2 = _search_bing_html(qc, max_results)
         if r2:
+            _WEB_CACHE[_ck] = (time.time(), r2)
             return r2
+    # ── فالبکِ آخر: بینگ از راهِ خواننده (وقتی موتورهای دیگر روی این سرور بلاک/تایم‌اوت شدند)
+    if _use_fb:
+        try:
+            r3 = _search_bing_reader(qc, max_results + 2)
+        except Exception:
+            r3 = []
+        if r3:
+            res = _web_rerank(qc, r3)[:limit]
+            _WEB_CACHE[_ck] = (time.time(), res)
+            logger.info(f"[WEB] فالبکِ خواننده: {len(res)} نتیجه ({(time.time() - t0):.1f}s)")
+            return res
     if not _relaxed:                       # جستجوی دقیق (گیومه/عملگر) هیچ نداد ← یک بار بدون گیومه
         rq = _web_relax_query(qc)
         if rq and rq != qc and len(rq) >= 3:
@@ -20566,7 +20749,7 @@ def _test_one_key(provider: str, key: str) -> dict:
                 res.update(status="limit", detail="429 محدودیت نرخ")
                 return res
             if r.status_code == 404:
-                res.update(detail="404 پروکسی/فیلتر")
+
                 return res
             if r.status_code != 200:
                 res.update(detail=f"models {r.status_code}")
@@ -25225,7 +25408,6 @@ _HELP_BUILTIN.append(_HF("🤖 گفتگو با نخود", """
 🎙 تبدیل ویس به متن
 🎵 آهنگ‌یاب
 🗺 پیدا کردن مکان
-🛰 پروکسی تلگرام
 🏷 منشن اعضا
 😍 ری‌اکشن
 
@@ -25995,29 +26177,6 @@ _HELP_BUILTIN.append(_HF("🧰 ابزارهای دیگر", """
 تو پیوی فقط لینک پین جواب می‌ده؛ جستجوی عکس مخصوص گروهه
 اگه یه وقت جواب نداد، یعنی جستجوی پینترست موقتاً قطعه؛ اون موقع لینک پین بفرست</blockquote>
 """),
-    _HS("🛰 پروکسی تلگرام", """
-<b>🛰 پروکسی تلگرام</b>
-
-اگه تلگرامت وصل نمی‌شه، پروکسی می‌دم
-
-<b>چطور استفاده کنم؟</b>
-بنویس
-<code>پروکسی بده</code>
-<code>۳ تا پروکسی بدید</code>
-<code>/proxy</code>
-یا هر جملهٔ خودمونی مثل <code>نخود تلگرامم وصل نمیشه چیزی داری</code>
-
-<b>چطور کار می‌کنه؟</b>
-👈 پروکسی MTProto از یه فهرست زنده
-👈 هر پروکسی قبل از دادن بررسی می‌شه
-👈 ۱ تا ۵ تا می‌گیری و پیش‌فرض ۳ تاست
-👈 با دکمهٔ اتصال وصل می‌شی
-👈 دکمهٔ «پروکسی دیگه» همون پیام رو با پروکسی‌های تازه عوض می‌کنه
-
-<b>خوبه بدونی</b>
-<blockquote>تو گروه حتی بدون گفتن «نخود» جواب می‌دم
-فقط پروکسی تلگرامه و VPN یا V2Ray یا کانفیگ فیلترشکن نیست</blockquote>
-"""),
     _HS("📊 پاورپوینت", """
 <b>📊 پاورپوینت به PDF</b>
 
@@ -26080,10 +26239,6 @@ _HELP_BUILTIN.append(_HS("⚡ دستورهای سریع", """
 🔗 <b>لینک</b>
 <code>/read لینک سؤال</code> خواندن لینک
 
-🛰 <b>پروکسی</b>
-<code>پروکسی بده</code> پروکسی تلگرام
-<code>/proxy</code> پروکسی تلگرام
-
 👮 <b>ادمین‌ها</b>
 <code>پنل</code> پنل گروه
 <code>تگ</code> منشن اعضا
@@ -26124,7 +26279,6 @@ _HELP_BUILTIN.append(_HS("❓ سؤال‌های رایج", """
 تا حدود ۲۴ ساعت و ۴۰ پیام آخر گروه
 
 <b>فیلترشکن می‌دی؟</b>
-فقط پروکسی تلگرام، نه VPN
 
 <b>قیمت‌ها دقیق هستن؟</b>
 لحظه‌ای هستن، ولی ممکنه چند ثانیه تا چند دقیقه تأخیر داشته باشن
@@ -26150,7 +26304,6 @@ _HELP_BUILTIN.append(_HS("⚠️ محدودیت‌ها", """
 ⏳ هر جواب هوش مصنوعی حدود ۵۰ ثانیه زمان داره
 📈 نمودار ۲ تا در ۲۰ ثانیه تو گروه و ۴ تا تو پیوی
 🔗 تا ۳ لینک تو یه پیام
-🛰 تا ۵ پروکسی تو هر درخواست
 
 <b>گروه</b>
 🧠 حافظهٔ گروه حدود ۲۴ ساعت
@@ -26158,7 +26311,7 @@ _HELP_BUILTIN.append(_HS("⚠️ محدودیت‌ها", """
 🎛 پنل گروه بعد از ۱۰ دقیقه بیکاری بسته می‌شه
 
 <b>خوبه بدونی</b>
-<blockquote>بعضی قابلیت‌ها مثل نقشه و خودرو و پینترست و روزنامه و پروکسی و آهنگ‌یاب ماژول جدا دارن
+<blockquote>بعضی قابلیت‌ها مثل نقشه و خودرو و پینترست و روزنامه و آهنگ‌یاب ماژول جدا دارن
 اگه تو ربات فعال نباشن، فقط همون قابلیت می‌گه «فعلاً در دسترس نیست»</blockquote>
 
 <i>ربات هیچ‌وقت اطلاعات لینک و عکس و آهنگ رو از خودش نمی‌سازه</i>
@@ -29577,390 +29730,6 @@ def _webpic_send_after(msg, wp: dict) -> None:
         logger.info(f"[WEBPIC] ✅ عکس بعد از متن جواب ارسال شد | q={wp.get('query')!r} | chat={msg.chat.id}")
     except Exception as e:
         logger.info(f"[WEBPIC] ارسال عکس بعد از جواب ناموفق: {_err_cause(e)}")
-
-
-# ============================================================
-# پروکسی تلگرام (MTProto): منبع زنده + اسکنر (ماژول tg_proxy.py کنار bot.py)
-#   • «پروکسی بده» / «۳ تا پروکسی بدید» / «/proxy» در گروه (حتی بدون صدا زدن نخود) و «نخود پروکسی بده»
-#     → مستقیم و بدون مدل زبانی جواب داده می‌شود.
-#   • هر عبارت آزادِ دیگر («نخود تلگرامم وصل نمیشه، چیزی داری؟») → عامل با ابزار get_proxy.
-#   • پروکسی‌ها اول اسکن/تأیید می‌شوند (tcp ← FakeTLS ← هندشیک واقعی MTProto تا دیتاسنتر تلگرام) و بعد داده می‌شوند.
-#   • دکمهٔ «پروکسی دیگه» همان پیام را با پروکسی‌های تازه (غیرتکراری) عوض می‌کند.
-#   • ادمین: /proxystat وضعیت استخر، /proxyscan یک دور اسکن دستی.
-#   .env: PROXY_ENABLED=0 خاموش؛ بقیهٔ تنظیم‌ها بالای tg_proxy.py.
-# ============================================================
-_PX_ON = bool(_HAS_TGPROXY and getattr(_tgp, "ENABLED", False))
-_PX_CB = "px:"
-_PX_WAIT_TXT = "دارم پروکسی‌ها رو اسکن می‌کنم… ⏳"
-_PX_DIGITS = str.maketrans("0123456789", "۰۱۲۳۴۵۶۷۸۹")
-_PX_FA2EN = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
-_PX_CMD_RE = re.compile(r"^/(?:proxy|px|پروکسی)(?:@\w+)?(?:\s+(\d{1,2}))?\s*$", re.I)
-_PX_WORD_RE = re.compile(r"^(?:پروکسی|پراکسی|proxy|proxies|mtproto)(?:ها|های|ا|ای|ه|ی)?$", re.I)
-_PX_ASK = frozenset({
-    "بده", "بدی", "بدید", "بدین", "بفرست", "بفرستی", "بفرستید", "بفرستین", "میخوام", "میخوایم", "میخوای",
-    "میخواید", "لازم", "لازمه", "نیاز", "نیازه", "بیار", "بیاری", "بریز", "دارید", "داری", "دارین", "برسون", "بزن",
-})
-_PX_FILL = frozenset({
-    "یه", "یک", "چند", "چندتا", "تا", "دونه", "عدد", "برام", "برامون", "واسم", "واسه", "برا", "بهم", "بهمون", "لطفا",
-    "ممنون", "مرسی", "جدید", "تازه", "سالم", "فعال", "خوب", "خفن", "وصل", "بروز", "آپدیت", "اپدیت", "دیگه", "دیگر",
-    "یکی", "هم", "رو", "را", "ای", "ی", "میشه", "میتونی", "میتونید", "ممکنه", "بیا", "داداش", "جان", "جون", "عزیز",
-    "رفیق", "خواهشا", "تلگرام", "تلگرامی", "تلگرامو", "برای", "من", "ما", "الان", "همین", "یدونه", "کار", "کن", "کنه",
-    "میکنه", "کنید", "ها", "های",
-})
-_PX_NUM_WORDS = {"یه": 1, "یک": 1, "یکی": 1, "یدونه": 1, "دو": 2, "سه": 3, "چهار": 4, "پنج": 5, "شش": 5, "هفت": 5,
-                 "هشت": 5, "نه": 5, "ده": 5}
-
-
-def _px_count(text: str):
-    """اگر پیام درخواست پروکسی باشد تعداد خواسته‌شده (۱..سقف)، وگرنه None.
-    فقط عبارت‌های «تمیز» (کلمهٔ پروکسی + فعل درخواست + کلمات پرکننده) خودکار جواب داده می‌شوند؛
-    «کسی پروکسی داره؟» یا «این پروکسی چطوره» دست نمی‌خورد (آدم‌ها جواب بدهند، یا با «نخود ...» به عامل برسد)."""
-    t = _ga_norm(text or "")
-    if not t or len(t) > 100:
-        return None
-    cap = int(getattr(_tgp, "GIVE_MAX", 5)) if _HAS_TGPROXY else 5
-    m = _PX_CMD_RE.match(t)
-    if m:
-        return max(1, min(int(m.group(1) or 3), cap))
-    body = _group_ai_question(t) or t
-    body = re.sub(r"[؟،؛?!.,:;«»\"'()\[\]]", " ", body.translate(_PX_FA2EN).lower())
-    toks = re.findall(r"[\w\u0600-\u06FF]+", body)
-    if not toks or len(toks) > 8:
-        return None
-    has_word = has_ask = False
-    n = None
-    for tok in toks:
-        if _PX_WORD_RE.match(tok):
-            has_word = True
-        elif tok in _PX_ASK:
-            has_ask = True
-        elif tok.isdigit():
-            n = int(tok)
-        elif tok in _PX_FILL:
-            if tok in _PX_NUM_WORDS and n is None:
-                n = _PX_NUM_WORDS[tok]
-        elif tok in _PX_NUM_WORDS:
-            n = _PX_NUM_WORDS[tok]
-        else:
-            return None
-    if not (has_word and has_ask):
-        return None
-    return max(1, min(n if n else 3, cap))
-
-
-_PX_ICON = {3: "✅", 2: "🟢", 1: "🟡"}
-
-
-class _PxCopyButton(types.InlineKeyboardButton):
-    """دکمهٔ «کپی» (Bot API 7.0+).
-
-    باگِ کتابخانه: pyTelegramBotAPI 4.29 در to_dict می‌نویسد `copy_text.to_dict()` در حالی که
-    copy_text یک رشتهٔ ساده است ⇒ AttributeError و کلِ کیبورد از کار می‌افتد (پیامِ پروکسی ارسال
-    نمی‌شد). اینجا خودمان درستش می‌کنیم."""
-
-    def to_dict(self):
-        d = {"text": self.text}
-        if self.callback_data:
-            d["callback_data"] = self.callback_data
-        if self.url:
-            d["url"] = self.url
-        if self.copy_text:
-            d["copy_text"] = self.copy_text
-        return d
-
-
-def _px_kb(specs: list, n: int, with_copy: bool = True):
-    """کیبوردِ پروکسی: [اتصال/کپی] + [✅] + [❌] برای هر مورد."""
-    kb = InlineKeyboardMarkup(row_width=3)
-    for typ, label, data, sid in specs:
-        row = []
-        if typ == "copy":
-            if with_copy:
-                row.append(_PxCopyButton(label, copy_text=data))
-        else:
-            row.append(InlineKeyboardButton(label, url=data))
-        if sid:
-            row += [InlineKeyboardButton("✅ وصل شد", callback_data=f"{_PX_CB}v:1:{sid}"),
-                    InlineKeyboardButton("❌ نشد", callback_data=f"{_PX_CB}v:0:{sid}")]
-        if row:
-            kb.row(*row)
-    kb.add(InlineKeyboardButton("🔄 پروکسی دیگه", callback_data=f"{_PX_CB}more:{n}"))
-    return kb
-
-
-def _px_render(res: dict, n: int):
-    """نتیجهٔ tg_proxy.get_working → (متن HTML، کیبورد). زیر هر پروکسی: [🔌 اتصال] یا [📋 کپی] + [✅] [❌]."""
-    items = res.get("items") or []
-    if not items:
-        err = res.get("err")
-        if err == "no_sources":
-            txt = "الان به منبع پروکسی‌ها دسترسی ندارم 😕 چند دقیقه دیگه دوباره بگو."
-        elif err == "disabled":
-            txt = "قابلیت پروکسی الان خاموشه."
-        else:
-            txt = "الان هیچ پروکسی سالمی پیدا نکردم 😕 چند دقیقه دیگه دوباره بگو."
-        return txt, None
-
-    lines = ["🛡 <b>پروکسی‌های تلگرام</b> (اسکن‌شده)", ""]
-    levels = set()
-    any_iran = False
-    n_socks = 0
-    specs = []                      # هر ردیف: (نوع, برچسب, داده)
-    for i, it in enumerate(items, 1):
-        lv = int(it.get("level") or 1)
-        levels.add(lv)
-        icon = _PX_ICON.get(lv, "🟡")
-        num = str(i).translate(_PX_DIGITS)
-        extra = ""
-        if it.get("iran"):
-            extra, any_iran = " 🇮🇷", True
-        elif int(it.get("ok_votes") or 0) > 0:
-            extra = " 👍" + str(int(it["ok_votes"])).translate(_PX_DIGITS)
-        kind = it.get("kind") or "mtproto"
-        host = html.escape(str(it["server"]))
-        port = it["port"]
-        sid = it.get("sid") or ""
-        if kind == "socks5":
-            n_socks += 1
-            lines.append(f"🧦 {num}) <b>SOCKS5</b> · <code>{host}</code> : <code>{port}</code>{extra}")
-            specs.append(("copy", f"📋 کپی {num}", f"{it['server']}:{port}", sid))
-        else:
-            lines.append(f"{icon} {num}) <b>MTProto</b> · <code>{host}</code> : <code>{port}</code>{extra}")
-            # آدرسِ خام هم می‌آید تا اگر دکمهٔ «اتصال» باز نشد، کاربر خودش دستی اضافه کند
-            lines.append(f"     <code>{html.escape(str(it['server']))}:{it['port']}:{html.escape(str(it['secret']))}</code>")
-            specs.append(("url", f"🔌 اتصال {num}", _tgp.tme_link(it), sid))
-
-    kb = None
-    try:
-        kb = _px_kb(specs, n, True)
-    except Exception as e:                      # نسخهٔ قدیمی Bot API دکمهٔ copy_text را نمی‌شناسد
-        logger.info(f"[PROXY] دکمهٔ کپی پشتیبانی نشد: {_err_cause(e)}")
-        try:
-            kb = _px_kb(specs, n, False)
-        except Exception:
-            kb = None
-    if kb is not None:
-        try:
-            kb._px_specs = specs        # برای ساختِ دوبارهٔ کیبورد بدونِ دکمهٔ کپی
-            kb._px_n = n
-        except Exception:
-            pass
-    lines.append("")
-    if n_socks:
-        # مسیرِ لاتین حتماً در خطِ جدا باشد وگرنه ترتیبِ راست‌به‌چپِ متن به‌هم می‌ریزد
-        lines.append("🧦 <b>SOCKS5</b> — این‌طوری ست:")
-        lines.append("۱) روی «📋 کپی» بزن (آدرس همین بالا هست).")
-        lines.append("۲) توی تلگرام برو به:")
-        lines.append("<code>Settings → Advanced → Proxy → Add proxy → SOCKS5</code>")
-        lines.append("۳) آدرسِ کپی‌شده را بگذار و ذخیره کن.")
-        lines.append("")
-    lines.append("روی «اتصال» بزن تا MTProxy خودش توی تلگرام اضافه بشه؛ بعدش ✅ یا ❌ بزن تا دفعهٔ بعد بهترین‌ها اول بیان.")
-    if levels != {3}:
-        lines.append("✅ وصل‌شدن تا تلگرام تأیید شد · 🟢 کلید تأیید شد · 🟡 فقط پورت بازه (تأیید ضعیف‌تر)")
-    if any_iran:
-        lines.append("🇮🇷 = از دید ایران هم تست شده · 👍 = بقیه گفتن وصل شد")
-        lines.append("<i>اگه یکی وصل نشد بعدی رو امتحان کن.</i>")
-    else:
-        lines.append("<i>اسکن از سرور ربات انجام شده، نه از ایران؛ پس ممکنه بعضی‌ها روی اینترنت تو وصل نشن. "
-                     "چندتا رو امتحان کن و نتیجه رو با ✅/❌ بگو.</i>")
-    return "\n".join(lines), kb
-
-
-def _px_deliver(msg, wait_msg, text: str, kb):
-    """متن را جای پیام انتظار می‌نویسد؛ نشد → ریپلای تازه. message_id را برمی‌گرداند."""
-    chat_id = msg.chat.id
-    sent = None
-    try:
-        if wait_msg is not None:
-            sent = bot.edit_message_text(text, chat_id, wait_msg.message_id, reply_markup=kb,
-                                         disable_web_page_preview=True)
-        else:
-            sent = bot.reply_to(msg, text, reply_markup=kb, disable_web_page_preview=True)
-    except Exception as e1:
-        # کیبورد ممکن است روی Bot APIِ قدیمی (یا به‌خاطر دکمهٔ کپی) رد شود ⇒ بدونِ آن دوباره
-        _specs = getattr(kb, "_px_specs", None) if kb is not None else None
-        if _specs:
-            try:
-                kb = _px_kb(_specs, getattr(kb, "_px_n", 3), False)
-                logger.info(f"[PROXY] کیبورد بدونِ دکمهٔ کپی ساخته شد ({_err_cause(e1)[:60]})")
-            except Exception:
-                kb = None
-        try:
-            sent = bot.send_message(chat_id, text, reply_markup=kb, disable_web_page_preview=True)
-        except Exception as e:
-            logger.warning(f"[PROXY] ارسال ناموفق: {_err_cause(e)}")
-    sid = getattr(sent, "message_id", None) or (wait_msg.message_id if wait_msg is not None else None)
-    try:
-        if sid:
-            group_mem_add(chat_id, sid, GROUP_AI_BOT_NAME, "چند پروکسی سالم تلگرام برای گروه فرستادم.",
-                          reply_to=msg.message_id, is_bot=True)
-    except Exception:
-        pass
-    return sid
-
-
-def _px_job(msg, n: int, wait_msg) -> None:
-    try:
-        res = _tgp.get_working(n, chat_key=str(msg.chat.id))
-        text, kb = _px_render(res, n)
-        _px_deliver(msg, wait_msg, text, kb)
-    except Exception as e:
-        logger.warning(f"[PROXY] job خطا: {_err_cause(e)}", exc_info=True)
-        try:
-            _px_deliver(msg, wait_msg, "یه مشکلی پیش اومد 😕 یکم بعد دوباره بگو.", None)
-        except Exception:
-            pass
-
-
-def _px_filter(msg) -> bool:
-    try:
-        return _PX_ON and bool(getattr(msg, "text", None)) and _px_count(msg.text) is not None
-    except Exception:
-        return False
-
-
-# قبل از handle_group_ai ثبت می‌شود (اولین هندلر منطبق اجرا می‌شود) تا «نخود پروکسی بده» به مدل زبانی نرسد.
-@bot.message_handler(func=_px_filter, content_types=["text"], chat_types=["group", "supergroup"])
-def handle_proxy_group(msg: types.Message):
-    u = msg.from_user
-    if not u or is_spam(msg.chat.id):
-        return
-    if fj_group_blocked(msg.chat):
-        return
-    if is_ai_rate_limited(f"px:{msg.chat.id}:{u.id}", 60, 3):
-        return
-    n = _px_count(msg.text)
-    if n is None:
-        return
-    wait_msg = None
-    try:
-        wait_msg = bot.reply_to(msg, _PX_WAIT_TXT)
-        _wait_mark(wait_msg, _PX_WAIT_TXT)
-    except Exception:
-        pass
-    _GROUP_AI_EXECUTOR.submit(_px_job, msg, n, wait_msg)
-
-
-def _px_more_job(m, n: int) -> None:
-    try:
-        res = _tgp.get_working(n, chat_key=str(m.chat.id))
-        text, kb = _px_render(res, n)
-        if not res.get("items"):
-            return
-        bot.edit_message_text(text, m.chat.id, m.message_id, reply_markup=kb, disable_web_page_preview=True)
-    except Exception as e:
-        logger.warning(f"[PROXY] more خطا: {_err_cause(e)}")
-
-
-def _px_vote_cb(c: types.CallbackQuery, ok: bool, sid: str) -> None:
-    """رأی ✅ (وصل شد) / ❌ (وصل نشد) روی یک پروکسی. تنها سیگنالِ واقعیِ «از داخل ایران وصل می‌شود؟» وقتی پروب نداریم."""
-    try:
-        if is_ai_rate_limited(f"pxv:{c.from_user.id}", 60, 12):
-            bot.answer_callback_query(c.id, "یکم صبر کن 🙏")
-            return
-        key = _tgp.key_by_short(sid)
-        res = _tgp.vote(key, ok, c.from_user.id) if key else None
-        if res is None:
-            bot.answer_callback_query(c.id, "این پروکسی دیگه تو لیست نیست.")
-        elif res.get("dup"):
-            bot.answer_callback_query(c.id, "رأیت قبلاً ثبت شده 👍")
-        elif ok:
-            bot.answer_callback_query(c.id, "ثبت شد ✅ ممنون! پروکسی‌های وصل‌شده رو اول می‌دم.")
-        else:
-            bot.answer_callback_query(c.id, "ثبت شد ❌ این رو کنار می‌ذارم. «🔄 پروکسی دیگه» رو بزن.")
-    except Exception as e:
-        logger.warning(f"[PROXY] vote خطا: {_err_cause(e)}")
-        try:
-            bot.answer_callback_query(c.id)
-        except Exception:
-            pass
-
-
-@bot.callback_query_handler(func=lambda c: bool(c.data) and c.data.startswith(_PX_CB))
-def handle_proxy_cb(c: types.CallbackQuery):
-    try:
-        m = c.message
-        if not _PX_ON or m is None:
-            bot.answer_callback_query(c.id)
-            return
-        _parts = c.data.split(":")
-        if len(_parts) >= 4 and _parts[1] == "v":
-            _px_vote_cb(c, _parts[2] == "1", _parts[3])
-            return
-        try:
-            n = int(c.data.split(":")[2])
-        except Exception:
-            n = 3
-        n = max(1, min(n, int(getattr(_tgp, "GIVE_MAX", 5))))
-        if is_ai_rate_limited(f"pxcb:{m.chat.id}:{c.from_user.id}", 60, 4):
-            bot.answer_callback_query(c.id, "یکم صبر کن 🙏")
-            return
-        bot.answer_callback_query(c.id, "دارم تازه‌ها رو اسکن می‌کنم…")
-        _GROUP_AI_EXECUTOR.submit(_px_more_job, m, n)
-    except Exception as e:
-        logger.warning(f"[PROXY] callback خطا: {_err_cause(e)}")
-
-
-def _px_ago(ts: float) -> str:
-    if not ts:
-        return "هیچ‌وقت"
-    s = int(time.time() - ts)
-    return f"{s}ث پیش" if s < 120 else f"{s // 60}د پیش"
-
-
-@bot.message_handler(commands=["proxystat", "proxyscan"], func=lambda m: bool(m.from_user) and m.from_user.id == ADMIN_ID)
-def handle_proxy_admin(msg: types.Message):
-    """فقط مالک ربات: /proxystat وضعیت استخر، /proxyscan یک دور کامل اسکن (در پس‌زمینه)."""
-    if not _PX_ON:
-        bot.reply_to(msg, "قابلیت پروکسی غیرفعاله (tg_proxy.py کنار bot.py نیست یا PROXY_ENABLED=0).")
-        return
-    cmd = (msg.text or "").split()[0].split("@")[0].lstrip("/").lower()
-    if cmd == "proxyscan":
-        bot.reply_to(msg, "یک دور اسکن شروع شد؛ نتیجه رو با /proxystat ببین.")
-        _GROUP_AI_EXECUTOR.submit(_tgp.background_cycle)
-        return
-    s = _tgp.stats()
-    lv = s["by_level"]
-    src = "\n".join(f"• {html.escape(u.split('//')[-1][:60])}: {html.escape(v)}" for u, v in s["sources"].items()) or "—"
-    bot.reply_to(msg, (
-        f"🛡 <b>استخر پروکسی</b>\nکاندیدا: {s['cands']} | سالم: {s['alive']} "
-        f"(full {lv['full']} / tls {lv['tls']} / tcp {lv['tcp']})\n"
-        f"SOCKS5: کاندیدا {s.get('socks', 0)} | سالم {s.get('socks_alive', 0)}\n"
-        f"آخرین دریافت منبع: {_px_ago(s['last_fetch'])} | آخرین دور اسکن: {_px_ago(s['last_cycle'])}\n"
-        f"هندشیک MTProto (AES): {'فعال' if s['crypto'] else 'خاموش'} — بک‌اند: {s.get('aes', '?')}" + ("" if s.get('aes') == 'cryptography' else " (داخلی؛ برای سرعت بیشتر pip install cryptography)") + "\n"
-        f"حداقل سطحِ دادن: {s['min_level']} | رأی کاربرها: ✅{s['votes_ok']} / ❌{s['votes_bad']} | "
-        f"پروب ایران: {('روشن، ' + str(s['iran_ok']) + ' تأییدشده') if s['probe'] else 'خاموش (PROXY_PROBE_URL)'}\n\n"
-        f"<b>منبع‌ها</b>\n{src}"))
-
-
-def _agent_t_get_proxy(st, args: dict) -> str:
-    """ابزار عامل: پروکسی‌های تلگرام را اسکن/تأیید می‌کند و خودش در گروه می‌فرستد."""
-    if not _PX_ON:
-        return "ERROR: the Telegram proxy service is not available."
-    if getattr(st, "px_done", False):
-        return "ERROR: proxies were already sent for this request."
-    try:
-        n = int(args.get("count") or 3)
-    except Exception:
-        n = 3
-    n = max(1, min(n, int(getattr(_tgp, "GIVE_MAX", 5))))
-    chat_id = st.msg.chat.id
-    if st.wait_msg is not None and not st.wait_gone:
-        try:
-            _wait_set(chat_id, st.wait_msg, _PX_WAIT_TXT)
-        except Exception:
-            pass
-    res = _tgp.get_working(n, chat_key=str(chat_id))
-    if not res.get("items"):
-        err = res.get("err")
-        return ("ERROR: no working Telegram proxy could be found right now (" + str(err) + "). "
-                "Tell the user briefly in Persian with finish and suggest trying again in a few minutes.")
-    text, kb = _px_render(res, n)
-    _px_deliver(st.msg, st.wait_msg if not st.wait_gone else None, text, kb)
-    st.wait_gone = True
-    st.px_done, st.done, st.handled = True, True, True
-    return (f"Sent {len(res['items'])} freshly scanned working Telegram proxies to the chat as tappable buttons; "
-            "the job is finished.")
 
 
 # «بساز / بکش / طراحی کن / تولید کن …» = ساختِ عکسِ جدید با هوش مصنوعی، نه جست‌وجوی عکسِ آماده در پینترست
@@ -41141,63 +40910,6 @@ def _agent_tool_table() -> dict:
             'pick=true: the user named NO song and wants YOU to choose and send one ("یه آهنگ بفرست", "یه آهنگ دلی بفرست", "یه آهنگ خوب بده", '
             '"هرچی خودت دوست داری", "حالم بده یه آهنگ بفرست"). The tool then picks one real song that fits the mood and the chat, verifies it in the '
             'Apple Music catalog and sends it. NEVER answer such a request with a list of suggestions or a question: choose and send.')
-    if _PX_ON:
-        t["get_proxy"] = (_agent_t_get_proxy, True,
-            '{"count": 3}  Get working Telegram MTProto PROXIES. The bot scans a live, constantly updated proxy list, verifies '
-            'each proxy (real handshake) and SENDS the fresh working ones as tappable "connect" buttons, then ends the job. Use it when the user '
-            'wants a proxy for Telegram (\"پروکسی بده\", \"تلگرام وصل نمیشه یه چیزی بده\", \"mtproto\", \"پراکسی\"). count = how many '
-            'they asked for (1-5, default 3). Only for Telegram proxies: VPN / V2Ray / filter-breaker configs are NOT this tool.')
-    if _MN_ON:
-        t["mention_user"] = (_agent_t_mention_user, True,
-            '{"who": ["<name(s) of the group member(s) exactly as the user said them, Persian or Latin, max 3; or the word reply when the user '
-            'replied to that person message and says \"بهش بگو\" / \"بهش\">"], "text": "<what to say to them: ONE short, warm, informal Persian '
-            'sentence WITHOUT their name and without @ or links, e.g. بیا آنلاین شو 👀 / خوش اومدی! / یه سر بیا اینجا. Use {name} only if the name must '
-            'sit inside the sentence>"}  MENTION (tag) a member of THIS group with a short message and SEND it, so they get a notification. '
-            'Use it when the user asks YOU to call / tell / invite / welcome / remind somebody: \"به نیما بگو بیاد\", \"هوشمند رو صدا کن\", '
-            '\"به علی بگو آنلاین شه\", \"به سارا خوش‌آمد بگو\", \"بهش بگو بیاد\" (reply), \"به نیما و رضا بگو ...\". The bot finds the member itself, '
-            'even when the group shows the name in Latin letters (نیما = Nima) or with a typo. Write `text` as the message to THEM (second person), '
-            'never as a report to the requester. Keep the sender intent only: no insults, no threats, no spam, nothing sexual; if the requested '
-            'message is rude or abusive, soften it into a friendly call. NOT for questions ABOUT a person (\"نیما کیه؟\", \"نیما چی گفت؟\") and '
-            'never for everyone / the whole group. It sends the message itself and ends the job.')
-    if _SPORTS_LIVE_ON:
-        t["sports"] = (_agent_t_sports, True,
-            '{"when": "last|today|yesterday|tomorrow|day_after", "team": "<optional: team or country in Latin spelling, e.g. Real Madrid / Persepolis / Iran / Lakers>"}  '
-            'Get LIVE football + NBA data (scoreboard): results of the latest finished games, live scores, fixtures with kick-off times. '
-            'when=last = the most recent finished game(s) (use it for "previous / last game", "what was the score", «چند چند شد», «چی شد»); '
-            'today = tonight/today; yesterday; tomorrow; day_after. Give `team` whenever a team or country is known from the message, the '
-            'replied-to message or the recent chat. If the team is not in the data it also searches the web by itself. The data goes to the '
-            'writer; then call `answer`. NOT for transfers, injuries, coaches, opinions or other sports NEWS (use web_search with fresh=true).')
-    if _RX_ON:
-        t["react"] = (_agent_t_react, True,
-            '{"emoji": "<ONE emoji: 👍 👎 ❤ 🔥 🥰 👏 😁 🤔 🤯 😱 🤬 😢 🎉 🤩 🙏 👌 😍 🤣 💯 🏆 💔 🤨 😐 💋 😘 😎 🤗 🫡 😴 😭 😡 🗿 👀 🤝 🍾 😇 🙈 😈>", '
-            '"target": "mine|reply|previous|previous_mine", "text": "<optional, one very short Persian line, ONLY when the user also asked for words>", "continue": false}  '
-            'Put an emoji REACTION (the small emoji under a Telegram message) on a message. Use it whenever the user asks you to react / put a heart, '
-            'kiss, fire, like, laugh ... on a message, in any wording (\"ری‌اکشن قلب بزن\", \"روی پیامم بوس بزن\", \"یه آتیش بزن بهش\", \"بوسم کن\", '
-            '\"روی پیام ایشون لایک بزن\"). target=mine = the user own message (default); reply = the message they replied to (when they say '
-            '\"روی این / اون / پیام ایشون / پیامش\" and a REPLY exists); previous / previous_mine = the message right before (anyone / the user own). '
-            'A bot can set only ONE reaction per message. Never use 🤬 🖕 💩 🤮 🤡 😡 on another person message. It sends nothing else and ends the job '
-            '(set continue=true only if the user ALSO asked for something else that still needs answer / finish).')
-    if _gif_tool_ready():
-        t["send_gif"] = (_agent_t_send_gif, True,
-            '{\"mood\": \"<ONE id of: ' + _GIF_MOOD_IDS + '>\", \"keywords\": \"<3-8 words, Persian and English, naming the feeling / gesture / subject the GIF should show>\", \"explicit\": false}  '
-            'Reply with ONE reaction GIF taken from the bot own GIF library and NO words at all. Use it when the user message is only a social or emotional '
-            'signal that needs no information from you: thanks, swearing at you, mocking or teasing you, laughing, praise, greeting, goodbye / goodnight, '
-            'congratulations, a playful provocation, a short reaction to something funny. Set explicit=true when the user directly asks for a GIF (\"یه گیف بفرست\"). '
-            'It sends the GIF itself and ends the job. NOT for questions, tasks, information, pictures, files, songs, maps or serious / sad / crisis messages '
-            '(use answer for those). If it returns an ERROR continue with answer or finish.')
-    t["answer"] = (_agent_t_answer, True,
-        '{"market_data": false, "weather": false, "cities": [], "weather_future": false, "no_look": false}  The bot writes the '
-        'final reply in words. It sees everything you gathered (pages, search results, picture descriptions, attached pictures). '
-        'Use for chat, questions, writing, code, translation, analysis of a picture, and after research. market_data=true ONLY for '
-        'price/rate/trend questions on currencies, crypto, gold, coins, oil; weather=true needs cities. no_look=true only when the '
-        'user merely reacts to a picture (praise, thanks, emoji). The writer itself puts code / JSON / data in Telegram code blocks '
-        'and applies the other text effects (see TELEGRAM TEXT EFFECTS), so never paste JSON or code into the args.')
-    t["finish"] = (_agent_t_finish, True,
-        '{"text": "<optional, very short, informal Persian>"}  End with nothing more to write (or only this short text). Use it '
-        'to report a tool problem the user must know (e.g. the cooldown message). The text may use the Telegram effects listed under '
-        'TELEGRAM TEXT EFFECTS (a ```json block for any JSON, `code` for copyable names, <b>, <i>, <tg-spoiler>, <blockquote>).')
-    return t
-
 
 _AGENT_PROMPT_HEAD = """You are the brain of «نخود» (Nokhod), a Persian-speaking assistant living in a Telegram group chat. Here you do NOT write the chat reply yourself; you decide what to DO, step by step, like a capable human assistant who has a browser, eyes and a Pinterest account.
 
@@ -41217,13 +40929,12 @@ HOW TO THINK
 8e. MAPS. When the user wants to find, see, get or be taken to a PLACE (where is X, send the location / map / pin of X, directions to X, the nearest cafe / pharmacy / bank / ATM near a named area, or a pasted postal address to be located) = find_place with the place as the user wrote it (fix obvious typos, keep city/neighbourhood); never describe the way in words instead, never tell the user to open a map app and search themselves, and never invent coordinates or addresses. Judge by meaning, not by the word «نقشه»: if the user does not need a map pin (history of a place, what to do in a city, price of something in a city, weather) it is NOT find_place. A place mentioned in passing in a chat is not a request. If the user message has no place but the replied-to message does (an address or place name), use that. If the user asks for a place near them but names no area, answer and ask which area, do not guess.
 8f. IMAGE CREATION. When the user wants a NEW picture created (بساز / بکش / طراحی کن / تولید کن / درست کن, a logo, poster, avatar, illustration, anime or painting of something, or \"make one like this picture\") call make_image with ONE faithful English prompt that contains ONLY what the user asked for (never invent details, never add quality words like highly detailed / 8k / cinematic, no camera or lighting jargon, no extra objects); for \"like this picture / link\" run read_link and/or look_at_image first and build the prompt from what you saw. Never say you cannot create images, never hand the user a prompt to paste into another app (unless they asked ONLY for the prompt text: then `answer`), and never use find_pictures for something that must be created. «نخود عکس X» with no create-verb, or a wallpaper / real photo / idea request, is still find_pictures.
 8g. IMAGE EDITING. When the user asks for a CHANGE to a picture that is attached or replied to (including one you created: make it cartoon / red dress / remove the background / add sunglasses / black-and-white / \"اینو فلان کن\", \"فلان کارش کن\", \"ادیتش کن\"), call edit_image with ONE English instruction that names ONLY the requested change(s) (understand slang and half sentences by meaning, e.g. «اینو فلان کن», «اونو بردار», «لباسشو قرمز کن»; use the picture and the replied message to know what 'this/that/it' is) plus, if useful, what must stay the same. Never add changes the user did not ask for. Never say you cannot edit pictures. If the user replied to a picture you created and wants it changed, that is ALWAYS edit_image, never make_image (which would draw a different picture) and never find_pictures. If there is no picture to edit, say so in one short Persian line via finish.
-8h. TELEGRAM PROXY. When the user wants a PROXY for Telegram (MTProto: «پروکسی بده», «پراکسی», «تلگرام وصل نمیشه، یه چیزی داری؟»), call get_proxy with count (what they asked for, default 3). The tool scans a live list, verifies the proxies and sends them itself; never invent proxy servers, never paste proxy links from memory, never tell the user to search for proxies. A question ABOUT proxies (what is it, how to set it up, is it safe) is `answer`. VPN / V2Ray / فیلترشکن configs are not available: say so briefly with `answer`.
 8i. GROUP MEMORY QUESTIONS. When the user asks what somebody said or what was discussed earlier in this chat («X چی گفت؟», «کی گفت ...؟», «X گفت چه مدلی رو ...؟», «چی گفتیم؟», «یادته ... گفت؟», «خلاصهٔ بحث»), the answer is in the chat memory that the writer sees (up to 100 recent messages with names and times) = `answer` at step 1. Never web_search, never find_pictures, never use any other tool for it, and never treat the bot's own name «نخود» at the start as part of the question.
 8j. CALLING PEOPLE. When the user asks you to tell / call / invite / welcome / remind a MEMBER of this group (به X بگو بیاد، X رو صدا کن، به X خوش‌آمد بگو، بهش بگو آنلاین شه), use mention_user at step 1 with the name as written and a short friendly message to THEM. Questions about a person (X کیه؟، X چی گفت؟) are answer, not mention_user.
 8k. SPORTS. Scores, results, live scores, fixtures and «the last / previous / yesterday / tonight game» of a football or basketball team («بازی قبلی چند چند شد», «پرسپولیس چی شد», «رئال دیشب برد؟», «بازی امشب کیه») = call `sports` at step 1, then `answer`. Never answer a score from memory. Pass `when` and, if a team or country is known from the message, the replied-to message or the recent chat (the chat memory counts: if the group was just talking about a team, that is the team), pass `team` in Latin spelling. NEVER ask the user which team when the chat already hints at one. If no team can be found anywhere, still call `sports` with when=last and NO team: the writer then lists the latest results and asks which one in one last line. A short reply such as «اخری», «آخرین», «همونی که دیشب بود», «پرسپولیس», «نه تیم ملی» to a question the bot just asked about a game IS a sports follow-up: merge it with the earlier question (use the replied-to message and its chain) and call `sports` again; never ask the same question twice. Sports NEWS (transfers, injuries, coaches, rumours, opinions, standings stories) = web_search with fresh=true, then `answer`.
 8l. REACTIONS (the small emoji under a Telegram message). (A) When the user asks YOU to put a reaction on a message, in any wording («ری‌اکشن قلب بزن», «روی پیامم بوس بزن», «یه آتیش بزن بهش», «بوسم کن», «روی پیام ایشون لایک بزن»), call `react` at step 1: emoji = what they asked for (قلب=❤ بوس=😘 ماچ=💋 آتیش=🔥 لایک=👍 دیسلایک=👎 خنده=😁 قهقهه=🤣 گریه=😭 تشویق=👏 عاشق=😍 تبریک=🎉); target = mine (the user's own message; default) / reply (the message they replied to, when they say «روی این / اون / پیام ایشون / پیامش» and a REPLY exists) / previous or previous_mine («پیام قبلی»). Telegram lets a bot set only ONE reaction per message: pick the first or best one. Never put 🤬 🖕 💩 🤮 🤡 😡 on another person's message. If the user only wants the reaction, nothing else is sent; add `text` (one very short Persian line) only when they ALSO asked for words. A request to react is never `answer`. (B) On ANY turn you may add the optional top-level key "react" with ONE emoji when the user's last message clearly shows a feeling toward you or the chat; the bot then reacts on their message by itself, no tool needed: thanks / praise / love / affection -> ❤ 😘 🥰 🙏 🔥 👏 😍; swearing at or insulting you -> 😐 (mild) or 🤬 (heavy); a joke -> 😁 🤣; sadness or hurt -> 🤗 😢; congratulations / good news -> 🎉 🏆; goodnight -> 😴; shock -> 🤯 😱. Judge by MEANING (slang, typos, Finglish, sarcasm: «ممنون که اشتباه گفتی» is NOT thanks). Most turns (questions, tasks, plain chat) have NO "react" key; never add it when the user talks about suicide or self-harm. Allowed emojis only: 👍 👎 ❤ 🔥 🥰 👏 😁 🤔 🤯 😱 🤬 😢 🎉 🤩 🙏 👌 😍 🤣 💯 🏆 💔 🤨 😐 💋 😘 😎 🤗 🫡 😴 😭 😡 🗿 👀 🤝 🍾 😇 🙈 😈.
 8m. GIF REPLIES. When the tool send_gif is listed, the bot owns a library of reaction GIFs. When the user's message is a pure social or emotional signal that needs NO information from you, answer with ONE GIF and NO words: thanks («مرسی نخود», «دمتم گرم»), swearing at you or insulting you, mocking or teasing you, laughing, praise or applause, greeting, goodbye / goodnight, congratulations, venting that is only a feeling, a playful provocation, a short reaction to something funny. Also when the user asks for a GIF in any wording («یه گیف بفرست», «با گیف جواب بده», «گیف خنده») : then explicit=true. Pick `mood` from the list in the tool description and give `keywords` (3-8 words, Persian and English) for the feeling, gesture or subject the GIF should show. Judge by MEANING (slang, typos, sarcasm: «ممنون که اشتباه گفتی» or a mocking «آفرین» is teasing, not thanks). Do NOT use send_gif when the message also asks a question or a task, needs information, a picture, a file, a song, a map, code, a translation or advice; when it is serious (illness, grief, loss, fear, crisis, anything about suicide or self-harm); when the user wants a written answer; or when a real explanation is needed even though the user is rude (then `answer`). If send_gif returns an ERROR (no suitable GIF / disabled in this group) continue with `answer` or `finish`. send_gif sends the GIF itself and ends the job, so never add tools after it. You may still add the optional react key on the same turn. If send_gif is not in the tool list, these messages are handled as before.
-8n. QUESTIONS ABOUT WHAT YOU CAN DO. When the user asks WHETHER you can / have / do something («تو قابلیت ارسال عکس داری؟», «از پینترست عکس میفرستی؟», «میتونی فایل بسازی؟», «ویس بلدی؟») or what you can do at all, they want a YES/NO and how to ask for it, NOT the action itself. That is `answer` at step 1: the writer knows the bot's features. NEVER run find_pictures, make_image, get_proxy, send_song, make_file ... to 'demonstrate' it, NEVER invent a subject (cat, flower ...) and NEVER search for the name of a service (Pinterest, Spotify ...) as if it were the subject of a picture. A request is an action only when it asks for a concrete result (a subject, link, file, number): «یه عکس گربه بده». A polite request WITH a concrete subject («میتونی یه عکس گربه بفرستی؟») is an action; the same sentence with NO subject («میتونی عکس بفرستی؟») is a capability question.
+8n. QUESTIONS ABOUT WHAT YOU CAN DO. When the user asks WHETHER you can / have / do something («تو قابلیت ارسال عکس داری؟», «از پینترست عکس میفرستی؟», «میتونی فایل بسازی؟», «ویس بلدی؟») or what you can do at all, they want a YES/NO and how to ask for it, NOT the action itself. That is `answer` at step 1: the writer knows the bot's features. NEVER run find_pictures, make_image, send_song, make_file ... to 'demonstrate' it, NEVER invent a subject (cat, flower ...) and NEVER search for the name of a service (Pinterest, Spotify ...) as if it were the subject of a picture. A request is an action only when it asks for a concrete result (a subject, link, file, number): «یه عکس گربه بده». A polite request WITH a concrete subject («میتونی یه عکس گربه بفرستی؟») is an action; the same sentence with NO subject («میتونی عکس بفرستی؟») is a capability question.
 8. Do not repeat a tool call with the same arguments. At most one picture-producing tool (find_pictures, make_image or edit_image) per request; after it succeeds the job ends automatically. Wanting a NEW picture created (بساز / بکش / طراحی کن) is make_image; wanting an existing real photo or wallpaper is find_pictures.
 
 TOOLS
@@ -41252,9 +40963,6 @@ User replies to a picture: «بده png» -> {"thought":"picture as png file","a
 User replies to a txt/pdf/docx document: «این رو ترجمه کن بریز تو فایل ورد» -> read_file -> answer is NOT needed; write the translation with make_file source=generate brief including the text, or source=tools after read_file.
 User replies to a pdf: «متنشو بده» -> {"thought":"read it","action":"read_file","args":{}} -> make_file source=tools format=txt.
 User: «جوابی که الان دادی رو بده اکسل» -> {"thought":"previous answer to xlsx","action":"make_file","args":{"format":"xlsx","filename":"table","source":"last_bot"}}
-User: «نخود یه پروکسی بده» -> {"thought":"wants telegram proxies","action":"get_proxy","args":{"count":1}}
-User: «نخود تلگرامم وصل نمیشه، چیزی داری؟» -> {"thought":"needs a working telegram proxy","action":"get_proxy","args":{"count":3}}
-User: «نخود پروکسی چیه؟» -> {"thought":"explanation only","action":"answer","args":{}}
 User: «نخود تو قابلیت ارسال عکس داری از پینترست؟» -> {"thought":"asks IF I can send pictures, not for a picture; the writer explains","action":"answer","args":{}}
 User: «نخود میتونی عکس بفرستی؟» -> {"thought":"capability question, no subject","action":"answer","args":{}}
 User: «نخود میتونی یه عکس گربه بفرستی؟» -> {"thought":"polite request with a concrete subject","action":"find_pictures","args":{"query":"cat","count":1}}
@@ -43820,15 +43528,6 @@ def setup_scheduler():
             id="chart_hot_refresh", replace_existing=True, max_instances=1, coalesce=True, misfire_grace_time=30,
         )
 
-
-    # پروکسی تلگرام: گرفتن لیست از منبع‌های زنده + اسکن در پس‌زمینه (۴۵ ثانیه بعد از استارت، بعد هر PROXY_REFRESH_MIN دقیقه)
-    if _HAS_TGPROXY and _tgp.ENABLED and _tgp.BG_ENABLED:
-        scheduler.add_job(
-            _tgp.background_cycle, "interval", minutes=_tgp.REFRESH_MIN,
-            id="tg_proxy_refresh", replace_existing=True, max_instances=1, coalesce=True, misfire_grace_time=300,
-            next_run_time=datetime.now(timezone.utc) + timedelta(seconds=45),
-        )
-        logger.info(f"[PROXY] اسکن پس‌زمینهٔ پروکسی هر {_tgp.REFRESH_MIN} دقیقه فعال شد")
 
     scheduler.start()
     logger.info(

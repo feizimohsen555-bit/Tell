@@ -45,9 +45,6 @@ imageio-ffmpeg            # ffmpeg همراه پکیج — جایگزین ffmpeg
 #  fonts/Vazirmatn-Bold.ttf و fonts/Lalezar-Regular.ttf  ← متن فارسی پوستر؛ نبود = فونت سیستم (زشت‌تر)
 #  npm i -g @mermaid-js/mermaid-cli (mmdc)               ← فقط برای نمودارهای sequence/gantt/pie؛ فلوچارت و مایندمپ بدونش هم کار می‌کنند
 
-# ---------- پروکسی تلگرام (tg_proxy.py) ----------
-cryptography>=41          # AES سریع برای اسکن پروکسی (هندشیک MTProto تا دیتاسنتر تلگرام). بدونش AES داخلی پایتون (کندتر) جایگزین می‌شود
-
 # ---------- وب‌سرویس API ----------
 fastapi
 uvicorn

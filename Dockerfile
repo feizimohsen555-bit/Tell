@@ -17,19 +17,21 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /app
 
+# ── فونتِ وزیرمتن (تایپوگرافیِ حرفه‌ایِ فارسی در کارت‌های نمودار و متن‌ها) ──
+# فونت در /app/fonts قرار می‌گیرد و در کد اولویت اول را دارد (بعدش Noto و بعد DejaVu).
+RUN mkdir -p /app/fonts \
+ && (curl -fsSL -o /app/fonts/Vazirmatn-Regular.ttf \
+        "https://github.com/rastikerdar/vazirmatn/raw/master/fonts/ttf/Vazirmatn-Regular.ttf" || true) \
+ && (curl -fsSL -o /app/fonts/Vazirmatn-Bold.ttf \
+        "https://github.com/rastikerdar/vazirmatn/raw/master/fonts/ttf/Vazirmatn-Bold.ttf" || true) \
+ && (test -s /app/fonts/Vazirmatn-Regular.ttf && fc-cache -f || echo "WARN: فونت وزیرمتن دانلود نشد؛ فونتِ سیستمی استفاده می‌شود")
+
 # پچ sitecustomize.py (رنگ دکمه‌ها + تلاش مجدد روی Logged out) بدون دست‌زدن به main.py
 ENV PYTHONPATH=/app
 ENV PYTHONDONTWRITEBYTECODE=1
 
-# کش پروکسی‌ها + رأی‌های ✅/❌ کاربرها (tg_proxy.py). بدون این، فایل کنار کد ذخیره می‌شد و با هر دیپلوی پاک می‌شد.
-ENV PROXY_CACHE_FILE=/data/proxy_cache.json
-
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
-
-# بررسی cryptography (سرعت اسکن پروکسی). نبودنش دیگر بیلد را نمی‌شکند: tg_proxy.py جایگزین AES داخلی دارد
-RUN python -c "from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes; print('cryptography OK')" \
-    || echo "WARN: cryptography نصب نشد؛ tg_proxy.py از AES داخلی پایتون استفاده می‌کند (کندتر ولی هندشیک کامل کار می‌کند)"
 
 # FIX: /tmp همیشه writable و با sticky-bit
 RUN mkdir -p /tmp && chmod 1777 /tmp
