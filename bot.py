@@ -696,7 +696,7 @@ def _fam_id3_text(payload: bytes) -> str:
 
 # کلمه‌های عمومی که در عنوانِ پست‌ها می‌آید و اطلاعاتی دربارهٔ خودِ آهنگ نمی‌دهد
 _fam__GENERIC = {"دانلود", "آهنگ", "اهنگ", "موزیک", "کیفیت", "متن", "کامل", "ویو", "پخش",
-                 "آنلاین", "از", "با", "جدید", "متن", "mp3", "music", "song", "track", "download",
+                 "آنلاین", "از", "با", "جدید", "mp3", "music", "song", "track", "download",
                  "online", "play", "320", "128", "64", "free", "best", "quality"}
 
 
@@ -3891,6 +3891,211 @@ bot.callback_query_handler(func=_bm_muted_cb_filter)(_bm_ignore_cb)
 logger.info("[MUTE] دستورهای مالک (بن/سیک/مسدود) فعال شد")
 
 
+# ============================================================
+# ابزارهای مالک ربات (بخش ۱): حالت تعمیر + لیست سیاه گروه‌ها + اعلان ورود/خروج گروه
+#   این بخش عمداً زود (قبل از بقیهٔ هندلرها) ثبت می‌شود تا اولویت داشته باشد.
+#   پنل مدیریتِ مربوطه («مدیریت» ← ...) و دستورهای /ban /unban /user /say /gleave پایین‌تر هستند.
+# ============================================================
+_OWNER_BOOT_TS = time.time()
+
+# ---------- حالت تعمیر ----------
+_MAINT_KEY = "maintenance_mode"
+_MAINT_MSG_KEY = "maintenance_text"
+_MAINT_DEFAULT_TEXT = "🛠 ربات الان در حال بروزرسانیه؛ چند دقیقهٔ دیگه برگرد. ممنون از صبرت 🌱"
+_MAINT_NOTICE_SEEN: dict = {}        # user_id -> آخرین زمان اعلام (تا کاربر اسپم نشود)
+_MAINT_NOTICE_GAP = 120
+
+
+def _maint_on() -> bool:
+    try:
+        return str(get_setting(_MAINT_KEY, "0")).strip() == "1"
+    except Exception:
+        return False
+
+
+def _maint_text() -> str:
+    try:
+        return (get_setting(_MAINT_MSG_KEY, "") or "").strip() or _MAINT_DEFAULT_TEXT
+    except Exception:
+        return _MAINT_DEFAULT_TEXT
+
+
+def _maint_msg_filter(m) -> bool:
+    try:
+        u = getattr(m, "from_user", None)
+        return bool(u) and u.id != ADMIN_ID and _maint_on()
+    except Exception:
+        return False
+
+
+def _maint_msg_handler(msg) -> None:
+    """در حالت تعمیر: پیوی یک‌بار (هر ۲ دقیقه) پیام تعمیر می‌گیرد؛ گروه‌ها ساکت می‌مانند."""
+    try:
+        if getattr(msg.chat, "type", "") != "private":
+            return
+        uid = msg.from_user.id
+        now = time.time()
+        if now - _MAINT_NOTICE_SEEN.get(uid, 0) < _MAINT_NOTICE_GAP:
+            return
+        if len(_MAINT_NOTICE_SEEN) > 5000:
+            for k in [k for k, v in _MAINT_NOTICE_SEEN.items() if now - v > _MAINT_NOTICE_GAP]:
+                _MAINT_NOTICE_SEEN.pop(k, None)
+        _MAINT_NOTICE_SEEN[uid] = now
+        txt = _maint_text()
+        try:
+            bot.send_message(msg.chat.id, txt, parse_mode="HTML")
+        except Exception:
+            bot.send_message(msg.chat.id, txt)
+    except Exception as e:
+        logger.debug(f"[MAINT] اعلام تعمیر ناموفق: {e}")
+
+
+def _maint_cb_filter(c) -> bool:
+    try:
+        u = getattr(c, "from_user", None)
+        return bool(u) and u.id != ADMIN_ID and _maint_on()
+    except Exception:
+        return False
+
+
+def _maint_cb_handler(call) -> None:
+    try:
+        bot.answer_callback_query(call.id, "🛠 ربات در حال بروزرسانیه؛ کمی بعد دوباره امتحان کن.", show_alert=False)
+    except Exception:
+        pass
+
+
+# ---------- لیست سیاه گروه‌ها ----------
+_BG_SET: set = set()
+_BG_LOADED = [False]
+_BG_NEXT_TRY = [0.0]
+_BG_LOCK = threading.Lock()
+_BG_LEFT_AT: dict = {}
+
+
+def _bg_ensure() -> None:
+    if _BG_LOADED[0]:
+        return
+    now = time.time()
+    if now < _BG_NEXT_TRY[0]:
+        return
+    with _BG_LOCK:
+        if _BG_LOADED[0]:
+            return
+        try:
+            with db_cursor() as c:
+                c.execute("CREATE TABLE IF NOT EXISTS banned_groups ("
+                          "group_id BIGINT PRIMARY KEY, title VARCHAR(255), "
+                          "created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)")
+                c.execute("SELECT group_id FROM banned_groups")
+                rows = c.fetchall() or []
+            _BG_SET.clear()
+            _BG_SET.update(int(r["group_id"]) for r in rows)
+            _BG_LOADED[0] = True
+        except Exception as e:
+            _BG_NEXT_TRY[0] = now + 30
+            logger.warning(f"[GBAN] خواندن banned_groups ناموفق (۳۰ثانیه بعد دوباره): {_err_cause(e)}")
+
+
+def _bg_is_banned(gid) -> bool:
+    _bg_ensure()
+    try:
+        return int(gid) in _BG_SET
+    except Exception:
+        return False
+
+
+def _bg_add(gid: int, title: str = "") -> None:
+    _bg_ensure()
+    with db_cursor() as c:
+        c.execute("INSERT INTO banned_groups (group_id, title) VALUES (%s, %s) "
+                  "ON CONFLICT (group_id) DO UPDATE SET title=EXCLUDED.title", (int(gid), (title or "")[:250]))
+    _BG_SET.add(int(gid))
+
+
+def _bg_remove(gid: int) -> bool:
+    _bg_ensure()
+    with db_cursor() as c:
+        c.execute("DELETE FROM banned_groups WHERE group_id=%s", (int(gid),))
+    had = int(gid) in _BG_SET
+    _BG_SET.discard(int(gid))
+    return had
+
+
+def _bg_leave(gid: int) -> None:
+    """ربات از گروه خارج می‌شود و گروه غیرفعال می‌شود."""
+    try:
+        bot.leave_chat(int(gid))
+    except Exception as e:
+        logger.info(f"[GBAN] خروج از {gid} ناموفق (شاید قبلاً خارج شده): {_err_cause(e)}")
+    try:
+        deactivate_group(int(gid))
+    except Exception:
+        pass
+
+
+def _bg_msg_filter(m) -> bool:
+    try:
+        ch = getattr(m, "chat", None)
+        return ch is not None and ch.type in ("group", "supergroup") and _bg_is_banned(ch.id)
+    except Exception:
+        return False
+
+
+def _bg_msg_handler(msg) -> None:
+    gid = msg.chat.id
+    now = time.time()
+    if now - _BG_LEFT_AT.get(gid, 0) > 300:          # حداکثر هر ۵ دقیقه یک‌بار تلاش برای خروج
+        _BG_LEFT_AT[gid] = now
+        _bg_leave(gid)
+
+
+# ---------- اعلان ورود/خروج ربات از گروه (برای مالک) ----------
+def _owner_notify_group_event(update, joined: bool) -> None:
+    def _run():
+        try:
+            chat = update.chat
+            who = getattr(update, "from_user", None)
+            if who is not None and who.id == ADMIN_ID:
+                return
+            title = html.escape((getattr(chat, "title", "") or "بدون‌نام")[:80])
+            uname = getattr(chat, "username", None)
+            lines = [("➕ <b>ربات به یک گروه اضافه شد</b>" if joined else "➖ <b>ربات از یک گروه حذف شد</b>"), ""]
+            lines.append(f"👥 {title}")
+            lines.append(f"🆔 <code>{chat.id}</code>")
+            if uname:
+                lines.append(f"🔗 @{html.escape(uname)}")
+            if joined:
+                try:
+                    lines.append(f"👤 تعداد اعضا: <b>{bot.get_chat_member_count(chat.id)}</b>")
+                except Exception:
+                    pass
+            if who is not None:
+                nm = html.escape(((who.first_name or "") + " " + (who.last_name or "")).strip()[:40] or str(who.id))
+                un = f" (@{html.escape(who.username)})" if getattr(who, "username", None) else ""
+                lines.append(("👤 اضافه‌کننده: " if joined else "👤 توسط: ") + f'<a href="tg://user?id={who.id}">{nm}</a>{un}')
+            lines.append(f"🕐 {_now_tehran().strftime('%Y-%m-%d %H:%M')}")
+            kb = None
+            if joined:
+                kb = InlineKeyboardMarkup()
+                kb.row(btn("📋 اطلاعات گروه", callback_data=f"adm:x:gcard:{chat.id}", style="primary"),
+                       btn("🚫 ترک و بلاک گروه", callback_data=f"adm:x:gban:{chat.id}", style="danger"))
+            safe_send_message(ADMIN_ID, "\n".join(lines), parse_mode="HTML", reply_markup=kb,
+                              disable_web_page_preview=True)
+        except Exception as e:
+            logger.debug(f"[OWNER-NOTIFY] اعلان گروه ناموفق: {e}")
+    try:
+        threading.Thread(target=_run, name="owner-grp-notify", daemon=True).start()
+    except Exception:
+        pass
+
+
+bot.message_handler(func=_bg_msg_filter, content_types=_BM_MEDIA_TYPES, chat_types=["group", "supergroup"])(_bg_msg_handler)
+bot.message_handler(func=_maint_msg_filter, content_types=_BM_MEDIA_TYPES)(_maint_msg_handler)
+bot.callback_query_handler(func=_maint_cb_filter)(_maint_cb_handler)
+logger.info("[OWNER] حالت تعمیر و لیست سیاه گروه‌ها فعال شد")
+
+
 # تایم‌اوت صریح برای همهٔ تماس‌های HTTP به تلگرام (بجز خودِ getUpdates که تایم‌اوت
 # طولانی‌ترش را از long_polling_timeout می‌گیرد) — روی هاستی که مسیر شبکه‌اش به
 # تلگرام گاهی هنگ/کند می‌شود (خیلی رایج برای سرورهای داخل ایران)، بدون این
@@ -4768,6 +4973,12 @@ TEXT_SETTING_META = {
         "vars": "بدون متغیر — متن ساده — خالی = پیش‌فرض",
         "empty": "default",
         "default": "راهنما گروه",
+    },
+    "btn_support": {
+        "label": "دکمهٔ آبی «پشتیبانی» در /start",
+        "vars": "بدون متغیر — متن ساده — خالی = پیش‌فرض",
+        "empty": "default",
+        "default": "پشتیبانی",
     },
     "btn_back": {
         "label": "دکمهٔ قرمز «بازگشت» (منوی راهنما)",
@@ -8127,8 +8338,6 @@ def generate_chart_image(item: dict, theme: str = "dark"):
     (get_cached_chart_image) از قبل جلوی رندرهای تکراری برای یک اسنپ‌شات را
     می‌گیرد؛ این تابع فقط برای اسنپ‌شات‌های واقعاً جدید صدا زده می‌شود.
     """
-    from PIL import Image
-
     with _chart_render_lock:
         times, prices = _extract_price_series(item)
         if len(prices) < 2:
@@ -14649,7 +14858,7 @@ _SPORTS_TEAM_FA = {
     "اتلتیکو": "Atletico Madrid", "منچستر یونایتد": "Manchester United", "منچستر سیتی": "Manchester City",
     "لیورپول": "Liverpool", "آرسنال": "Arsenal", "چلسی": "Chelsea", "تاتنهام": "Tottenham", "نیوکاسل": "Newcastle",
     "بایرن": "Bayern", "دورتموند": "Dortmund", "لورکوزن": "Leverkusen", "پاری سن ژرمن": "Paris Saint-Germain",
-    "پی اس جی": "Paris Saint-Germain", "یوونتوس": "Juventus", "یوونتوس": "Juventus", "میلان": "Milan", "اینتر": "Inter",
+    "پی اس جی": "Paris Saint-Germain", "یوونتوس": "Juventus", "میلان": "Milan", "اینتر": "Inter",
     "ناپولی": "Napoli", "پرسپولیس": "Persepolis", "استقلال": "Esteghlal", "سپاهان": "Sepahan", "تراکتور": "Tractor",
     "ایران": "Iran", "آرژانتین": "Argentina", "برزیل": "Brazil", "فرانسه": "France", "آلمان": "Germany",
     "اسپانیا": "Spain", "انگلیس": "England", "پرتغال": "Portugal", "ایتالیا": "Italy", "هلند": "Netherlands",
@@ -17126,7 +17335,6 @@ def _lys_get(path_or_url: str, params: dict | None = None):
             profiles.append("chrome")
     else:
         profiles.append(None)
-    last_status = None
     for prof in profiles:
         try:
             sess = _lys_get_session(prof)
@@ -17144,7 +17352,6 @@ def _lys_get(path_or_url: str, params: dict | None = None):
         except Exception as e:
             logger.warning(f"[LYS] خطای شبکه ({prof or 'requests'}) :: {_err_cause(e)}")
             continue
-        last_status = r.status_code
         if r.status_code == 200:
             return r.text[:800_000]
         try:
@@ -22403,6 +22610,264 @@ def admin_dbmem_keyboard() -> InlineKeyboardMarkup:
     return kb
 
 
+# ============================================================
+# بکاپ خودکار دیتابیس — ساعت ۰۰:۰۰ و ۱۲:۰۰ (به وقت تهران)
+# فایل gzip شدهٔ JSON از همهٔ جدول‌های مهم (همهٔ ستون‌ها و ردیف‌ها) به پیوی مالک ربات
+# فرستاده و پین می‌شود؛ بعد از ارسال و پین موفقِ فایل جدید، پیام بکاپ قبلی پاک می‌شود
+# (اگر ارسال شکست بخورد، بکاپ قبلی دست‌نخورده می‌ماند).
+# جدول‌های موقت/حجیم (پیام‌های گروه و ...) عمداً بکاپ نمی‌شوند.
+# بازگردانی: python bot.py --restore فایل.json.gz  (تابع restore_db_backup پایین‌تر)
+# ============================================================
+DB_BACKUP_ON_KEY = "db_backup_on"
+DB_BACKUP_LAST_MID_KEY = "db_backup_last_mid"
+DB_BACKUP_LAST_TS_KEY = "db_backup_last_ts"
+DB_BACKUP_LAST_INFO_KEY = "db_backup_last_info"
+# جدول‌هایی که بکاپ نمی‌شوند (حافظهٔ موقت ۲۴ ساعتهٔ گروه‌ها، شمارندهٔ روزانه، منشن روزانه، ...)
+_DB_BACKUP_SKIP = frozenset({
+    "group_messages", "img_daily_usage", "group_pp_nudge", "group_seen_users", "img_prompts",
+})
+_DB_BACKUP_MAX_BYTES = 49 * 1024 * 1024     # سقف ارسال فایل توسط ربات در تلگرام ≈ ۵۰MB
+_db_backup_lock = threading.Lock()
+
+
+def _db_backup_enabled() -> bool:
+    return (get_setting(DB_BACKUP_ON_KEY, "0") or "0").strip() == "1"
+
+
+def _db_backup_json_default(o):
+    if isinstance(o, (bytes, bytearray, memoryview)):
+        return {"__b64__": _b64.b64encode(bytes(o)).decode("ascii")}
+    if hasattr(o, "isoformat"):
+        return o.isoformat(sep=" ") if isinstance(o, datetime) else o.isoformat()
+    return str(o)       # Decimal، UUID و ...
+
+
+def _db_backup_build_file() -> tuple[str, dict]:
+    """همهٔ جدول‌های اسکیمای جاری (به‌جز _DB_BACKUP_SKIP) را در یک فایل .json.gz می‌نویسد.
+    خروجی: (مسیر فایل موقت، خلاصه {table: rows}). تکه‌تکه می‌خواند تا رم زیاد نگیرد."""
+    import gzip, tempfile
+    summary: dict = {}
+    tmp = tempfile.NamedTemporaryFile(prefix="nokhod_backup_", suffix=".json.gz", delete=False)
+    tmp_path = tmp.name
+    tmp.close()
+    try:
+        with gzip.open(tmp_path, "wt", encoding="utf-8", compresslevel=6) as gz:
+            now_s = datetime.now(TEHRAN_TZ).strftime("%Y-%m-%d %H:%M:%S")
+            gz.write('{"format":"nokhod-backup-v1","created_at":%s,"tables":{'
+                     % json.dumps(now_s))
+            with db_cursor() as c:
+                c.execute(
+                    "SELECT table_name AS t FROM information_schema.tables "
+                    "WHERE table_schema = current_schema() AND table_type = 'BASE TABLE' "
+                    "ORDER BY table_name"
+                )
+                tables = [r["t"] for r in (c.fetchall() or []) if r["t"] not in _DB_BACKUP_SKIP]
+            first_t = True
+            for t in tables:
+                qname = '"' + str(t).replace('"', '""') + '"'
+                with db_cursor() as c:
+                    c.execute(
+                        "SELECT column_name AS n FROM information_schema.columns "
+                        "WHERE table_schema = current_schema() AND table_name = %s "
+                        "ORDER BY ordinal_position", (t,))
+                    cols = [r["n"] for r in (c.fetchall() or [])]
+                if not first_t:
+                    gz.write(",")
+                first_t = False
+                gz.write('%s:{"columns":%s,"rows":[' % (json.dumps(t), json.dumps(cols)))
+                n_rows, offset, first_r = 0, 0, True
+                while True:
+                    with db_cursor() as c:
+                        c.execute(f"SELECT * FROM {qname} ORDER BY ctid LIMIT 2000 OFFSET %s", (offset,))
+                        batch = c.fetchall() or []
+                    if not batch:
+                        break
+                    for row in batch:
+                        if not first_r:
+                            gz.write(",")
+                        first_r = False
+                        gz.write(json.dumps([row[k] for k in cols], default=_db_backup_json_default,
+                                            ensure_ascii=False))
+                        n_rows += 1
+                    offset += len(batch)
+                    if len(batch) < 2000:
+                        break
+                gz.write("]}")
+                summary[t] = n_rows
+            gz.write("}}")
+        return tmp_path, summary
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except Exception:
+            pass
+        raise
+
+
+def run_db_backup(force: bool = False) -> tuple[bool, str]:
+    """بکاپ می‌گیرد، به پیوی ADMIN_ID می‌فرستد، پین می‌کند و پیام قبلی را پاک می‌کند.
+    force=False ← فقط اگر سوییچ پنل روشن باشد (برای زمان‌بند). خروجی: (موفق؟، پیام)."""
+    if not force and not _db_backup_enabled():
+        return False, "off"
+    if not _db_backup_lock.acquire(blocking=False):
+        return False, "یک بکاپ دیگر در حال اجراست"
+    path = None
+    try:
+        path, summary = _db_backup_build_file()
+        size = os.path.getsize(path)
+        if size > _DB_BACKUP_MAX_BYTES:
+            msg = f"حجم بکاپ ({size / 1048576:.1f}MB) از سقف ارسال تلگرام (۵۰MB) بیشتر است"
+            logger.error(f"[BACKUP] {msg}")
+            try:
+                bot.send_message(ADMIN_ID, f"⚠️ {msg}؛ ارسال نشد. بکاپ قبلی دست‌نخورده ماند.")
+            except Exception:
+                pass
+            return False, msg
+        now = datetime.now(TEHRAN_TZ)
+        fname = f"nokhod_backup_{now.strftime('%Y-%m-%d_%H-%M')}.json.gz"
+        total_rows = sum(summary.values())
+        caption = (
+            f"💾 بکاپ دیتابیس — {now.strftime('%Y-%m-%d %H:%M')}\n"
+            f"جدول‌ها: {len(summary)} | ردیف‌ها: {total_rows} | حجم: {size / 1024:.0f}KB\n"
+            "بازگردانی: python bot.py --restore <این فایل>"
+        )
+        with open(path, "rb") as fh:
+            sent = bot.send_document(ADMIN_ID, fh, visible_file_name=fname, caption=caption)
+        new_mid = sent.message_id
+        try:
+            bot.pin_chat_message(ADMIN_ID, new_mid, disable_notification=True)
+        except Exception as e:
+            logger.warning(f"[BACKUP] پین نشد: {e}")
+        # فقط بعد از ارسال موفق، پیام بکاپ قبلی پاک می‌شود
+        old_mid = (get_setting(DB_BACKUP_LAST_MID_KEY, "") or "").strip()
+        if old_mid.isdigit() and int(old_mid) != new_mid:
+            try:
+                bot.delete_message(ADMIN_ID, int(old_mid))
+            except Exception as e:
+                logger.warning(f"[BACKUP] حذف بکاپ قبلی نشد: {e}")
+        set_setting(DB_BACKUP_LAST_MID_KEY, str(new_mid))
+        set_setting(DB_BACKUP_LAST_TS_KEY, now.strftime("%Y-%m-%d %H:%M"))
+        info = f"{len(summary)} جدول، {total_rows} ردیف، {size / 1024:.0f}KB"
+        set_setting(DB_BACKUP_LAST_INFO_KEY, info)
+        logger.info(f"[BACKUP] OK — {info}")
+        return True, info
+    except Exception as e:
+        logger.error(f"[BACKUP] شکست: {e}", exc_info=True)
+        try:
+            bot.send_message(ADMIN_ID, f"⚠️ بکاپ خودکار دیتابیس ناموفق بود:\n{type(e).__name__}: {str(e)[:300]}")
+        except Exception:
+            pass
+        return False, f"{type(e).__name__}: {e}"
+    finally:
+        _db_backup_lock.release()
+        if path:
+            try:
+                os.unlink(path)
+            except Exception:
+                pass
+
+
+def db_backup_job():
+    """کار زمان‌بند — هر روز ۰۰:۰۰ و ۱۲:۰۰ تهران؛ اگر سوییچ خاموش باشد کاری نمی‌کند."""
+    try:
+        run_db_backup(force=False)
+    except Exception as e:
+        logger.error(f"[BACKUP] job: {e}", exc_info=True)
+
+
+def restore_db_backup(path: str, overwrite: bool = False, dry_run: bool = False) -> None:
+    """بازگردانی بکاپ در دیتابیس فعلی (DATABASE_URL). از خط فرمان اجرا می‌شود:
+        python bot.py --restore nokhod_backup_XXXX.json.gz [--overwrite] [--dry-run]
+    مراحل: DATABASE_URL را به دیتابیس جدید بده ← دستور بالا را اجرا کن (جدول‌ها را خودش می‌سازد) ← ربات را عادی اجرا کن.
+    ردیف‌های تکراری رد می‌شوند؛ --overwrite اول جدول‌های موجود در بکاپ را خالی می‌کند."""
+    import gzip
+    with gzip.open(path, "rt", encoding="utf-8") as fh:
+        data = json.load(fh)
+    if data.get("format") != "nokhod-backup-v1":
+        raise SystemExit("فرمت فایل بکاپ ناشناخته است.")
+    tables = data["tables"]
+    print(f"بکاپ ساخته‌شده در: {data.get('created_at')}")
+    for t, d in tables.items():
+        print(f"  {t}: {len(d['rows'])} ردیف")
+    if dry_run:
+        return
+
+    def _fix(v):
+        if isinstance(v, dict) and "__b64__" in v:
+            return psycopg2.Binary(_b64.b64decode(v["__b64__"]))
+        if isinstance(v, (dict, list)):
+            return psycopg2.extras.Json(v)
+        return v
+
+    q = lambda s: '"' + str(s).replace('"', '""') + '"'
+    conn = psycopg2.connect(DATABASE_URL)
+    conn.autocommit = False
+    cur = conn.cursor()
+    try:
+        cur.execute("SELECT table_name FROM information_schema.tables "
+                    "WHERE table_schema = current_schema() AND table_type = 'BASE TABLE'")
+        existing = {r[0] for r in cur.fetchall()}
+        for t, d in tables.items():
+            if t not in existing:
+                print(f"⚠️  جدول {t} در دیتابیس نیست؛ رد شد.")
+                continue
+            cur.execute("SELECT column_name FROM information_schema.columns "
+                        "WHERE table_schema = current_schema() AND table_name = %s", (t,))
+            have = {r[0] for r in cur.fetchall()}
+            idx = [i for i, c in enumerate(d["columns"]) if c in have]
+            cols = [d["columns"][i] for i in idx]
+            if not cols:
+                continue
+            if overwrite:
+                cur.execute(f"TRUNCATE {q(t)} CASCADE")
+            rows = [tuple(_fix(r[i]) for i in idx) for r in d["rows"]]
+            if rows:
+                psycopg2.extras.execute_values(
+                    cur,
+                    f"INSERT INTO {q(t)} ({', '.join(q(c) for c in cols)}) VALUES %s ON CONFLICT DO NOTHING",
+                    rows, page_size=1000,
+                )
+            for c in cols:      # هماهنگ‌کردن شمارندهٔ SERIAL
+                cur.execute("SELECT pg_get_serial_sequence(%s, %s)", (q(t), c))
+                seq = cur.fetchone()[0]
+                if seq:
+                    cur.execute(f"SELECT setval(%s, COALESCE((SELECT MAX({q(c)}) FROM {q(t)}), 0) + 1, false)", (seq,))
+            print(f"✅ {t}: {len(rows)} ردیف")
+        conn.commit()
+        print("بازگردانی تمام شد.")
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def build_dbbackup_text() -> str:
+    on = _db_backup_enabled()
+    last_ts = get_setting(DB_BACKUP_LAST_TS_KEY, "") or "—"
+    last_info = get_setting(DB_BACKUP_LAST_INFO_KEY, "") or "—"
+    return (
+        "💾 <b>بکاپ خودکار دیتابیس</b>\n\n"
+        f"وضعیت: {'🟢 روشن' if on else '🔴 خاموش'}\n"
+        "زمان: هر روز ساعت <b>۰۰:۰۰</b> و <b>۱۲:۰۰</b> (تهران)\n"
+        "مقصد: پیوی همین ربات — فایل پین می‌شود و بکاپ قبلی پاک می‌شود.\n\n"
+        f"آخرین بکاپ: <b>{html.escape(last_ts)}</b>\n"
+        f"محتوا: {html.escape(last_info)}"
+    )
+
+
+def admin_dbbackup_keyboard() -> InlineKeyboardMarkup:
+    kb = InlineKeyboardMarkup(row_width=1)
+    if _db_backup_enabled():
+        kb.add(btn("🔴 خاموش کردن", callback_data="adm:bk_toggle", style="danger"))
+    else:
+        kb.add(btn("🟢 روشن کردن", callback_data="adm:bk_toggle", style="success"))
+    kb.add(btn("📤 همین الان بکاپ بگیر", callback_data="adm:bk_now", style="primary"))
+    kb.add(btn("◄ برگشت", callback_data="adm:main", style="danger"))
+    return kb
+
+
+
 def admin_keyboard() -> InlineKeyboardMarkup:
     kb = InlineKeyboardMarkup(row_width=2)
     kb.row(
@@ -22424,6 +22889,9 @@ def admin_keyboard() -> InlineKeyboardMarkup:
     kb.row(
         btn("📖 راهنمای گروه", callback_data="hadm:menu", style="primary"),
         btn("🎞 گیف‌ها", callback_data="adm:gif_menu", style="primary"),
+    )
+    kb.row(
+        btn("💾 بکاپ خودکار دیتابیس", callback_data="adm:bk", style="primary"),
     )
     kb.row(
         btn("🔍 بررسی فایل/دیپلوی", callback_data="adm:selfcheck", style="primary"),
@@ -22555,12 +23023,29 @@ def admin_broadcast_menu() -> InlineKeyboardMarkup:
 
 
 def admin_manage_menu() -> InlineKeyboardMarkup:
-    kb = InlineKeyboardMarkup(row_width=1)
-    kb.add(
+    kb = InlineKeyboardMarkup(row_width=2)
+    kb.row(
         btn("لیست کاربران", callback_data="adm:list:users", style="primary"),
         btn("لیست گروه‌ها", callback_data="adm:list:groups", style="primary"),
-        btn("◄ برگشت", callback_data="adm:main", style="danger"),
     )
+    kb.row(
+        btn("🔎 اطلاعات کاربر", callback_data="adm:x:user", style="primary"),
+        btn("🚫 مسدود کردن", callback_data="adm:x:ban", style="danger"),
+    )
+    kb.row(
+        btn("📋 لیست مسدودها", callback_data="adm:x:banlist", style="primary"),
+        btn("✉️ پیام به کاربر", callback_data="adm:x:dm", style="primary"),
+    )
+    kb.row(
+        btn("🏘 مدیریت گروه", callback_data="adm:x:grp", style="primary"),
+        btn("🚷 لیست سیاه گروه‌ها", callback_data="adm:x:gbl", style="danger"),
+    )
+    kb.row(
+        btn("🔧 حالت تعمیر", callback_data="adm:x:maint", style="primary"),
+        btn("🩺 سلامت ربات", callback_data="adm:x:health", style="success"),
+    )
+    kb.row(btn("📤 خروجی CSV", callback_data="adm:x:export", style="success"))
+    kb.row(btn("◄ برگشت", callback_data="adm:main", style="danger"))
     return kb
 
 
@@ -27663,17 +28148,68 @@ def _add_to_group_url() -> str:
     return f"https://t.me/{uname}?startgroup={ADD_GROUP_PAYLOAD}&admin=" + "+".join(_BOT_ADMIN_RIGHTS)
 
 
+# آیدی عددی اکانت پشتیبانی (با env به نام SUPPORT_USER_ID قابل تغییر است)
+try:
+    SUPPORT_USER_ID = int((os.getenv("SUPPORT_USER_ID") or "5637609683").strip())
+except Exception:
+    SUPPORT_USER_ID = 5637609683
+
+
 def start_keyboard() -> InlineKeyboardMarkup:
     kb = InlineKeyboardMarkup()
     kb.row(btn(_lbl("btn_add_group"), url=_add_to_group_url(), style="primary"))
     kb.row(btn(_lbl("btn_help_group"), callback_data="hlp:menu", style="success"))
     kb.row(btn(PP_BTN_LABEL, callback_data="pp:menu", style="success"))
+    # دکمهٔ آبی پشتیبانی: با زدنش پروفایل اکانت پشتیبانی باز می‌شود
+    kb.row(btn(_lbl("btn_support"), url=f"tg://user?id={SUPPORT_USER_ID}", style="primary"))
     return kb
+
+
+# نکته‌های کوچکِ چرخشی زیر پیام استارت (هر بار یکی، تا پیام تکراری و خشک نباشد)
+_START_TIPS = (
+    "نخود آهنگ «اسم آهنگ» از «خواننده» رو بفرست",
+    "روی یه ویس ریپلای کن و بنویس /متن تا بشه نوشته",
+    "نخود ترجمه کن به انگلیسی (روی هر پیام ریپلای کن)",
+    "یه آهنگ یادت نمیاد؟ یه بیتش رو بنویس و بپرس «این آهنگ از کیه؟»",
+    "نخود روی پیامم ری‌اکشن قلب بزن ❤️",
+    "اسم هر ارزی مثل «دلار» یا «طلا» رو بنویس تا قیمت لحظه‌ایش بیاد",
+    "نخود یه عکس بساز، یا عکسی رو بفرست تا برات توضیحش بدم",
+    "برای دیدن آب‌وهوا بنویس /هوا",
+)
+
+
+def _start_greeting() -> str:
+    """سلامِ بسته به ساعتِ تهران (یک خط کوچک بالای پیام استارت)."""
+    try:
+        h = _now_tehran().hour
+    except Exception:
+        return ""
+    if 5 <= h < 11:
+        return "🌅 صبحت بخیر!"
+    if 11 <= h < 16:
+        return "☀️ روزت بخیر!"
+    if 16 <= h < 20:
+        return "🌇 عصرت بخیر!"
+    if 20 <= h < 24:
+        return "🌙 شبت بخیر!"
+    return "🌌 این وقت شب بیداری؟ خوش اومدی!"
 
 
 def _start_text_for(user) -> str:
     name = html.escape(((getattr(user, "first_name", "") or "").strip()) or "دوست عزیز")
-    return render_text_or_default("start_text", first_name=name, bot_username=_get_bot_username())
+    body = render_text_or_default("start_text", first_name=name, bot_username=_get_bot_username())
+    parts = []
+    greet = _start_greeting()
+    if greet:
+        parts.append(greet)
+    parts.append(body)
+    try:
+        import random as _st_rnd
+        parts.append("💡 <i>بلدی؟</i> " + html.escape(_st_rnd.choice(_START_TIPS)))
+    except Exception:
+        pass
+    parts.append(f"🔖 نسخهٔ <b>{html.escape(BOT_VERSION)}</b>")
+    return "\n\n".join(parts)
 
 
 def _help_kb_for(parent: int, back_cb: str, close_owner=None) -> InlineKeyboardMarkup:
@@ -29358,6 +29894,690 @@ def handle_group_close(call: types.CallbackQuery):
         pass
 
 
+# ============================================================
+# ابزارهای مالک ربات (بخش ۲): مدیریت کاربر / گروه / خودِ ربات از «پنل ← مدیریت»
+#   • 🔎 اطلاعات کاربر      • 🚫 مسدود/آزاد کردن (مدت‌دار یا دائمی)   • 📋 لیست مسدودها
+#   • ✉️ پیام مستقیم به کاربر   • 🏘 اطلاعات/پیام/ترک/بلاک گروه   • 🚷 لیست سیاه گروه‌ها
+#   • 🔧 حالت تعمیر            • 🩺 سلامت ربات                 • 📤 خروجی CSV
+#   دستورهای سریع (فقط مالک، در پیوی): /ban /unban /user /say /gleave
+#   همهٔ callbackها با پیشوند adm:x: و stateها با پیشوند x_ هستند و از بقیهٔ پنل جدا می‌مانند.
+# ============================================================
+import csv as _x_csv
+
+_XT = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
+_X_CANCEL_WORDS = ("لغو", "انصراف", "cancel", "/cancel")
+
+
+def _x_cancel_kb() -> InlineKeyboardMarkup:
+    kb = InlineKeyboardMarkup()
+    kb.add(btn("◄ لغو", callback_data="adm:x:cancel", style="danger"))
+    return kb
+
+
+def _x_back_kb(cb: str = "adm:manage", label: str = "◄ برگشت") -> InlineKeyboardMarkup:
+    kb = InlineKeyboardMarkup()
+    kb.add(btn(label, callback_data=cb, style="danger"))
+    return kb
+
+
+def _x_show(chat_id, mid, text: str, kb=None) -> None:
+    """پیام پنل را ویرایش می‌کند؛ اگر نشد پیام تازه می‌فرستد."""
+    if mid:
+        try:
+            bot.edit_message_text(text, chat_id, mid, reply_markup=kb, parse_mode="HTML",
+                                  disable_web_page_preview=True)
+            return
+        except Exception as e:
+            if "not modified" in str(e).lower():
+                return
+    try:
+        bot.send_message(chat_id, text, reply_markup=kb, parse_mode="HTML", disable_web_page_preview=True)
+    except Exception as e:
+        logger.warning(f"[OWNER-EXT] ارسال پنل ناموفق: {_err_cause(e)}")
+
+
+def _x_fmt_secs(s: float) -> str:
+    s = max(0, int(s))
+    d, r = divmod(s, 86400)
+    h, r = divmod(r, 3600)
+    m = r // 60
+    parts = []
+    if d:
+        parts.append(f"{d} روز")
+    if h:
+        parts.append(f"{h} ساعت")
+    if m and not d:
+        parts.append(f"{m} دقیقه")
+    return " و ".join(parts) or "کمتر از یک دقیقه"
+
+
+def _x_csv_safe(v):
+    """جلوگیری از اجرای فرمول وقتی CSV در اکسل باز می‌شود."""
+    if v is None:
+        return ""
+    t = str(v)
+    return "'" + t if t[:1] in ("=", "+", "-", "@") else t
+
+
+# ---------- پیدا کردن کاربر/گروه از ورودی ----------
+def _x_resolve_user(raw: str):
+    t = (raw or "").translate(_XT).strip()
+    t = re.sub(r"^(?:https?://)?(?:t\.me|telegram\.me)/", "", t, flags=re.I).lstrip("@").strip()
+    if re.fullmatch(r"\d{5,15}", t):
+        return int(t)
+    if re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{3,31}", t):
+        try:
+            with db_cursor() as c:
+                c.execute("SELECT user_id FROM users WHERE LOWER(username)=LOWER(%s) LIMIT 1", (t,))
+                r = c.fetchone()
+            if r:
+                return int(r["user_id"])
+        except Exception as e:
+            logger.warning(f"[OWNER-EXT] جستجوی یوزرنیم ناموفق: {_err_cause(e)}")
+    return None
+
+
+def _x_find_groups(raw: str) -> list:
+    """→ [(group_id, title)]. عدد = آیدی گروه (با یا بدون -100)، متن = جستجو در اسم/یوزرنیم."""
+    t = (raw or "").translate(_XT).strip()
+    if re.fullmatch(r"-?\d{5,16}", t):
+        gid = int(t)
+        cands = [gid] if gid < 0 else [gid, -int("100" + t)]
+        for g in cands:
+            row = _x_group_row(g)
+            if row:
+                return [(g, row.get("group_title") or "")]
+        return [(cands[0], "")]
+    t2 = t.lstrip("@").replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    if len(t2) < 2:
+        return []
+    like = f"%{t2}%"
+    with db_cursor() as c:
+        c.execute("SELECT group_id, group_title FROM groups_list "
+                  "WHERE group_title ILIKE %s OR group_username ILIKE %s "
+                  "ORDER BY is_active DESC, added_at DESC LIMIT 8", (like, like))
+        rows = c.fetchall() or []
+    return [(int(r["group_id"]), r.get("group_title") or "") for r in rows]
+
+
+# ---------- کارت کاربر ----------
+def _x_user_row(uid: int):
+    for sql in ("SELECT user_id, username, first_name, joined_at, is_blocked, referred_by FROM users WHERE user_id=%s",
+                "SELECT user_id, username, first_name, joined_at, is_blocked FROM users WHERE user_id=%s"):
+        try:
+            with db_cursor() as c:
+                c.execute(sql, (uid,))
+                return c.fetchone()
+        except Exception as e:
+            logger.debug(f"[OWNER-EXT] خواندن کاربر: {_err_cause(e)}")
+    return None
+
+
+def _x_user_card(uid: int):
+    row = _x_user_row(uid)
+    _bm_ensure_loaded()
+    muted = _bm_is_muted(uid)
+    until = _BM_MUTED.get(uid)
+    lines = ["🔎 <b>اطلاعات کاربر</b>", ""]
+    if row:
+        name = html.escape((row.get("first_name") or "—")[:60])
+        lines.append(f'👤 <a href="tg://user?id={uid}">{name}</a>')
+        lines.append("🔖 یوزرنیم: " + (("@" + html.escape(row["username"])) if row.get("username") else "—"))
+        lines.append(f"🆔 <code>{uid}</code>")
+        ja = row.get("joined_at")
+        if ja:
+            lines.append("📅 عضویت: " + (ja.strftime("%Y-%m-%d %H:%M") if hasattr(ja, "strftime") else str(ja)))
+        lines.append("📬 وضعیت ربات: " + ("⛔️ ربات را بلاک کرده" if row.get("is_blocked") else "✅ فعال"))
+        try:
+            with db_cursor() as c:
+                c.execute("SELECT COUNT(*) AS n FROM users WHERE referred_by=%s", (uid,))
+                n = (c.fetchone() or {}).get("n") or 0
+            if n:
+                lines.append(f"👥 دعوت‌شده‌ها: <b>{n}</b>")
+        except Exception:
+            pass
+    else:
+        lines.append(f"🆔 <code>{uid}</code>")
+        lines.append("ℹ️ این کاربر در دیتابیس ربات نیست (هنوز استارت نکرده).")
+    if muted:
+        lines.append("🔇 مسدودی: 🔴 " + ("دائمی" if not until else f"{_x_fmt_secs(until - time.time())} باقی مانده"))
+    else:
+        lines.append("🔇 مسدودی: 🟢 آزاد")
+    kb = InlineKeyboardMarkup()
+    if muted:
+        kb.row(btn("✅ رفع مسدودی", callback_data=f"adm:x:bclr:{uid}", style="success"))
+    else:
+        kb.row(btn("🚫 مسدود کردن", callback_data=f"adm:x:bmenu:{uid}", style="danger"))
+    kb.row(btn("✉️ پیام به این کاربر", callback_data=f"adm:x:dmto:{uid}", style="primary"))
+    kb.row(btn("◄ برگشت", callback_data="adm:manage", style="danger"))
+    return "\n".join(lines), kb
+
+
+def _x_ban_menu_view(uid: int):
+    text = f"🚫 مدت مسدودی کاربر <code>{uid}</code> رو انتخاب کن:\n\nمسدود یعنی ربات هیچ پیام و دکمه‌ای از این کاربر رو جواب نمی‌ده (پیوی و گروه)."
+    kb = InlineKeyboardMarkup()
+    kb.row(btn("۱ ساعت", callback_data=f"adm:x:bset:{uid}:3600", style="primary"),
+           btn("۱ روز", callback_data=f"adm:x:bset:{uid}:86400", style="primary"),
+           btn("۷ روز", callback_data=f"adm:x:bset:{uid}:604800", style="primary"))
+    kb.row(btn("♾ دائمی", callback_data=f"adm:x:bset:{uid}:0", style="danger"))
+    kb.row(btn("◄ برگشت", callback_data=f"adm:x:ucard:{uid}", style="danger"))
+    return text, kb
+
+
+def _x_ban_list_view():
+    _bm_ensure_loaded()
+    now = time.time()
+    items = [(u, t) for u, t in _BM_MUTED.items() if t == 0 or t > now]
+    items.sort(key=lambda x: (x[1] != 0, x[1]))
+    shown = items[:25]
+    names = {}
+    if shown:
+        try:
+            with db_cursor() as c:
+                c.execute("SELECT user_id, first_name, username FROM users WHERE user_id = ANY(%s)",
+                          ([int(u) for u, _ in shown],))
+                for r in c.fetchall() or []:
+                    names[int(r["user_id"])] = (r.get("first_name") or "", r.get("username") or "")
+        except Exception:
+            pass
+    lines = [f"📋 <b>کاربران مسدود ({len(items)})</b>", ""]
+    kb = InlineKeyboardMarkup()
+    if not items:
+        lines.append("هیچ کاربری مسدود نیست 🎉")
+    for u, t in shown:
+        fn, un = names.get(int(u), ("", ""))
+        label = html.escape(fn[:24] or str(u))
+        extra = f" (@{html.escape(un)})" if un else ""
+        dur = "دائمی" if not t else _x_fmt_secs(t - now)
+        lines.append(f"• {label}{extra} — <code>{u}</code> — {dur}")
+        kb.row(btn(f"✅ آزاد: {(fn[:18] or str(u))}", callback_data=f"adm:x:bclr:{u}:l", style="success"))
+    if len(items) > len(shown):
+        lines.append(f"\n... و {len(items) - len(shown)} مورد دیگر")
+    kb.row(btn("◄ برگشت", callback_data="adm:manage", style="danger"))
+    return "\n".join(lines), kb
+
+
+# ---------- کارت گروه ----------
+def _x_group_row(gid: int):
+    try:
+        with db_cursor() as c:
+            c.execute("SELECT group_id, group_title, group_username, added_at, is_active "
+                      "FROM groups_list WHERE group_id=%s", (int(gid),))
+            return c.fetchone()
+    except Exception as e:
+        logger.debug(f"[OWNER-EXT] خواندن گروه: {_err_cause(e)}")
+        return None
+
+
+def _x_group_card(gid: int):
+    row = _x_group_row(gid) or {}
+    title, uname = row.get("group_title"), row.get("group_username")
+    if not title:
+        try:
+            ch = bot.get_chat(gid)
+            title, uname = getattr(ch, "title", None), getattr(ch, "username", None)
+        except Exception:
+            pass
+    members = None
+    try:
+        members = bot.get_chat_member_count(gid)
+    except Exception:
+        pass
+    bstat = None
+    try:
+        bid = _get_bot_id()
+        if bid:
+            bstat = bot.get_chat_member(gid, bid).status
+    except Exception:
+        pass
+    stat_txt = {"administrator": "✅ ادمین", "creator": "✅ ادمین", "member": "عضو عادی",
+                "left": "⛔️ خارج شده", "kicked": "⛔️ اخراج شده", "restricted": "محدود"}.get(bstat, "نامشخص")
+    banned = _bg_is_banned(gid)
+    lines = ["🏘 <b>اطلاعات گروه</b>", ""]
+    lines.append(f"👥 {html.escape((title or '—')[:80])}")
+    lines.append(f"🆔 <code>{gid}</code>")
+    if uname:
+        lines.append(f"🔗 @{html.escape(uname)}")
+    if members is not None:
+        lines.append(f"👤 اعضا: <b>{members}</b>")
+    lines.append(f"🤖 وضعیت ربات: {stat_txt}")
+    ad = row.get("added_at")
+    if ad:
+        lines.append("📅 ثبت در ربات: " + (ad.strftime("%Y-%m-%d %H:%M") if hasattr(ad, "strftime") else str(ad)))
+    if row:
+        lines.append("📶 در دیتابیس: " + ("فعال" if row.get("is_active") else "غیرفعال"))
+    lines.append("🚷 لیست سیاه: " + ("🔴 بله" if banned else "🟢 نه"))
+    kb = InlineKeyboardMarkup()
+    kb.row(btn("✉️ پیام به گروه", callback_data=f"adm:x:gmsg:{gid}", style="primary"),
+           btn("🚪 ترک گروه", callback_data=f"adm:x:gleave:{gid}", style="danger"))
+    if banned:
+        kb.row(btn("✅ خروج از لیست سیاه", callback_data=f"adm:x:gunban:{gid}", style="success"))
+    else:
+        kb.row(btn("🚫 ترک و بلاک گروه", callback_data=f"adm:x:gban:{gid}", style="danger"))
+    kb.row(btn("◄ برگشت", callback_data="adm:manage", style="danger"))
+    return "\n".join(lines), kb
+
+
+def _x_gbl_view():
+    _bg_ensure()
+    rows = []
+    try:
+        with db_cursor() as c:
+            c.execute("SELECT group_id, title FROM banned_groups ORDER BY created_at DESC LIMIT 30")
+            rows = c.fetchall() or []
+    except Exception as e:
+        logger.warning(f"[OWNER-EXT] خواندن لیست سیاه: {_err_cause(e)}")
+    lines = [f"🚷 <b>لیست سیاه گروه‌ها ({len(rows)})</b>", "",
+             "ربات به این گروه‌ها نمی‌پیونده؛ اگه اضافه بشه خودش خارج می‌شه."]
+    kb = InlineKeyboardMarkup()
+    for r in rows:
+        t = (r.get("title") or "").strip() or str(r["group_id"])
+        lines.append(f"• {html.escape(t[:40])} — <code>{r['group_id']}</code>")
+        kb.row(btn(f"✅ رفع بلاک: {t[:22]}", callback_data=f"adm:x:gunban:{r['group_id']}:l", style="success"))
+    if not rows:
+        lines.append("\nلیست خالیه.")
+    kb.row(btn("◄ برگشت", callback_data="adm:manage", style="danger"))
+    return "\n".join(lines), kb
+
+
+# ---------- حالت تعمیر ----------
+def _x_maint_view():
+    on = _maint_on()
+    text = (
+        "🔧 <b>حالت تعمیر</b>\n\n"
+        + ("🔴 وضعیت: <b>روشن</b>" if on else "🟢 وضعیت: <b>خاموش</b>")
+        + "\n\nوقتی روشنه: کاربرا در پیوی پیام تعمیر می‌گیرن، توی گروه‌ها ربات ساکت می‌مونه و فقط تو (مالک) می‌تونی کار کنی.\n\n"
+        + "📝 متن فعلی:\n" + html.escape(_maint_text())
+    )
+    kb = InlineKeyboardMarkup()
+    if on:
+        kb.row(btn("🟢 خاموش کردن حالت تعمیر", callback_data="adm:x:mtog", style="success"))
+    else:
+        kb.row(btn("🔴 روشن کردن حالت تعمیر", callback_data="adm:x:mtog", style="danger"))
+    kb.row(btn("✎ تغییر متن", callback_data="adm:x:mtext", style="primary"),
+           btn("↺ متن پیش‌فرض", callback_data="adm:x:mdef", style="primary"))
+    kb.row(btn("◄ برگشت", callback_data="adm:manage", style="danger"))
+    return text, kb
+
+
+# ---------- سلامت ربات ----------
+def _x_health_view():
+    lines = ["🩺 <b>سلامت ربات</b>", ""]
+    lines.append(f"🔖 نسخه: <b>{html.escape(BOT_VERSION)}</b> — <code>{html.escape(AI_BUILD)}</code>")
+    lines.append(f"⏱ زمان فعالیت: {_x_fmt_secs(time.time() - _OWNER_BOOT_TS)}")
+    try:
+        with open("/proc/self/status", encoding="utf-8") as f:
+            for ln in f:
+                if ln.startswith("VmRSS:"):
+                    lines.append(f"🧠 رم مصرفی: <b>{int(ln.split()[1]) / 1024:.0f} MB</b>")
+                    break
+    except Exception:
+        pass
+    lines.append(f"🧵 ترد فعال: <b>{threading.active_count()}</b> — Python {sys.version.split()[0]}")
+    try:
+        t0 = time.time()
+        with db_cursor() as c:
+            c.execute("SELECT 1")
+            c.fetchone()
+            ms = (time.time() - t0) * 1000
+            lines.append(f"🗄 دیتابیس: ✅ پاسخ در <b>{ms:.0f}ms</b>")
+            try:
+                c.execute("SELECT pg_database_size(current_database()) AS sz")
+                sz = (c.fetchone() or {}).get("sz")
+                if sz:
+                    lines.append(f"💾 حجم دیتابیس: <b>{int(sz) / 1048576:.1f} MB</b>")
+            except Exception:
+                pass
+    except Exception as e:
+        lines.append(f"🗄 دیتابیس: ❌ {html.escape(_err_cause(e, 60))}")
+    try:
+        _bm_ensure_loaded()
+        now = time.time()
+        muted_n = len([1 for t in _BM_MUTED.values() if t == 0 or t > now])
+        _bg_ensure()
+        lines.append("")
+        lines.append(f"👤 کاربران فعال: <b>{get_user_count()}</b> — بلاک‌کرده‌ها: <b>{get_blocked_user_count()}</b>")
+        lines.append(f"👥 گروه‌های فعال: <b>{get_group_count()}</b>")
+        lines.append(f"🔇 مسدودها: <b>{muted_n}</b> — 🚷 گروه‌های بلاک: <b>{len(_BG_SET)}</b>")
+        lines.append("🔧 حالت تعمیر: " + ("🔴 روشن" if _maint_on() else "🟢 خاموش"))
+    except Exception:
+        pass
+    kb = InlineKeyboardMarkup()
+    kb.row(btn("🔄 تازه‌سازی", callback_data="adm:x:health", style="primary"))
+    kb.row(btn("◄ برگشت", callback_data="adm:manage", style="danger"))
+    return "\n".join(lines), kb
+
+
+# ---------- خروجی CSV ----------
+def _x_export_send(kind: str) -> None:
+    buf = io.StringIO()
+    w = _x_csv.writer(buf)
+    with db_cursor() as c:
+        if kind == "users":
+            w.writerow(["user_id", "username", "first_name", "joined_at", "is_blocked"])
+            c.execute("SELECT user_id, username, first_name, joined_at, is_blocked FROM users ORDER BY joined_at")
+            cols = ("user_id", "username", "first_name", "joined_at", "is_blocked")
+        else:
+            w.writerow(["group_id", "title", "username", "added_at", "is_active"])
+            c.execute("SELECT group_id, group_title, group_username, added_at, is_active FROM groups_list ORDER BY added_at")
+            cols = ("group_id", "group_title", "group_username", "added_at", "is_active")
+        rows = c.fetchall() or []
+    for r in rows:
+        w.writerow([_x_csv_safe(r.get(k)) for k in cols])
+    stamp = _now_tehran().strftime("%Y%m%d_%H%M")
+    bio = io.BytesIO(("\ufeff" + buf.getvalue()).encode("utf-8"))
+    bio.name = f"nokhod_{kind}_{stamp}.csv"
+    bot.send_document(ADMIN_ID, bio, caption=f"📤 خروجی {'کاربران' if kind == 'users' else 'گروه‌ها'} — {len(rows)} مورد")
+
+
+# ---------- کالبک‌ها ----------
+def _owner_ext_cb(call) -> bool:
+    """True = این کالبک مال بخش مالک بود و هندل شد."""
+    data = call.data or ""
+    if data in ("adm:main", "adm:manage"):
+        st = str((get_admin_state() or {}).get("state") or "")
+        if st.startswith("x_"):
+            clear_admin_state()
+        return False
+    if not data.startswith("adm:x:") or call.message is None:
+        return False
+    cid, mid = call.message.chat.id, call.message.message_id
+    parts = data.split(":")
+    act = parts[2] if len(parts) > 2 else ""
+    arg = parts[3] if len(parts) > 3 else ""
+    arg2 = parts[4] if len(parts) > 4 else ""
+    toast, alert = None, False
+    try:
+        if act == "cancel":
+            clear_admin_state()
+            _x_show(cid, mid, "👥 <b>مدیریت</b>", admin_manage_menu())
+        elif act == "user":
+            set_admin_state("x_find_user", {"mid": mid})
+            _x_show(cid, mid, "🔎 آیدی عددی یا @یوزرنیم کاربر رو بفرست.\n(برای انصراف «لغو» بنویس)", _x_cancel_kb())
+        elif act == "ucard":
+            t, kb = _x_user_card(int(arg))
+            _x_show(cid, mid, t, kb)
+        elif act == "ban":
+            set_admin_state("x_ban_user", {"mid": mid})
+            _x_show(cid, mid, "🚫 آیدی عددی یا @یوزرنیم کاربری که می‌خوای مسدود بشه رو بفرست.", _x_cancel_kb())
+        elif act == "bmenu":
+            uid = int(arg)
+            if uid == ADMIN_ID:
+                toast, alert = "نمی‌تونی خودت رو مسدود کنی 😄", True
+            else:
+                t, kb = _x_ban_menu_view(uid)
+                _x_show(cid, mid, t, kb)
+        elif act == "bset":
+            uid, sec = int(arg), int(arg2 or 0)
+            if uid == ADMIN_ID:
+                toast, alert = "نمی‌تونی خودت رو مسدود کنی 😄", True
+            else:
+                _bm_set(uid, 0 if sec == 0 else time.time() + sec)
+                toast = "🚫 مسدود شد"
+                t, kb = _x_user_card(uid)
+                _x_show(cid, mid, t, kb)
+        elif act == "bclr":
+            uid = int(arg)
+            had = _bm_clear(uid)
+            toast = "✅ مسدودی برداشته شد" if had else "این کاربر مسدود نبود"
+            if arg2 == "l":
+                t, kb = _x_ban_list_view()
+            else:
+                t, kb = _x_user_card(uid)
+            _x_show(cid, mid, t, kb)
+        elif act == "banlist":
+            t, kb = _x_ban_list_view()
+            _x_show(cid, mid, t, kb)
+        elif act == "dm":
+            set_admin_state("x_dm_target", {"mid": mid})
+            _x_show(cid, mid, "✉️ آیدی عددی یا @یوزرنیم کاربری که می‌خوای بهش پیام بدی رو بفرست.", _x_cancel_kb())
+        elif act == "dmto":
+            uid = int(arg)
+            set_admin_state("x_dm_text", {"mid": mid, "uid": uid})
+            _x_show(cid, mid, f"✉️ متن پیام برای <code>{uid}</code> رو بفرست (HTML ساده مثل <b>…</b> قبوله).", _x_cancel_kb())
+        elif act == "grp":
+            set_admin_state("x_find_grp", {"mid": mid})
+            _x_show(cid, mid, "🏘 آیدی گروه (مثل <code>-100123…</code>) یا بخشی از اسم/یوزرنیمش رو بفرست.", _x_cancel_kb())
+        elif act == "gcard":
+            t, kb = _x_group_card(int(arg))
+            _x_show(cid, mid, t, kb)
+        elif act == "gmsg":
+            gid = int(arg)
+            set_admin_state("x_grp_msg", {"mid": mid, "gid": gid})
+            _x_show(cid, mid, f"✉️ متن پیام برای گروه <code>{gid}</code> رو بفرست.", _x_cancel_kb())
+        elif act == "gleave":
+            gid = int(arg)
+            kb = InlineKeyboardMarkup()
+            kb.row(btn("✅ بله، خارج شو", callback_data=f"adm:x:gleavey:{gid}", style="danger"),
+                   btn("◄ نه", callback_data=f"adm:x:gcard:{gid}", style="primary"))
+            _x_show(cid, mid, f"🚪 مطمئنی ربات از گروه <code>{gid}</code> خارج بشه؟\n(بلاک نمی‌شه؛ می‌تونن دوباره اضافه‌ش کنن.)", kb)
+        elif act == "gleavey":
+            gid = int(arg)
+            _bg_leave(gid)
+            toast = "🚪 ربات از گروه خارج شد"
+            t, kb = _x_group_card(gid)
+            _x_show(cid, mid, t, kb)
+        elif act == "gban":
+            gid = int(arg)
+            row = _x_group_row(gid) or {}
+            _bg_add(gid, row.get("group_title") or "")
+            _bg_leave(gid)
+            toast = "🚫 گروه بلاک شد و ربات خارج شد"
+            t, kb = _x_group_card(gid)
+            _x_show(cid, mid, t, kb)
+        elif act == "gunban":
+            gid = int(arg)
+            had = _bg_remove(gid)
+            toast = "✅ از لیست سیاه خارج شد" if had else "این گروه تو لیست سیاه نبود"
+            if arg2 == "l":
+                t, kb = _x_gbl_view()
+            else:
+                t, kb = _x_group_card(gid)
+            _x_show(cid, mid, t, kb)
+        elif act == "gbl":
+            t, kb = _x_gbl_view()
+            _x_show(cid, mid, t, kb)
+        elif act == "maint":
+            t, kb = _x_maint_view()
+            _x_show(cid, mid, t, kb)
+        elif act == "mtog":
+            now_on = not _maint_on()
+            set_setting(_MAINT_KEY, "1" if now_on else "0")
+            toast = "🔴 حالت تعمیر روشن شد" if now_on else "🟢 حالت تعمیر خاموش شد"
+            t, kb = _x_maint_view()
+            _x_show(cid, mid, t, kb)
+        elif act == "mtext":
+            set_admin_state("x_maint_text", {"mid": mid})
+            _x_show(cid, mid, "✎ متن جدید حالت تعمیر رو بفرست (حداکثر ۱۰۰۰ حرف).", _x_cancel_kb())
+        elif act == "mdef":
+            set_setting(_MAINT_MSG_KEY, "")
+            toast = "↺ متن پیش‌فرض برگشت"
+            t, kb = _x_maint_view()
+            _x_show(cid, mid, t, kb)
+        elif act == "health":
+            t, kb = _x_health_view()
+            _x_show(cid, mid, t, kb)
+            toast = "🔄 به‌روز شد"
+        elif act == "export":
+            kb = InlineKeyboardMarkup()
+            kb.row(btn("👤 کاربران", callback_data="adm:x:exp:users", style="primary"),
+                   btn("👥 گروه‌ها", callback_data="adm:x:exp:groups", style="primary"))
+            kb.row(btn("◄ برگشت", callback_data="adm:manage", style="danger"))
+            _x_show(cid, mid, "📤 <b>خروجی CSV</b>\n\nکدوم لیست رو می‌خوای؟ فایل مستقیم تو همین چت میاد (با اکسل هم درست باز می‌شه).", kb)
+        elif act == "exp":
+            _x_export_send("groups" if arg == "groups" else "users")
+            toast = "📤 فایل ارسال شد"
+        else:
+            toast = "این گزینه شناخته نشد"
+    except Exception as e:
+        logger.warning(f"[OWNER-EXT] خطا در {data}: {e}", exc_info=True)
+        toast, alert = "❌ خطا: " + _err_cause(e, 70), True
+    try:
+        bot.answer_callback_query(call.id, toast, show_alert=alert)
+    except Exception:
+        pass
+    return True
+
+
+# ---------- ورودی‌های متنی مرحله‌ای ----------
+def _x_handle_text(msg) -> None:
+    state = get_admin_state() or {}
+    st = str(state.get("state") or "")
+    data = dict(state.get("data") or {})
+    mid = data.get("mid")
+    cid = msg.chat.id
+    raw = (msg.text or "").strip()
+    try:
+        bot.delete_message(cid, msg.message_id)
+    except Exception:
+        pass
+    if raw in _X_CANCEL_WORDS:
+        clear_admin_state()
+        _x_show(cid, mid, "👥 <b>مدیریت</b>", admin_manage_menu())
+        return
+
+    def _err(txt):
+        try:
+            bot.send_message(cid, txt, parse_mode="HTML")
+        except Exception:
+            pass
+
+    if st == "x_find_user":
+        uid = _x_resolve_user(raw)
+        if uid is None:
+            _err("❌ کاربر پیدا نشد. آیدی عددی بفرست، یا @یوزرنیمِ کسی که قبلاً ربات رو استارت کرده. (یا «لغو»)")
+            return
+        clear_admin_state()
+        t, kb = _x_user_card(uid)
+        _x_show(cid, mid, t, kb)
+    elif st == "x_ban_user":
+        uid = _x_resolve_user(raw)
+        if uid is None:
+            _err("❌ کاربر پیدا نشد. آیدی عددی یا @یوزرنیم بفرست. (یا «لغو»)")
+            return
+        if uid == ADMIN_ID:
+            _err("😄 نمی‌تونی خودت رو مسدود کنی.")
+            return
+        clear_admin_state()
+        t, kb = _x_ban_menu_view(uid)
+        _x_show(cid, mid, t, kb)
+    elif st == "x_dm_target":
+        uid = _x_resolve_user(raw)
+        if uid is None:
+            _err("❌ کاربر پیدا نشد. آیدی عددی یا @یوزرنیم بفرست. (یا «لغو»)")
+            return
+        set_admin_state("x_dm_text", {"mid": mid, "uid": uid})
+        _x_show(cid, mid, f"✉️ متن پیام برای <code>{uid}</code> رو بفرست.", _x_cancel_kb())
+    elif st == "x_dm_text":
+        uid = int(data.get("uid") or 0)
+        body = (getattr(msg, "html_text", None) or raw)[:4000]
+        clear_admin_state()
+        res = safe_send_message(uid, body, parse_mode="HTML")
+        if res.ok:
+            out = f"✅ پیام برای <code>{uid}</code> ارسال شد."
+        elif res.permanent:
+            out = f"⛔️ ارسال نشد؛ کاربر <code>{uid}</code> ربات رو بلاک کرده یا حسابش حذف شده."
+        else:
+            out = f"❌ ارسال نشد ({html.escape(_err_cause(res.error, 80)) if res.error else 'خطای نامشخص'})."
+        kb = InlineKeyboardMarkup()
+        kb.row(btn("🔎 کارت کاربر", callback_data=f"adm:x:ucard:{uid}", style="primary"))
+        kb.row(btn("◄ برگشت", callback_data="adm:manage", style="danger"))
+        _x_show(cid, mid, out, kb)
+    elif st == "x_find_grp":
+        found = _x_find_groups(raw)
+        if not found:
+            _err("❌ گروهی پیدا نشد. آیدی گروه یا بخشی از اسم/یوزرنیمش رو بفرست. (یا «لغو»)")
+            return
+        clear_admin_state()
+        if len(found) == 1:
+            t, kb = _x_group_card(found[0][0])
+            _x_show(cid, mid, t, kb)
+        else:
+            kb = InlineKeyboardMarkup()
+            for gid, title in found:
+                kb.row(btn((title or str(gid))[:40], callback_data=f"adm:x:gcard:{gid}", style="primary"))
+            kb.row(btn("◄ برگشت", callback_data="adm:manage", style="danger"))
+            _x_show(cid, mid, f"🏘 {len(found)} گروه پیدا شد؛ یکی رو انتخاب کن:", kb)
+    elif st == "x_grp_msg":
+        gid = int(data.get("gid") or 0)
+        body = (getattr(msg, "html_text", None) or raw)[:4000]
+        clear_admin_state()
+        res = safe_send_message(gid, body, parse_mode="HTML")
+        out = f"✅ پیام به گروه <code>{gid}</code> ارسال شد." if res.ok else \
+            f"❌ ارسال نشد ({html.escape(_err_cause(res.error, 80)) if res.error else 'ربات دسترسی نداره یا گروه نیست'})."
+        kb = InlineKeyboardMarkup()
+        kb.row(btn("🏘 کارت گروه", callback_data=f"adm:x:gcard:{gid}", style="primary"))
+        kb.row(btn("◄ برگشت", callback_data="adm:manage", style="danger"))
+        _x_show(cid, mid, out, kb)
+    elif st == "x_maint_text":
+        body = (getattr(msg, "html_text", None) or raw)[:1000]
+        clear_admin_state()
+        set_setting(_MAINT_MSG_KEY, body)
+        t, kb = _x_maint_view()
+        _x_show(cid, mid, "✅ متن ذخیره شد.\n\n" + t, kb)
+    else:
+        clear_admin_state()
+
+
+# ---------- دستورهای سریع مالک (پیوی) ----------
+@bot.message_handler(commands=["ban", "unban", "user", "say", "gleave"], chat_types=["private"],
+                     func=lambda m: bool(getattr(m, "from_user", None)) and m.from_user.id == ADMIN_ID)
+def _x_cmd_handler(msg: types.Message):
+    text = (msg.text or "").strip()
+    parts = text.split(None, 2)
+    cmd = parts[0].split("@")[0].lstrip("/").lower()
+    arg1 = parts[1] if len(parts) > 1 else ""
+    rest = parts[2] if len(parts) > 2 else ""
+
+    def _r(t):
+        try:
+            bot.reply_to(msg, t, parse_mode="HTML", disable_web_page_preview=True)
+        except Exception:
+            pass
+
+    try:
+        if cmd == "gleave":
+            t = arg1.translate(_XT)
+            if not re.fullmatch(r"-?\d{5,16}", t):
+                return _r("نمونه: <code>/gleave -1001234567890</code>")
+            gid = int(t)
+            _bg_leave(gid)
+            return _r(f"🚪 درخواست خروج از گروه <code>{gid}</code> انجام شد.")
+        uid = _x_resolve_user(arg1) if arg1 else None
+        if uid is None:
+            return _r({
+                "ban": "نمونه: <code>/ban 123456789</code> (دائمی) یا <code>/ban @username 60</code> (۶۰ دقیقه)",
+                "unban": "نمونه: <code>/unban 123456789</code> یا <code>/unban @username</code>",
+                "user": "نمونه: <code>/user 123456789</code> یا <code>/user @username</code>",
+                "say": "نمونه: <code>/say 123456789 سلام!</code>",
+            }.get(cmd, "آیدی/یوزرنیم کاربر معلوم نیست."))
+        if cmd == "user":
+            t, kb = _x_user_card(uid)
+            bot.send_message(msg.chat.id, t, reply_markup=kb, parse_mode="HTML", disable_web_page_preview=True)
+        elif cmd == "ban":
+            if uid == ADMIN_ID:
+                return _r("😄 نمی‌تونی خودت رو مسدود کنی.")
+            mins = 0
+            if rest.strip():
+                try:
+                    mins = max(0, int(rest.translate(_XT).split()[0]))
+                except Exception:
+                    mins = 0
+            _bm_set(uid, 0 if mins == 0 else time.time() + mins * 60)
+            _r(f"🚫 کاربر <code>{uid}</code> مسدود شد (" + ("دائمی" if mins == 0 else f"{mins} دقیقه") + ").")
+        elif cmd == "unban":
+            _r(f"✅ مسدودی <code>{uid}</code> برداشته شد." if _bm_clear(uid) else f"ℹ️ <code>{uid}</code> مسدود نبود.")
+        elif cmd == "say":
+            if not rest.strip():
+                return _r("نمونه: <code>/say 123456789 سلام!</code>")
+            res = safe_send_message(uid, rest.strip()[:4000])
+            _r(f"✅ برای <code>{uid}</code> ارسال شد." if res.ok else
+               ("⛔️ کاربر ربات رو بلاک کرده." if res.permanent else "❌ ارسال نشد."))
+    except Exception as e:
+        logger.warning(f"[OWNER-EXT] دستور /{cmd}: {e}", exc_info=True)
+        _r("❌ خطا: " + html.escape(_err_cause(e, 80)))
+
+
 @bot.message_handler(commands=["admin", "panel"], chat_types=["private"])
 def handle_admin_cmd(msg: types.Message):
     if msg.from_user.id != ADMIN_ID:
@@ -30173,6 +31393,9 @@ def handle_pv_message(msg: types.Message):
         return
     state = get_admin_state()
     st = state.get("state")
+    if st and str(st).startswith("x_"):
+        _x_handle_text(msg)
+        return
     if st == "waiting_edit":
         _handle_admin_edit_input(msg)
         return
@@ -30242,11 +31465,21 @@ def handle_bot_member(update: types.ChatMemberUpdated):
     old_status = getattr(update.old_chat_member, "status", "")
 
     if new_status in ("administrator", "creator", "member"):
+        try:
+            if _bg_is_banned(update.chat.id):        # گروهِ لیست سیاه → ربات خودش خارج می‌شود
+                _bg_leave(update.chat.id)
+                return
+        except Exception as _bge:
+            logger.debug(f"[GBAN] بررسی لیست سیاه: {_bge}")
         register_group(update.chat)
+        if old_status in ("left", "kicked") and new_status in ("member", "administrator"):
+            _owner_notify_group_event(update, True)      # اعلان «ربات به گروه اضافه شد» برای مالک
     elif new_status in ("left", "kicked", "banned") or (
         new_status == "restricted" and not getattr(update.new_chat_member, "is_member", True)
     ):
         deactivate_group(update.chat.id)
+        if old_status in ("member", "administrator", "creator", "restricted"):
+            _owner_notify_group_event(update, False)     # اعلان «ربات از گروه حذف شد»
 
     # جوین اجباری: اضافه‌کنندهٔ ربات را بررسی کن؛ اگر عضو کانال نبود گروه قفل می‌شود
     gate_sent = False
@@ -36714,7 +37947,7 @@ def _mn_score(q: str, name: str, uname: str) -> float:
         return 0.0
     if qn == nn or (un and qn == un):
         return 1.0
-    qw, nw = qn.split(), nn.split()
+    nw = nn.split()
     if qn in nw or (nw and nw[0] == qn):
         return 0.96
     best = 0.0
@@ -40150,7 +41383,7 @@ def _mkf_build(ext: str, text: str):
     if ext == "docx":
         try:
             return _mkf_docx(text), "docx", ""
-        except _MkfError as e:
+        except _MkfError:
             return text.encode("utf-8-sig"), "txt", "Word ساخته نشد؛ متنی دادم."
     if ext == "xlsx":
         try:
@@ -41847,6 +43080,65 @@ def _stk_boot_worker() -> None:
         logger.warning(f"[STICKER] ساخت خودکار پک ناموفق (با /mkpack دستی امتحان کن): {_err_cause(e)}")
 
 
+_GIF_HINT_STOP = frozenset(_gif_tokens(
+    "نخود منو من رو را با به از و تو هم این اون یه یک یکی بزن بزنی بده بدی بفرست بکن کن کنی کنم بگو بگیر لطفا لطفاً میشه "
+    "میخوام می‌خوام میخوای برام برای برایم که چی چه آره اوکی خب خوب دیگه فقط الان همین مثلا"))
+
+
+def _gif_hint_forms(tok: str) -> set:
+    """شکل‌های احتمالیِ ریشهٔ یک کلمهٔ محاوره‌ای (لیسم / بلیس / میلیسم → لیس) فقط برای تطبیق با تگ‌ها."""
+    f = {tok}
+    for _ in range(3):
+        for x in list(f):
+            if len(x) >= 4 and x[-1] in "مت" + "ش":
+                f.add(x[:-1])
+            if len(x) >= 5 and x.endswith(("مون", "تون", "شون")):
+                f.add(x[:-3])
+            if len(x) >= 4 and x[0] == "ب":
+                f.add(x[1:])
+            if len(x) >= 5 and x.startswith("می"):
+                f.add(x[2:])
+    return {x for x in f if len(x) >= 3}
+
+
+def _gif_hint(text: str) -> str:
+    """اگر کلمه‌های پیام کاربر با برچسب‌های یک گیف از کتابخانه جور باشد، یک خط راهنما برای عامل برمی‌گرداند ('' = نه)."""
+    try:
+        if not _gif_tool_ready():
+            return ""
+        toks = [t for t in _gif_tokens(text) if t not in _GIF_HINT_STOP]
+        if not toks:
+            return ""
+        forms = {t: _gif_hint_forms(t) for t in toks}
+        best_row, best_sc, best_words = None, 0.0, []
+        for r in _gif_rows():
+            d = r.get("D")
+            if d is None:
+                d = r["D"] = set(_gif_tokens(f"{r.get('caption', '')} {r.get('ai_text', '')} {r.get('ai_meaning', '')}"))
+            sc, words = 0.0, []
+            for t, fs in forms.items():
+                w = 0.0
+                for field, fw in (("A", 1.0), ("B", 1.0), ("C", 0.8), ("D", 0.6)):
+                    ts = r[field] if field != "D" else d
+                    if any((f in ts) or any(_gif_match(f, x) for x in ts) for f in fs):
+                        w = max(w, fw)
+                if w:
+                    sc += w
+                    words.append(t)
+            if sc > best_sc:
+                best_row, best_sc, best_words = r, sc, words
+        if best_row is None or best_sc < 0.8:
+            return ""
+        note = (best_row.get("ai_meaning") or best_row.get("caption") or best_row.get("ai_tags") or "")[:140].replace("\n", " ")
+        return (f"- GIF LIBRARY MATCH: words of the user's message ({' / '.join(best_words[:3])}) match the tags of a GIF in the library"
+                f"{(' [about that GIF: ' + note + ']') if note else ''}. If the user is asking you to do, show, send or act out that thing "
+                "(a playful command or request, not a question that needs real information), answer with send_gif: explicit=true and "
+                "keywords = those words plus their English meaning.")
+    except Exception as e:
+        logger.debug(f"[GIF] hint failed: {_err_cause(e)}")
+        return ""
+
+
 def _agent_t_send_gif(st: "_AgentState", args: dict) -> str:
     """ابزار عامل: جواب فقط با یک گیف از کتابخانه (بدون هیچ متنی)."""
     chat_id = st.msg.chat.id
@@ -42833,6 +44125,37 @@ def _agent_tool_table() -> dict:
             '"هرچی خودت دوست داری", "حالم بده یه آهنگ بفرست"). The tool then picks one real song that fits the mood and the chat, verifies it in the '
             'Apple Music catalog and sends it. NEVER answer such a request with a list of suggestions or a question: choose and send.')
 
+    # --- ابزارهای پایانی/پایه (بدون این‌ها جدول None برمی‌گشت و کل عامل از کار می‌افتاد) ---
+    t["answer"] = (_agent_t_answer, True,
+        '{"market_data": false, "weather": false, "cities": [], "weather_future": false, "no_look": false}  '
+        'Hand the message to the WRITER, who composes the chat reply from the user message, the replied-to message, the chat memory, '
+        'the pictures and everything your earlier tools collected. Use it for plain chat, opinions, writing, code, translation, math, '
+        'jokes, advice, feelings, questions about the chat memory, and as the LAST step after information tools. '
+        'market_data=true when the answer needs live prices (currency, gold, coins, crypto, oil). weather=true (+ cities: up to 2 city '
+        'names in Persian; weather_future=true for forecasts) for weather questions. no_look=true when an attached picture is irrelevant '
+        'to the question.')
+    t["finish"] = (_agent_t_finish, True,
+        '{"text": "<the final reply: 1-3 short Persian sentences>"}  Send exactly this text as the reply and end the job. Use it for short '
+        'honest notes when no writer is needed (a tool is not available, nothing to edit, an error).')
+    if _SPORTS_LIVE_ON:
+        t["sports"] = (_agent_t_sports, True,
+            '{"when": "last|yesterday|today|tonight|tomorrow|day_after", "team": "<team or country in Latin spelling, optional>"}  '
+            'Live football / basketball scores, results and fixtures. Collects the real data for the writer; call `answer` afterwards.')
+    t["mention_user"] = (_agent_t_mention_user, True,
+        '{"who": ["<member name as written, or \\"reply\\" for the person replied to>"], "text": "<short friendly message to them>"}  '
+        'Call / tag / invite / welcome / remind up to 3 named members of this group with a real mention. Never for "everyone".')
+    t["react"] = (_agent_t_react, True,
+        '{"emoji": "<ONE allowed Telegram reaction emoji>", "target": "mine|reply|previous|previous_mine", "text": "<optional very short Persian line, '
+        'only if the user ALSO asked for words>", "big": false}  Put an emoji reaction on a message. Sends nothing else unless `text` is given.')
+    if _gif_tool_ready():
+        t["send_gif"] = (_agent_t_send_gif, True,
+            '{"mood": "<1-2 ids from: ' + _GIF_MOOD_IDS + '>", "keywords": "<3-8 words, Persian and English: the feeling, gesture, action or '
+            'subject the GIF should show>", "explicit": false}  Reply with ONE GIF from the bot own library and NO words (it sends the GIF '
+            'itself and ends the job). explicit=true when the user asked for a GIF or asked you to do / act out something the library has a GIF '
+            'for (e.g. a playful command like \\"lick me\\", hug, kiss, slap).')
+    return t
+
+
 _AGENT_PROMPT_HEAD = """You are the brain of «نخود» (Nokhod), a Persian-speaking assistant living in a Telegram group chat. Here you do NOT write the chat reply yourself; you decide what to DO, step by step, like a capable human assistant who has a browser, eyes and a Pinterest account.
 
 Every turn output exactly ONE raw JSON object and nothing else (no markdown): {"thought": "<max 25 words>", "action": "<tool name>", "args": {...}, "react": "<optional: ONE emoji, see 8l>"}
@@ -42855,7 +44178,7 @@ HOW TO THINK
 8j. CALLING PEOPLE. When the user asks you to tell / call / invite / welcome / remind a MEMBER of this group (به X بگو بیاد، X رو صدا کن، به X خوش‌آمد بگو، بهش بگو آنلاین شه), use mention_user at step 1 with the name as written and a short friendly message to THEM. Questions about a person (X کیه؟، X چی گفت؟) are answer, not mention_user.
 8k. SPORTS. Scores, results, live scores, fixtures and «the last / previous / yesterday / tonight game» of a football or basketball team («بازی قبلی چند چند شد», «پرسپولیس چی شد», «رئال دیشب برد؟», «بازی امشب کیه») = call `sports` at step 1, then `answer`. Never answer a score from memory. Pass `when` and, if a team or country is known from the message, the replied-to message or the recent chat (the chat memory counts: if the group was just talking about a team, that is the team), pass `team` in Latin spelling. NEVER ask the user which team when the chat already hints at one. If no team can be found anywhere, still call `sports` with when=last and NO team: the writer then lists the latest results and asks which one in one last line. A short reply such as «اخری», «آخرین», «همونی که دیشب بود», «پرسپولیس», «نه تیم ملی» to a question the bot just asked about a game IS a sports follow-up: merge it with the earlier question (use the replied-to message and its chain) and call `sports` again; never ask the same question twice. Sports NEWS (transfers, injuries, coaches, rumours, opinions, standings stories) = web_search with fresh=true, then `answer`.
 8l. REACTIONS (the small emoji under a Telegram message). (A) When the user asks YOU to put a reaction on a message, in any wording («ری‌اکشن قلب بزن», «روی پیامم بوس بزن», «یه آتیش بزن بهش», «بوسم کن», «روی پیام ایشون لایک بزن»), call `react` at step 1: emoji = what they asked for (قلب=❤ بوس=😘 ماچ=💋 آتیش=🔥 لایک=👍 دیسلایک=👎 خنده=😁 قهقهه=🤣 گریه=😭 تشویق=👏 عاشق=😍 تبریک=🎉); target = mine (the user's own message; default) / reply (the message they replied to, when they say «روی این / اون / پیام ایشون / پیامش» and a REPLY exists) / previous or previous_mine («پیام قبلی»). Telegram lets a bot set only ONE reaction per message: pick the first or best one. Never put 🤬 🖕 💩 🤮 🤡 😡 on another person's message. If the user only wants the reaction, nothing else is sent; add `text` (one very short Persian line) only when they ALSO asked for words. A request to react is never `answer`. (B) On ANY turn you may add the optional top-level key "react" with ONE emoji when the user's last message clearly shows a feeling toward you or the chat; the bot then reacts on their message by itself, no tool needed: thanks / praise / love / affection -> ❤ 😘 🥰 🙏 🔥 👏 😍; swearing at or insulting you -> 😐 (mild) or 🤬 (heavy); a joke -> 😁 🤣; sadness or hurt -> 🤗 😢; congratulations / good news -> 🎉 🏆; goodnight -> 😴; shock -> 🤯 😱. Judge by MEANING (slang, typos, Finglish, sarcasm: «ممنون که اشتباه گفتی» is NOT thanks). Most turns (questions, tasks, plain chat) have NO "react" key; never add it when the user talks about suicide or self-harm. Allowed emojis only: 👍 👎 ❤ 🔥 🥰 👏 😁 🤔 🤯 😱 🤬 😢 🎉 🤩 🙏 👌 😍 🤣 💯 🏆 💔 🤨 😐 💋 😘 😎 🤗 🫡 😴 😭 😡 🗿 👀 🤝 🍾 😇 🙈 😈.
-8m. GIF REPLIES. When the tool send_gif is listed, the bot owns a library of reaction GIFs. When the user's message is a pure social or emotional signal that needs NO information from you, answer with ONE GIF and NO words: thanks («مرسی نخود», «دمتم گرم»), swearing at you or insulting you, mocking or teasing you, laughing, praise or applause, greeting, goodbye / goodnight, congratulations, venting that is only a feeling, a playful provocation, a short reaction to something funny. Also when the user asks for a GIF in any wording («یه گیف بفرست», «با گیف جواب بده», «گیف خنده») : then explicit=true. Pick `mood` from the list in the tool description and give `keywords` (3-8 words, Persian and English) for the feeling, gesture or subject the GIF should show. Judge by MEANING (slang, typos, sarcasm: «ممنون که اشتباه گفتی» or a mocking «آفرین» is teasing, not thanks). Do NOT use send_gif when the message also asks a question or a task, needs information, a picture, a file, a song, a map, code, a translation or advice; when it is serious (illness, grief, loss, fear, crisis, anything about suicide or self-harm); when the user wants a written answer; or when a real explanation is needed even though the user is rude (then `answer`). If send_gif returns an ERROR (no suitable GIF / disabled in this group) continue with `answer` or `finish`. send_gif sends the GIF itself and ends the job, so never add tools after it. You may still add the optional react key on the same turn. If send_gif is not in the tool list, these messages are handled as before.
+8m. GIF REPLIES. When the tool send_gif is listed, the bot owns a library of reaction GIFs. When the user's message is a pure social or emotional signal that needs NO information from you, answer with ONE GIF and NO words: thanks («مرسی نخود», «دمتم گرم»), swearing at you or insulting you, mocking or teasing you, laughing, praise or applause, greeting, goodbye / goodnight, congratulations, venting that is only a feeling, a playful provocation, a short reaction to something funny. Also when the user asks for a GIF in any wording («یه گیف بفرست», «با گیف جواب بده», «گیف خنده») : then explicit=true. Pick `mood` from the list in the tool description and give `keywords` (3-8 words, Persian and English) for the feeling, gesture or subject the GIF should show. Judge by MEANING (slang, typos, sarcasm: «ممنون که اشتباه گفتی» or a mocking «آفرین» is teasing, not thanks). Do NOT use send_gif when the message also asks a question or a task, needs information, a picture, a file, a song, a map, code, a translation or advice; when it is serious (illness, grief, loss, fear, crisis, anything about suicide or self-harm); when the user wants a written answer; or when a real explanation is needed even though the user is rude (then `answer`). If send_gif returns an ERROR (no suitable GIF / disabled in this group) continue with `answer` or `finish`. send_gif sends the GIF itself and ends the job, so never add tools after it. You may still add the optional react key on the same turn. ALSO use send_gif (explicit=true) when ENVIRONMENT contains a GIF LIBRARY MATCH line and the user is clearly asking you to do or act out that thing for them (a short playful command such as «لیسم بزن» / «بغلم کن» / «بوسم کن»): the library has a GIF for exactly that, so send it instead of asking what they mean or searching the web; never ask «منظورت چیه» about such a command. If send_gif is not in the tool list, these messages are handled as before.
 8p. CODE, DATA AND SECURITY WORK (when the fix_code / code_workspace / run_code / edit_code / analyze_data / audit_code tools are listed). FIXING AN ATTACHED CODE FILE: when the user attaches a .py (or any code) file and asks for it to be reviewed / debugged / fixed / cleaned / delivered («این فایل رو کامل بررسی کن»، «باگ‌ها رو درست کن»، «نسخهٔ اصلاح‌شده رو بفرست»), call fix_code at step 1 - it runs the file and its tests, fixes the real bugs, verifies, and SENDS the corrected file back as a download. Never answer that request with advice in the chat and never paste the whole file as text when the user asked for a file. WORK ON REAL FILES: when the user attached a project, a zip, a spreadsheet or a code file and asks for something done to it («این کد رو درست کن»، «این پروژه رو بررسی کن»، «این اکسل رو تحلیل کن»، «این کد امنیت داره؟»), start with code_workspace action=setup (it unpacks the attachments and lists the real files) and work ONLY on what it returns - never guess the project structure, never invent file names or content. Then: run_code to run the tests or the program (the sandbox has time/memory limits and NO network, so install/curl will fail - say so instead of retrying), edit_code to change files (write / replace / diff), run_code again to verify, and report the real command output. DATA: for any question about a csv/xlsx/json table call analyze_data first (it gives the profile, the automatic insights and sends a chart), and use run_code with pandas for the specific computation the user asked for; answer with the numbers the code produced, never with numbers you imagined. SECURITY: audit_code is the only correct way to answer a security question about attached code - it returns the risk score, the leaked keys (masked), the dangerous patterns and the dependency vulnerabilities from the live OSV database; report what it found and, if it found nothing serious, say that plainly. Keep the user-facing answer in Persian and short: what you did, what the real output was, what to fix first. NEVER claim a test passed, a file was fixed or a vulnerability was found unless the tool output says so.
 
 8n. QUESTIONS ABOUT WHAT YOU CAN DO. When the user asks WHETHER you can / have / do something («تو قابلیت ارسال عکس داری؟», «از پینترست عکس میفرستی؟», «میتونی فایل بسازی؟», «ویس بلدی؟») or what you can do at all, they want a YES/NO and how to ask for it, NOT the action itself. That is `answer` at step 1: the writer knows the bot's features. NEVER run find_pictures, make_image, send_song, make_file ... to 'demonstrate' it, NEVER invent a subject (cat, flower ...) and NEVER search for the name of a service (Pinterest, Spotify ...) as if it were the subject of a picture. A request is an action only when it asks for a concrete result (a subject, link, file, number): «یه عکس گربه بده». A polite request WITH a concrete subject («میتونی یه عکس گربه بفرستی؟») is an action; the same sentence with NO subject («میتونی عکس بفرستی؟») is a capability question.
@@ -42930,7 +44253,7 @@ User: «نخود مرسی عزیزم دمت گرم» (only thanks) -> {"thought"
 User: «نخود تو خیلی بی‌عرضه‌ای» -> {"thought":"insult at me: answer with a sassy GIF, no words","action":"send_gif","args":{"mood":"insult","keywords":"توهین ضایع تیکه savage burn shade"},"react":"😐"}
 User: «نخود جواب قبلیت عالی بود، آفرین 👏» (sarcastic, after a wrong answer) -> {"thought":"sarcasm: tease back with a GIF","action":"send_gif","args":{"mood":"mock","keywords":"طعنه کنایه سرخورده sarcasm slow clap eyeroll"}}
 User: «نخود یه گیف بفرست بخندیم» -> {"thought":"explicit GIF request","action":"send_gif","args":{"mood":"laugh","keywords":"خنده دار funny lol","explicit":true}}
-User: «نخود شب بخیر» -> {"thought":"goodnight: GIF only","action":"send_gif","args":{"mood":"goodnight","keywords":"شب بخیر خواب goodnight sleep"}}
+User: «نخود لیسم بزن» with ENVIRONMENT GIF LIBRARY MATCH (لیس) -> {\"thought\":\"playful command, library has this GIF\",\"action\":\"send_gif\",\"args\":{\"mood\":\"cool\",\"keywords\":\"لیس زدن لیسیدن lick licking\",\"explicit\":true}}\nUser: «نخود شب بخیر» -> {"thought":"goodnight: GIF only","action":"send_gif","args":{"mood":"goodnight","keywords":"شب بخیر خواب goodnight sleep"}}
 User: «نخود مرسی، حالا بگو دلار چنده» -> {"thought":"thanks AND a real question: words needed","action":"answer","args":{"market_data":true},"react":"❤"}
 """
 
@@ -43013,6 +44336,10 @@ def _agent_block(st: "_AgentState", step: int, force_final: bool, tools: dict) -
                        "(no web_search, no find_pictures); the writer will report who said what.")
     except Exception:
         pass
+    if "send_gif" in tools:
+        _gh = _gif_hint(st.question or "")
+        if _gh:
+            env.append(_gh)
     parts.append("ENVIRONMENT\n" + "\n".join(env))
     if st.obs:
         lines = []
@@ -43280,7 +44607,7 @@ def handle_group_ai(msg: types.Message):
             _asker = (_gm_author(msg)[0] or "").strip()
             if _asker:
                 group_ctx = (group_ctx + "\n\n" + f"اسم نمایشی کسی که الان سؤال پرسیده: «{_asker}». این اسم را طبیعی توی جواب‌ات استفاده کن. "
-                             "اگر اسم یک آدم است به تلفظ فارسی بنویس (مثلاً mohsen ← محسن)؛ اگر اسم آدم نیست (برند، لقب، عبارت، ایموجی) همان را عیناً بنویس.").strip()
+                             "اگر اسم یک آدم است به تلفظ فارسی بنویس (مثلاً mohsen ← محسن)؛ اگر اسم آدم نیست (برند، لقب، عبارت، ایموجی) همان را عیناً بنویس. اسم را همیشه کامل بنویس و هیچ بخشی از آن (عدد، حرف، کلمهٔ دوم، پسوند) را جا نینداز و کوتاهش نکن؛ اگر اسم ترکیبی از حروف و عدد است، بخش حروف را فارسی بنویس و عدد را هم کنارش نگه دار (مثلاً mohsen43 ← محسن ۴۳)؛ اگر مطمئن نیستی همان را عیناً بنویس.").strip()
         except Exception:
             pass
         try:
@@ -43697,6 +45024,12 @@ def _build_admin_stats_view() -> tuple:
 def handle_admin_cb(call: types.CallbackQuery):
     data = call.data
 
+    try:
+        if _owner_ext_cb(call):          # بخش «مدیریت کاربر/گروه/ربات» (adm:x:...)
+            return
+    except Exception as _ox:
+        logger.warning(f"[OWNER-EXT] {_ox}", exc_info=True)
+
     if data == "adm:main":
         text = (
             "🤖 <b>پنل مدیریت نخود</b>\n\n"
@@ -43813,6 +45146,39 @@ def handle_admin_cb(call: types.CallbackQuery):
             reply_markup=admin_dbmem_keyboard(), parse_mode="HTML",
         )
         bot.answer_callback_query(call.id, "ظرفیت حذف شد")
+        return
+
+    elif data == "adm:bk":
+        clear_admin_state()
+        bot.edit_message_text(
+            build_dbbackup_text(),
+            call.message.chat.id, call.message.message_id,
+            reply_markup=admin_dbbackup_keyboard(), parse_mode="HTML",
+        )
+
+    elif data == "adm:bk_toggle":
+        new_on = not _db_backup_enabled()
+        set_setting(DB_BACKUP_ON_KEY, "1" if new_on else "0")
+        bot.edit_message_text(
+            build_dbbackup_text(),
+            call.message.chat.id, call.message.message_id,
+            reply_markup=admin_dbbackup_keyboard(), parse_mode="HTML",
+        )
+        bot.answer_callback_query(call.id, "🟢 بکاپ خودکار روشن شد" if new_on else "🔴 بکاپ خودکار خاموش شد")
+        return
+
+    elif data == "adm:bk_now":
+        bot.answer_callback_query(call.id, "⏳ در حال ساخت بکاپ ...")
+        def _bk_now_worker(_cid=call.message.chat.id, _mid=call.message.message_id):
+            ok, info = run_db_backup(force=True)
+            try:
+                bot.edit_message_text(
+                    build_dbbackup_text() + ("" if ok else f"\n\n⚠️ {html.escape(str(info))}"),
+                    _cid, _mid, reply_markup=admin_dbbackup_keyboard(), parse_mode="HTML",
+                )
+            except Exception:
+                pass
+        threading.Thread(target=_bk_now_worker, name="db-backup-now", daemon=True).start()
         return
 
     elif data == "adm:manage":
@@ -44151,7 +45517,7 @@ def handle_admin_cb(call: types.CallbackQuery):
         d["draft"] = {}
         set_admin_state("bc_btn_more", d)
         bot.edit_message_text(
-            f"✅ دکمه زیر ردیف قبلی اضافه شد.\n\nدکمه دیگری؟",
+            "✅ دکمه زیر ردیف قبلی اضافه شد.\n\nدکمه دیگری؟",
             call.message.chat.id, call.message.message_id,
             reply_markup=_bc_yes_no_keyboard("adm:bc:more"),
             parse_mode="HTML",
@@ -44173,7 +45539,7 @@ def handle_admin_cb(call: types.CallbackQuery):
         d["draft"] = {}
         set_admin_state("bc_btn_more", d)
         bot.edit_message_text(
-            f"✅ دکمه کنار دکمه قبلی اضافه شد.\n\nدکمه دیگری؟",
+            "✅ دکمه کنار دکمه قبلی اضافه شد.\n\nدکمه دیگری؟",
             call.message.chat.id, call.message.message_id,
             reply_markup=_bc_yes_no_keyboard("adm:bc:more"),
             parse_mode="HTML",
@@ -45478,6 +46844,12 @@ def setup_scheduler():
         )
 
 
+    # بکاپ خودکار دیتابیس: ۰۰:۰۰ و ۱۲:۰۰ تهران (کار خودش چک می‌کند سوییچ پنل روشن باشد)
+    scheduler.add_job(
+        db_backup_job, "cron", hour="0,12", minute=0,
+        id="db_backup", replace_existing=True, max_instances=1, coalesce=True, misfire_grace_time=1800,
+    )
+
     scheduler.start()
     logger.info(
         f"[SCHED] scheduler started (TEHRAN_TZ fixed offset) — price API every {PRICE_API_REFRESH_SEC}s"
@@ -45520,6 +46892,12 @@ if __name__ == "__main__":
         sys.stdout.flush()
         init_db()
         logger.info("[STARTUP] 1/6 init_db OK")
+        if "--restore" in sys.argv:          # حالت بازگردانی بکاپ: python bot.py --restore فایل.json.gz
+            _ri = sys.argv.index("--restore")
+            if _ri + 1 >= len(sys.argv):
+                raise SystemExit("مسیر فایل بکاپ را بعد از --restore بده.")
+            restore_db_backup(sys.argv[_ri + 1], overwrite="--overwrite" in sys.argv, dry_run="--dry-run" in sys.argv)
+            sys.exit(0)
         try:
             _n_fix = _help_repair_escaped_bodies()
             if _n_fix:
