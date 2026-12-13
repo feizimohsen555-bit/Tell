@@ -256,7 +256,8 @@ _PINWEB_ON = bool(_pl_fetch_image) and (os.environ.get("PIN_WEB_IMAGE", "1") or 
 # ---------- دانلودر اینستاگرام (پست/ریل/IGTV/استوری/کاروسل) — تنظیمات و الگوها ----------
 _IG_ENABLED = (os.environ.get("INSTAGRAM_DOWNLOAD", "1") or "1").strip().lower() not in ("0", "false", "off", "no")
 _IG_AUTO = (os.environ.get("INSTAGRAM_AUTO", "1") or "1").strip().lower() not in ("0", "false", "off", "no")
-_IG_HD = (os.environ.get("INSTAGRAM_HD", "1") or "1").strip().lower() not in ("0", "false", "off", "no")
+_IG_HD = (os.environ.get("INSTAGRAM_HD", "1") or "1").strip().lower() not in ("0", "false", "off", "no")   # yt-dlp: صدای ویدیو + فالبک
+_IG_AS_PHOTO = (os.environ.get("INSTAGRAM_AS_PHOTO", "0") or "0").strip().lower() in ("1", "true", "yes", "on")   # 0=فایلِ اصلی (بدون فشرده‌سازیِ تلگرام) | 1=عکسِ نمایشی + آلبوم
 _IG_COOKIES = (os.environ.get("INSTAGRAM_COOKIES", "") or "").strip()
 _IG_MAX_VIDEO_BYTES = 45 * 1024 * 1024        # سقف sendVideo تلگرام ۵۰ مگابایت
 _IG_MAX_PHOTO_BYTES = 9_500_000              # سقف sendPhoto تلگرام ۱۰ مگابایت
@@ -265,6 +266,10 @@ _IG_PHOTO_MAX_EDGE = 1920                    # طولِ بلندترین ضلع�
 _IG_VIDEO_MAX_W = 1920
 _IG_VIDEO_MAX_H = 1080
 _IG_DOWNLOAD_MAX = 140 * 1024 * 1024         # سقف دانلود خام (پیش از فشرده‌سازی)
+try:
+    _IG_TIMEOUT = max(10, int(os.environ.get("INSTAGRAM_TIMEOUT", "25") or 25))
+except Exception:
+    _IG_TIMEOUT = 25
 _IG_EXECUTOR = ThreadPoolExecutor(max_workers=3, thread_name_prefix="ig-dl")
 _IG_UA_BROWSER = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
                   "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
@@ -22759,7 +22764,7 @@ def run_db_backup(force: bool = False) -> tuple[bool, str]:
             msg = f"حجم بکاپ ({size / 1048576:.1f}MB) از سقف ارسال تلگرام (۵۰MB) بیشتر است"
             logger.error(f"[BACKUP] {msg}")
             try:
-                bot.send_message(ADMIN_ID, f"⚠️ {msg}؛ ارسال نشد. بکاپ قبلی دست‌نخورده ماند.")
+                bot.send_message(ADMIN_ID, html.escape(f"⚠️ {msg}؛ ارسال نشد. بکاپ قبلی دست‌نخورده ماند."))
             except Exception:
                 pass
             return False, msg
@@ -22769,10 +22774,11 @@ def run_db_backup(force: bool = False) -> tuple[bool, str]:
         caption = (
             f"💾 بکاپ دیتابیس — {now.strftime('%Y-%m-%d %H:%M')}\n"
             f"جدول‌ها: {len(summary)} | ردیف‌ها: {total_rows} | حجم: {size / 1024:.0f}KB\n"
-            "بازگردانی: python bot.py --restore <این فایل>"
+            "بازگردانی: python bot.py --restore «این فایل»"
         )
         with open(path, "rb") as fh:
-            sent = bot.send_document(ADMIN_ID, fh, visible_file_name=fname, caption=caption)
+            sent = bot.send_document(ADMIN_ID, fh, visible_file_name=fname,
+                                     caption=html.escape(caption))
         new_mid = sent.message_id
         try:
             bot.pin_chat_message(ADMIN_ID, new_mid, disable_notification=True)
@@ -22794,7 +22800,9 @@ def run_db_backup(force: bool = False) -> tuple[bool, str]:
     except Exception as e:
         logger.error(f"[BACKUP] شکست: {e}", exc_info=True)
         try:
-            bot.send_message(ADMIN_ID, f"⚠️ بکاپ خودکار دیتابیس ناموفق بود:\n{type(e).__name__}: {str(e)[:300]}")
+            # متنِ خطا escape می‌شود؛ وگرنه هر «<» یا «&» در پیام تلگرام را می‌شکند
+            bot.send_message(ADMIN_ID, html.escape(
+                f"⚠️ بکاپ خودکار دیتابیس ناموفق بود:\n{type(e).__name__}: {str(e)[:300]}"))
         except Exception:
             pass
         return False, f"{type(e).__name__}: {e}"
@@ -26824,7 +26832,7 @@ _HELP_BUILTIN.append(_HF("🧰 ابزارهای دیگر", """
 
 <b>خوبه بدونی</b>
 <blockquote>فایل‌ها به‌صورت ریپلای روی پیامِ خودت فرستاده می‌شن
-عکس‌ها با استانداردِ تلگرام (حداکثر ۱۹۲۰ پیکسل و ۱۰ مگابایت) و ویدیوها با H.264 (حداکثر ۱۹۲۰×۱۰۸۰ و ۵۰ مگابایت) فرستاده می‌شن
+عکس‌ها «فایلِ اصلی» هستند (تلگرام دوباره فشرده‌شان نمی‌کند ⇒ کیفیتِ کامل) و ویدیوها هم با صدای اصلی و بدون کوچک‌سازیِ بی‌دلیل می‌آیند
 پستِ خصوصی دانلود نمی‌شه و استوری/هایلایت معمولاً نیاز به ورود به حساب دارن</blockquote>
 """),
 ]))
@@ -30915,14 +30923,18 @@ def handle_pinterest_link_pv(msg: types.Message):
 #   کاربر فقط لینک اینستاگرام را در گروه یا پیوی می‌فرستد → ربات فایل(ها) را دانلود می‌کند و
 #   به‌صورت «ریپلای» روی همان پیام برایش می‌فرستد (عکس، ویدیو، یا آلبومِ چندتایی).
 #   منبعِ داده: صفحهٔ embed رسمی اینستاگرام (contextJSON) → بدون نیاز به ورود به حساب.
-#   فالبک‌ها: yt-dlp (کیفیتِ بالاترِ ویدیو، و استوری/هایلایت وقتی کوکی ست شده) و آینهٔ عمومیِ ddinstagram.
+#   فالبک‌ها: yt-dlp (صدای ویدیو و استوری/هایلایت با کوکی) و آینهٔ عمومیِ ddinstagram.
 #   رعایت استانداردها و ابعاد تلگرام: عکس ≤ ۱۰ مگابایت و طولِ بلندترین ضلع ≤ ۱۹۲۰ پیکسل؛
 #   ویدیو ≤ ۵۰ مگابایت، کدک H.264 + AAC، حداکثر ۱۹۲۰×۱۰۸۰ (بدون کوچک‌کردنِ بی‌دلیل).
+#
+#   سرعت (مهم): استخراجِ لینکِ رسانه و دانلودِ فایل‌ها هم‌زمان (parallel) انجام می‌شود؛
+#   صدای ویدیو هم‌زمان با خودِ ویدیو گرفته و بدون رمزگذاریِ دوباره (stream copy) به هم چسبانده
+#   می‌شود؛ عکس‌هایی که استانداردند بدون کوچک‌سازی دوباره ارسال می‌شوند.
 #   .env: INSTAGRAM_DOWNLOAD=0 خاموش | INSTAGRAM_AUTO=0 (فقط وقتی ربات را صدا کنند)
-#         INSTAGRAM_HD=0 (بدون ارتقای کیفیت با yt-dlp) | INSTAGRAM_COOKIES=/path/cookies.txt
+#         INSTAGRAM_HD=0 (بدون yt-dlp ⇒ بدون صدای ویدیو و بدون فالبک) | INSTAGRAM_COOKIES=/path/cookies.txt
+#         INSTAGRAM_AS_PHOTO=1 (عکس‌ها به‌صورت نمایشی + آلبوم؛ پیش‌فرض: فایلِ اصلی با کیفیتِ کامل)
+#         INSTAGRAM_TIMEOUT=25 (سقف زمانِ کلِ کار، ثانیه)
 # ============================================================
-
-
 def _ig_urls(text: str) -> list:
     """لینک‌های اینستاگرام داخل یک متن."""
     out = []
@@ -30950,16 +30962,21 @@ def _ig_parse(url: str) -> dict:
     return {}
 
 
-def _ig_embed_media(code: str) -> dict | None:
+def _ig_embed_media(code: str, kind: str = "post") -> dict | None:
     """دادهٔ خامِ پست از صفحهٔ embed اینستاگرام (بدون ورود به حساب)."""
     if not code:
         return None
-    for path in (f"/p/{code}/embed/captioned/", f"/reel/{code}/embed/captioned/", f"/tv/{code}/embed/captioned/"):
+    path = {"reel": f"/reel/{code}/embed/captioned/",
+            "tv": f"/tv/{code}/embed/captioned/"}.get(kind, f"/p/{code}/embed/captioned/")
+    paths = [path]
+    if path.startswith("/p/"):
+        paths.append(f"/reel/{code}/embed/captioned/")
+    for p in paths:
         for ua in (_IG_UA_CRAWLER, _IG_UA_BROWSER):
             try:
-                r = _FAST_HTTP.get("https://www.instagram.com" + path,
+                r = _FAST_HTTP.get("https://www.instagram.com" + p,
                                    headers={"User-Agent": ua, "Accept-Language": "en-US,en;q=0.9"},
-                                   timeout=25)
+                                   timeout=(5, 12))
                 if getattr(r, "status_code", 0) != 200:
                     continue
                 m = re.search(r'"contextJSON":"((?:[^"\\]|\\.)*)"', r.text or "")
@@ -31044,10 +31061,10 @@ def _ig_caption(sm: dict) -> str:
     return ""
 
 
-def _ig_ytdlp(url: str, playlist: bool = False, timeout: int = 90) -> dict | None:
-    """اطلاعات رسانه با yt-dlp (فالبکِ کیفیتِ بالاتر، و استوری وقتی کوکی ست شده)."""
+def _ig_ytdlp(url: str, playlist: bool = False, timeout: int = 30) -> dict | None:
+    """اطلاعات رسانه با yt-dlp (صدای ویدیو، کیفیتِ بالاتر، و استوری وقتی کوکی ست شده)."""
     cmd = [sys.executable, "-m", "yt_dlp", "-J", "--no-warnings", "--no-progress",
-           "--socket-timeout", "20", "--retries", "1"]
+           "--socket-timeout", "15", "--retries", "1", "--no-check-certificate"]
     if not playlist:
         cmd.append("--no-playlist")
     if _IG_COOKIES and os.path.isfile(_IG_COOKIES):
@@ -31064,8 +31081,31 @@ def _ig_ytdlp(url: str, playlist: bool = False, timeout: int = 90) -> dict | Non
         return None
 
 
+def _ig_audio_url(info: dict) -> str:
+    """لینکِ فایلِ صوتیِ ویدیو (اینستاگرام صدا را جدا از تصویر می‌دهد)."""
+    if not isinstance(info, dict):
+        return ""
+    best, best_tbr = "", -1.0
+    for f in (info.get("formats") or []):
+        if not isinstance(f, dict) or not f.get("url"):
+            continue
+        acodec = f.get("acodec")
+        vcodec = f.get("vcodec")
+        if not acodec or acodec == "none":
+            continue
+        if vcodec and vcodec != "none":
+            continue
+        try:
+            tbr = float(f.get("tbr") or 0)
+        except (TypeError, ValueError):
+            tbr = 0.0
+        if tbr > best_tbr:
+            best, best_tbr = f.get("url"), tbr
+    return best
+
+
 def _ig_ytdlp_items(info: dict) -> list:
-    """خروجی yt-dlp → فهرست رسانه‌های قابل دانلود."""
+    """خروجی yt-dlp → فهرست رسانه‌های قابل دانلود (فالبک)."""
     items = []
     if not isinstance(info, dict):
         return items
@@ -31113,7 +31153,7 @@ def _ig_mirror_items(urls: list) -> tuple:
     """آینهٔ عمومیِ ddinstagram (اگر روی سرور در دسترس باشد) → (رسانه‌ها، کپشن)."""
     for base in urls:
         try:
-            r = _FAST_HTTP.get(base, headers={"User-Agent": _IG_UA_BROWSER}, timeout=15)
+            r = _FAST_HTTP.get(base, headers={"User-Agent": _IG_UA_BROWSER}, timeout=(4, 10))
             if getattr(r, "status_code", 0) != 200:
                 continue
             data = r.json()
@@ -31158,71 +31198,108 @@ def _ig_collect_story(info: dict, url: str) -> tuple:
                     continue
                 items.extend(_ig_ytdlp_items(en))
             if items:
-                return items[:_IG_MAX_ITEMS], ""
+                return items[:_IG_MAX_ITEMS], "", ""
     cands = []
     if user and mid:
         cands.append(f"https://d.dcdn.io/stories/{user}/{mid}/")
     if user:
         cands.append(f"https://d.dcdn.io/stories/{user}/")
-    return _ig_mirror_items(cands)
+    items, caption = _ig_mirror_items(cands)
+    return items, caption, ""
 
 
-def _ig_collect(url: str) -> tuple:
-    """لینک اینستاگرام → (فهرست رسانه‌ها، کپشن)."""
+def _ig_resolve(url: str) -> tuple:
+    """لینک اینستاگرام → (رسانه‌ها، کپشن، لینکِ صدای ویدیو).
+
+    استخراجِ داده از embed و از yt-dlp هم‌زمان انجام می‌شود تا سرعت بالا بماند."""
     info = _ig_parse(url)
-    kind = info.get("kind") or ""
+    kind = info.get("kind") or "post"
+    code = info.get("shortcode") or ""
     if kind in ("story", "highlight"):
         return _ig_collect_story(info, url)
-    code = info.get("shortcode") or ""
-    items, caption = [], ""
-    sm = _ig_embed_media(code)
-    if sm:
-        items = _ig_items_from_media(sm)
-        caption = _ig_caption(sm)
-    # ارتقای کیفیتِ ویدیو با yt-dlp (تک‌ویدیو)
-    if _IG_HD and len(items) == 1 and items[0].get("type") == "video":
-        j = _ig_ytdlp(url)
-        alt = _ig_ytdlp_items(j) if j else []
-        for a in alt:
-            if a.get("type") == "video" and a.get("url") and \
-                    int(a.get("height") or 0) > int(items[0].get("height") or 0):
-                items[0] = a
-                break
-        if j and not caption:
-            caption = str(j.get("description") or "").strip()
+
+    items, caption, audio = [], "", ""
+    ydl_info = None
+    with ThreadPoolExecutor(max_workers=2, thread_name_prefix="ig-meta") as ex:
+        f_embed = ex.submit(_ig_embed_media, code, kind)
+        f_ydl = ex.submit(_ig_ytdlp, url, False, 30) if _IG_HD else None
+        try:
+            sm = f_embed.result(timeout=20)
+        except Exception:
+            sm = None
+        if sm:
+            items = _ig_items_from_media(sm)
+            caption = _ig_caption(sm)
+        if f_ydl is not None:
+            try:
+                ydl_info = f_ydl.result(timeout=30)
+            except Exception:
+                ydl_info = None
+    if ydl_info:
+        audio = _ig_audio_url(ydl_info)
+        if not items:
+            items = _ig_ytdlp_items(ydl_info)
+            if not caption:
+                caption = str(ydl_info.get("description") or "").strip()
     if not items:
         items, caption = _ig_mirror_items([
             f"https://d.dcdn.io/p/{code}/",
             f"https://d.dcdn.io/reel/{code}/",
             f"https://d.dcdn.io/tv/{code}/",
         ])
-    return items[:_IG_MAX_ITEMS], caption
+    items = items[:_IG_MAX_ITEMS]
+    stem = code or (info.get("username") or "instagram")
+    for i, it in enumerate(items):
+        it["name"] = f"instagram_{stem}_{i + 1}." + ("mp4" if it.get("type") == "video" else "jpg")
+    return items, caption, audio
 
 
-def _ig_download(url: str, max_bytes: int = _IG_DOWNLOAD_MAX) -> bytes:
+def _ig_download(url: str, max_bytes: int = _IG_DOWNLOAD_MAX, deadline: float = 0.0) -> bytes:
     """دانلودِ خامِ یک فایل از CDN اینستاگرام."""
     if not url:
         return b""
     try:
         r = _FAST_HTTP.get(url, headers={"User-Agent": _IG_UA_BROWSER,
                                          "Referer": "https://www.instagram.com/"},
-                           stream=True, timeout=(10, 120))
+                           stream=True, timeout=(8, 60))
         if getattr(r, "status_code", 0) != 200:
             return b""
         buf = bytearray()
-        for chunk in r.iter_content(262144):
+        for chunk in r.iter_content(131072):
             if not chunk:
                 continue
             buf.extend(chunk)
             if len(buf) > max_bytes:
+                return b""
+            if deadline and time.monotonic() > deadline:
                 return b""
         return bytes(buf)
     except Exception:
         return b""
 
 
+def _ig_ext(data: bytes, default: str = "jpg") -> str:
+    """پسوندِ واقعیِ فایل (بر اساسِ محتوا، نه نامِ لینک)."""
+    try:
+        if data[:3] == b"\xff\xd8\xff":
+            return "jpg"
+        if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+            return "webp"
+        if data[:8] == b"\x89PNG\r\n\x1a\n":
+            return "png"
+        if data[:6] in (b"GIF87a", b"GIF89a"):
+            return "gif"
+        if data[4:12] in (b"ftypheic", b"ftypheix", b"ftypmif1", b"ftypmp42", b"ftypisom"):
+            return "mp4"
+    except Exception:
+        pass
+    return default
+
+
 def _ig_prepare_photo(data: bytes) -> tuple:
-    """عکس را به استانداردِ تلگرام می‌آورد: JPEG، طولِ بلندترین ضلع ≤ ۱۹۲۰، حجم ≤ ۱۰MB."""
+    """عکس را به استانداردِ تلگرام می‌آورد: JPEG، طولِ بلندترین ضلع ≤ ۱۹۲۰ پیکسل، حجم ≤ ۱۰MB.
+
+    اگر عکس از قبل استاندارد است، بدون کوچک‌سازیِ دوباره (سریع‌تر) همان فایل فرستاده می‌شود."""
     if not data:
         return b"", 0, 0
     try:
@@ -31234,9 +31311,12 @@ def _ig_prepare_photo(data: bytes) -> tuple:
         return data, 0, 0
     try:
         w, h = img.size
-        m = max(w, h)
-        if m > _IG_PHOTO_MAX_EDGE:
-            r = _IG_PHOTO_MAX_EDGE / float(m)
+        need = (max(w, h) > _IG_PHOTO_MAX_EDGE) or (len(data) > _IG_MAX_PHOTO_BYTES) \
+            or (img.mode not in ("RGB", "L"))
+        if not need:
+            return data, w, h          # همین حالا استاندارد است → بدون رمزگذاریِ دوباره
+        if max(w, h) > _IG_PHOTO_MAX_EDGE:
+            r = _IG_PHOTO_MAX_EDGE / float(max(w, h))
             img = img.resize((max(1, int(w * r)), max(1, int(h * r))), Image.LANCZOS)
         if img.mode in ("RGBA", "LA", "P"):
             # پس‌زمینهٔ شفاف → سفید (وگرنه مشکی می‌شود)
@@ -31278,23 +31358,60 @@ def _ig_ffmpeg_bin() -> str:
         return ""
 
 
+def _ig_fit_dims(w: int, h: int) -> tuple:
+    """ابعادِ استانداردِ تلگرام: ضلعِ بلند ≤ ۱۹۲۰ و ضلعِ کوتاه ≤ ۱۰۸۰ (بدون بزرگ‌نمایی).
+
+    ریلِ عمودی (۱۰۸۰×۱۹۲۰) همین‌طور سالم می‌ماند و بی‌دلیل رمزگذاریِ دوباره نمی‌شود."""
+    if not w or not h:
+        return w, h
+    f = min(1.0, 1920.0 / float(max(w, h)), 1080.0 / float(min(w, h)))
+    return max(2, int(w * f) // 2 * 2), max(2, int(h * f) // 2 * 2)
+
+
+def _ig_mux_audio(video: bytes, audio: bytes) -> bytes:
+    """چسباندنِ صدا به ویدیو بدون رمزگذاریِ دوباره (stream copy) → خیلی سریع."""
+    if not video or not audio:
+        return video
+    ff = _ig_ffmpeg_bin()
+    if not ff:
+        return video
+    import tempfile as _tf
+    v = _tf.NamedTemporaryFile(suffix=".mp4", delete=False)
+    a = _tf.NamedTemporaryFile(suffix=".m4a", delete=False)
+    out = v.name + ".mux.mp4"
+    try:
+        v.write(video); v.close()
+        a.write(audio); a.close()
+        cmd = [ff, "-y", "-i", v.name, "-i", a.name, "-map", "0:v:0", "-map", "1:a:0",
+               "-c", "copy", "-movflags", "+faststart", out]
+        try:
+            subprocess.run(cmd, capture_output=True, timeout=180)
+        except Exception:
+            return video
+        if os.path.isfile(out) and os.path.getsize(out) > 0:
+            return Path(out).read_bytes()
+        return video
+    finally:
+        for p in (v.name, a.name, out):
+            try:
+                os.unlink(p)
+            except OSError:
+                pass
+
+
 def _ig_prepare_video(data: bytes, w: int, h: int, duration: float) -> tuple:
-    """ویدیو را به استانداردِ تلگرام می‌آورد: H.264/AAC، ≤ ۱۹۲۰×۱۰۸۰، حجم ≤ ۵۰MB."""
+    """ویدیو را به استانداردِ تلگرام می‌آورد: H.264/AAC، ابعادِ استاندارد، حجم ≤ ۵۰MB."""
     if not data:
         return b"", w, h, duration
+    nw, nh = _ig_fit_dims(w, h)
     too_big = len(data) > _IG_MAX_VIDEO_BYTES
-    too_wide = bool(w and h and (w > _IG_VIDEO_MAX_W or h > _IG_VIDEO_MAX_H))
+    too_wide = bool(nw and nh and (nw != w or nh != h))
     if not (too_big or too_wide):
         return data, w, h, duration
     ff = _ig_ffmpeg_bin()
     if not ff:
         return (b"", w, h, duration) if too_big else (data, w, h, duration)
     import tempfile as _tf
-    nw, nh = w, h
-    if w and h:
-        f = min(1.0, float(_IG_VIDEO_MAX_W) / float(w), float(_IG_VIDEO_MAX_H) / float(h))
-        nw = max(2, int(w * f) // 2 * 2)
-        nh = max(2, int(h * f) // 2 * 2)
     vf = ("scale={0}:{1}:force_original_aspect_ratio=decrease,scale=trunc(iw/2)*2:trunc(ih/2)*2".format(nw, nh)
           if (nw and nh) else "scale=trunc(iw/2)*2:trunc(ih/2)*2")
     src = _tf.NamedTemporaryFile(suffix=".mp4", delete=False)
@@ -31332,11 +31449,11 @@ def _ig_prepare_video(data: bytes, w: int, h: int, duration: float) -> tuple:
 
 
 def _ig_media_kw(it: dict) -> dict:
-    """پارامترهای ابعاد/مدت برای send_video."""
+    """پارامترهای send_video.
+
+    ابعادِ اینستاگرام گاهی «ابعادِ اصلیِ فایل» است و با فایلِ دانلودی فرق دارد؛
+    پس فرستاده نمی‌شود تا تلگرام خودش ابعادِ واقعی را تشخیص بدهد و تصویر کشیده نشود."""
     kw = {}
-    w, h = int(it.get("width") or 0), int(it.get("height") or 0)
-    if w and h:
-        kw.update(width=w, height=h)
     try:
         dur = int(float(it.get("duration") or 0))
     except (TypeError, ValueError):
@@ -31374,9 +31491,12 @@ def _ig_send_album(msg, ready: list, caption: str) -> bool:
 
 
 def _ig_send_items(msg, ready: list, caption: str) -> bool:
-    """فایل(ها) را به‌صورت ریپلای روی پیامِ کاربر می‌فرستد."""
+    """فایل(ها) را به‌صورت ریپلای روی پیامِ کاربر می‌فرستد.
+
+    پیش‌فرض: عکس‌ها به‌صورت «فایلِ اصلی» می‌آیند (تلگرام دوباره فشرده‌شان نمی‌کند ⇒ کیفیت ۱۰۰٪).
+    با INSTAGRAM_AS_PHOTO=1 عکس‌ها به‌صورت نمایشی (و کاروسل مثل آلبوم) فرستاده می‌شوند."""
     chat_id = msg.chat.id
-    if len(ready) > 1 and _ig_send_album(msg, ready, caption):
+    if len(ready) > 1 and _IG_AS_PHOTO and _ig_send_album(msg, ready, caption):
         return True
     cap = html.escape(caption[:900]) if caption else ""
     sent = 0
@@ -31384,10 +31504,11 @@ def _ig_send_items(msg, ready: list, caption: str) -> bool:
         kw = {"reply_to_message_id": msg.message_id}
         if i == 0 and cap:
             kw.update(caption=cap, parse_mode="HTML")
+        name = it.get("name") or ("instagram_video.mp4" if it.get("type") == "video" else "instagram_photo.jpg")
         try:
             if it.get("type") == "video":
                 bio = io.BytesIO(it["data"])
-                bio.name = "instagram_video.mp4"
+                bio.name = name
                 vkw = dict(kw)
                 vkw["supports_streaming"] = True
                 vkw.update(_ig_media_kw(it))
@@ -31395,16 +31516,21 @@ def _ig_send_items(msg, ready: list, caption: str) -> bool:
                     bot.send_video(chat_id, bio, **vkw)
                 except Exception:
                     bio.seek(0)
-                    bot.send_document(chat_id, bio, visible_file_name="instagram_video.mp4",
+                    bot.send_document(chat_id, bio, visible_file_name=name,
                                       disable_content_type_detection=True, **kw)
             else:
                 bio = io.BytesIO(it["data"])
-                bio.name = "instagram_photo.jpg"
-                try:
-                    bot.send_photo(chat_id, bio, **kw)
-                except Exception:
-                    bio.seek(0)
-                    bot.send_document(chat_id, bio, visible_file_name="instagram_photo.jpg",
+                bio.name = name
+                if _IG_AS_PHOTO:
+                    try:
+                        bot.send_photo(chat_id, bio, **kw)
+                    except Exception:
+                        bio.seek(0)
+                        bot.send_document(chat_id, bio, visible_file_name=name,
+                                          disable_content_type_detection=True, **kw)
+                else:
+                    # فایلِ اصلی: بدون فشرده‌سازیِ دوبارهٔ تلگرام ⇒ بهترین کیفیت
+                    bot.send_document(chat_id, bio, visible_file_name=name,
                                       disable_content_type_detection=True, **kw)
             sent += 1
         except Exception as e:
@@ -31423,35 +31549,66 @@ def _ig_fail(msg, wait_msg, text: str) -> None:
         logger.debug(f"[INSTAGRAM] پیام خطا ارسال نشد: {_err_cause(e)}")
 
 
+def _ig_fetch_item(it: dict, audio_url: str, deadline: float) -> dict | None:
+    """دانلودِ یک رسانه (+ صدای ویدیو) و آماده‌سازیِ آن."""
+    try:
+        if it.get("type") == "video":
+            # تصویر و صدا هم‌زمان دانلود می‌شوند (سریع‌ترین حالت)
+            with ThreadPoolExecutor(max_workers=2, thread_name_prefix="ig-dl") as ex:
+                f_v = ex.submit(_ig_download, it.get("url") or "", _IG_DOWNLOAD_MAX, deadline)
+                f_a = ex.submit(_ig_download, audio_url, 12 * 1024 * 1024, deadline) if audio_url else None
+                data = f_v.result()
+                audio = f_a.result() if f_a is not None else b""
+            if not data:
+                return None
+            # اگر خودِ ویدیو صدا دارد، دیگر لازم نیست صدای جداگانه چسبانده شود
+            if audio and b"soun" not in data:
+                data = _ig_mux_audio(data, audio)
+            data, w, h, dur = _ig_prepare_video(data, int(it.get("width") or 0),
+                                                 int(it.get("height") or 0),
+                                                 float(it.get("duration") or 0))
+            if not data:
+                return None
+            it.update(data=data, width=w, height=h, duration=dur)
+            return it
+        data = _ig_download(it.get("url") or "", _IG_MAX_PHOTO_BYTES * 2, deadline)
+        if not data:
+            return None
+        data, w, h = _ig_prepare_photo(data)
+        if not data or len(data) > _IG_MAX_PHOTO_BYTES:
+            return None
+        name = it.get("name") or "instagram_photo.jpg"
+        if not name.lower().endswith("." + _ig_ext(data)):
+            name = name.rsplit(".", 1)[0] + "." + _ig_ext(data)
+        it.update(data=data, width=w, height=h, name=name)
+        return it
+    except Exception:
+        return None
+
+
 def _ig_job(msg, url: str, wait_msg) -> None:
     chat_id = msg.chat.id
     t0 = time.time()
+    deadline = t0 + _IG_TIMEOUT
     try:
-        items, caption = _ig_collect(url)
+        items, caption, audio = _ig_resolve(url)
         if not items:
             logger.warning(f"[INSTAGRAM] چیزی پیدا نشد: {url[:80]}")
             _ig_fail(msg, wait_msg,
                      "نتونستم این لینک اینستاگرام رو دانلود کنم.\n"
                      "اگه پست خصوصی یا استوریه، دانلودش بدون ورود به حساب ممکن نیست.")
             return
+        # دانلودِ هم‌زمانِ همهٔ رسانه‌ها
         ready = []
-        for it in items:
-            data = _ig_download(it.get("url") or "")
-            if not data:
-                continue
-            if it.get("type") == "video":
-                data, w, h, dur = _ig_prepare_video(data, int(it.get("width") or 0),
-                                                     int(it.get("height") or 0),
-                                                     float(it.get("duration") or 0))
-                if not data:
-                    continue
-                it.update(data=data, width=w, height=h, duration=dur)
-            else:
-                data, w, h = _ig_prepare_photo(data)
-                if not data or len(data) > _IG_MAX_PHOTO_BYTES:
-                    continue
-                it.update(data=data, width=w, height=h)
-            ready.append(it)
+        with ThreadPoolExecutor(max_workers=min(4, max(1, len(items)))) as ex:
+            futs = [ex.submit(_ig_fetch_item, it, audio, deadline) for it in items]
+            for f in futs:
+                try:
+                    r = f.result(timeout=max(5, deadline - time.monotonic()))
+                except Exception:
+                    r = None
+                if r:
+                    ready.append(r)
         if not ready:
             _ig_fail(msg, wait_msg,
                      "فایل رو دانلود کردم ولی حجم/ابعادش با محدودیت‌های تلگرام جور در نمی‌شد.")
@@ -31486,7 +31643,7 @@ def _ig_is_only_link(text: str) -> bool:
     """آیا پیام فقط «لینک + واژه‌های بی‌معنا» است؟ (یعنی قصدِ دانلود، نه گفتگو)"""
     rest = _IG_URL_RE.sub(" ", text or "")
     words = [w for w in re.split(r"[\s،,:;!?().\-_/\\]+", rest) if w]
-    meaningful = [w for w in words if w.strip("«»\"'.,!؟") .lower() not in _IG_FILLER_WORDS]
+    meaningful = [w for w in words if w.strip("«»\"'.,!؟").lower() not in _IG_FILLER_WORDS]
     return not meaningful
 
 
@@ -31548,7 +31705,6 @@ def handle_instagram_pv(msg: types.Message):
     if is_ai_rate_limited(f"ig:{msg.chat.id}:{u.id}", _AI_GROUP_RATE_WINDOW, _AI_GROUP_RATE_LIMIT):
         return
     _ig_start(msg)
-
 
 
 # ============================================================
