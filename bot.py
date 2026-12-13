@@ -152,6 +152,7 @@ from pathlib import Path
 import psycopg2
 import psycopg2.extensions
 import psycopg2.extras
+from cachetools import TTLCache          # زود بالا آورده می‌شود: پایین‌تر در ماژول استفاده می‌شود
 from urllib.parse import urlparse
 import telebot
 from telebot import types
@@ -2005,7 +2006,6 @@ except Exception as _news_err:  # pragma: no cover
 # تعداد کاربر رشد می‌کرد (سشن کپچا، پیام گیت عضویت اجباری) تا
 # بدون نیاز به جاب پاکسازی دستی، حجم‌شان همیشه سقف‌دار بماند.
 # نصب: pip install cachetools
-from cachetools import TTLCache
 
 # مانیتور مصرف RAM پروسه — کاملاً اختیاری؛ اگر نصب نباشد فقط لاگ آن غیرفعال می‌ماند.
 # نصب: pip install psutil
