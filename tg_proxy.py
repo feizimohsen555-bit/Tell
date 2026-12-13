@@ -1139,7 +1139,9 @@ class ProxyPool:
 
     def _banned(self, key: str, now: float) -> bool:
         ok, bad = self._votes_get(key, now)
-        if bad >= 2 and bad > ok and now - float(self.votes[key].get("ts") or 0) < VOTE_BAN_SEC:
+        # یک رأیِ ❌ بدونِ هیچ ✅ ⇒ همان‌جا کنار گذاشته می‌شود (نظرِ کاربر از سرورِ ربات مهم‌تر است)
+        if (bad >= 2 or (bad >= 1 and ok == 0)) and bad > ok \
+                and now - float(self.votes[key].get("ts") or 0) < VOTE_BAN_SEC:
             return True
         a = self.alive.get(key) or {}
         return a.get("iran_ok") is False and now - float(a.get("iran_ts") or 0) < IRAN_TTL_SEC
