@@ -35,6 +35,8 @@ NOKHOD BOT v1.5  (نخود)
   دانلود می‌کند؛ خودِ فایل کامل ارسال می‌شود و اسم سایت در کپشن می‌آید. راستی‌آزمایی هم با تگِ ID3 و با خواننده.
   اگر هیچ‌کدام نشد ← SoundCloud/آرشیو ← پیش‌نمایش ۳۰ ثانیه‌ای + لینک‌ها
   (FULL_SONG=0 خاموشش می‌کند، FA_MUSIC=0 فقط سایت‌های فارسی)
+— «بررسی و اصلاحِ فایل»: فایلِ پیوست‌شده (یا پروژهٔ زیپ) باز و اجرا می‌شود، باگ‌ها پیدا و اصلاح می‌شوند،
+  نتیجه دوباره تست می‌شود و نسخهٔ اصلاح‌شده به‌صورت فایلِ قابل‌دانلود تحویل داده می‌شود
 — کار حرفه‌ای با کد و داده: فضای کارِ جدا برای هر گروه (خواندن/جست‌وجو/ویرایش/اجرای امنِ کد با سقفِ زمان و
   منابع و بدون دسترسی به اینترنت) + تحلیلِ اکسل و سی‌وی‌ای (پروفایل، روند، پرت، همبستگی، نمودار) + ممیزیِ امنیتِ کد
   (کلیدهای لو رفته، الگوهای خطرناک، آسیب‌پذیریِ وابستگی‌ها از پایگاهِ زندهٔ OSV، فهرستِ اجزای نرم‌افزار)
@@ -2609,7 +2611,7 @@ def _err_cause(e, n: int = 110) -> str:
 
 from concurrent.futures import TimeoutError as _FutTimeout
 BOT_VERSION = "5.0.2"   # ورژن ربات؛ در پیام «ربات روشن شد» (خط دوم) نمایش داده می‌شود
-AI_BUILD = "2026-12-13-r31-pro-code-data-security"   # برای اطمینان از اینکه نسخهٔ جدید روی سرور آمده؛ در لاگ [AI] start و [STARTUP] چاپ می‌شود
+AI_BUILD = "2026-12-13-r32-fix-code-pipeline"   # برای اطمینان از اینکه نسخهٔ جدید روی سرور آمده؛ در لاگ [AI] start و [STARTUP] چاپ می‌شود
 _AI_CALL_POOL = ThreadPoolExecutor(max_workers=48, thread_name_prefix="ai-call")
 from concurrent.futures import wait as _fut_wait, FIRST_COMPLETED as _FUT_FIRST
 
@@ -26210,6 +26212,7 @@ _HELP_BUILTIN.append(_HF("🧰 ابزارهای دیگر", """
 <code>نخود امنیت این کد رو بررسی کن</code>
 
 <b>چیکارهایی که بلدم</b>
+👈 بررسی و اصلاحِ کاملِ فایل: تست/اجرا ⇒ پیدا کردنِ باگ ⇒ اصلاح ⇒ راستی‌آزمایی ⇒ تحویلِ نسخهٔ اصلاح‌شده به‌صورت فایل
 👈 خواندن و جست‌وجوی فایل‌های پروژه
 👈 اجرای تست و برنامه در محیطِ جدا با سقفِ زمان و منابع
 👈 ویرایشِ فایل و نشان‌دادنِ تفاوتِ تغییرات
@@ -38909,6 +38912,168 @@ def _pro_collect_attachments(st) -> list:
     return out
 
 
+# ═══════════════════════════════════════════════════════════════════════════════
+#  «بررسی و اصلاحِ کاملِ فایل» — خط لولهٔ مستقل و قطعی
+#  ربات خودش فایل را در فضای کار می‌گذارد، تست/اجرا را انجام می‌دهد، مدل را صدا می‌زند،
+#  نتیجه را می‌نویسد، دوباره تست می‌کند و نسخهٔ اصلاح‌شده را به‌صورت فایل تحویل می‌دهد.
+# ═══════════════════════════════════════════════════════════════════════════════
+_FIX_SYS = (
+    "تو یک مهندسِ ارشد نرم‌افزار هستی. کدِ دریافتی را کامل بررسی کن، باگ‌های واقعی را پیدا کن و نسخهٔ اصلاح‌شده را برگردان.\n"
+    "قواعدِ سخت‌گیرانه:\n"
+    "۱) ساختارِ کلی، نامِ توابع و قابلیت‌های فعلی را بدون دلیل تغییر نده.\n"
+    "۲) فقط چیزی را عوض کن که واقعاً مشکل دارد؛ اگر باگی نیست، همان کد را برگردان.\n"
+    "۳) اگر کد ناقص است (تکه‌ای از یک پروژهٔ بزرگ‌تر)، فقط همان تکه را اصلاح کن و بقیه را دست‌نخورده بگذار.\n"
+    "۴) خروجی دقیقاً دو بخش باشد:\n"
+    "   بخشِ اول: فهرستِ مشکلات، هر مورد در یک خط با «- » شروع شود و توضیحِ کوتاهِ علت و اصلاح داشته باشد.\n"
+    "   سپس در یک خطِ جدا بنویس: ====FIXED====\n"
+    "   بخشِ دوم: کدِ کاملِ اصلاح‌شده (بدون بلوکِ کدِ markdown، بدون توضیحِ اضافه)."
+)
+
+
+def _pro_pick_attachment(st):
+    """فایلِ ضمیمهٔ کاربر یا پیامِ ریپلای‌شده (اولویت با ریپلای)."""
+    for m in (getattr(st, "reply_msg", None), getattr(st, "msg", None)):
+        if m is None:
+            continue
+        mi = _mkf_media_of(m)
+        if mi and mi.get("kind") == "document":
+            return mi
+    return None
+
+
+def _pro_run_tests(wd: str, main_name: str = "") -> dict:
+    """اجرای تست‌ها/برنامه در فضای کار ⇒ {ran, rc, out}"""
+    import glob as _glob
+    has_test = False
+    for p in _glob.glob(os.path.join(wd, "**", "*.py"), recursive=True):
+        b = os.path.basename(p)
+        if b.startswith(("test_", "Test")) or b.endswith("_test.py"):
+            has_test = True
+            break
+    tries = []
+    if has_test:
+        tries.append(["python3", "-m", "unittest", "discover", "-v"])
+        tries.append(["python3", "-m", "pytest", "-q"])
+    if main_name:
+        tries.append(["python3", main_name])
+    out = ""
+    rc = 0
+    ran = False
+    for cmd in tries:
+        r = pro_run(cmd, wd, timeout=60)
+        ran = True
+        rc = r["rc"]
+        out = ((r.get("stdout") or "") + ("\n" + r["stderr"] if r.get("stderr") else "")).strip()
+        if rc == 0:
+            break
+        if "No module named pytest" in out:
+            continue
+        break
+    return {"ran": ran, "rc": rc, "out": out[-6000:]}
+
+
+def _pro_extract_fixed(text: str) -> tuple:
+    """متنِ مدل ⇒ (توضیحِ مشکلات، کدِ اصلاح‌شده)"""
+    if not text:
+        return "", ""
+    t = text.strip()
+    if "====FIXED====" in t:
+        head, _sep, code = t.partition("====FIXED====")
+    else:
+        head, code = "", t
+    code = code.strip()
+    if code.startswith("```"):
+        code = re.sub(r"^```[a-zA-Z0-9_+#.-]*\s*\n", "", code)
+        code = re.sub(r"\n```\s*$", "", code)
+    head = re.sub(r"^```[a-zA-Z0-9_+#.-]*\s*\n", "", head.strip())
+    head = re.sub(r"\n```\s*$", "", head)
+    return head.strip(), code
+
+
+def _agent_t_fix_code(st: "_AgentState", args: dict) -> str:
+    """«این فایل رو کامل بررسی کن، باگ‌ها رو درست کن و نسخهٔ اصلاح‌شده رو به‌صورت فایل بفرست»."""
+    try:
+        mi = _pro_pick_attachment(st)
+        if mi is None:
+            return ("ERROR: no code file is attached to the user's message or the replied-to message. "
+                    "Tell the user briefly: attach the .py file.")
+        wd = _pro_workspace(st)
+        # همهٔ پیوست‌ها (یا پروژهٔ زیپ) در فضای کار بیایند تا تست‌ها و ماژول‌های کنارِ فایل هم باشند
+        try:
+            _pro_collect_attachments(st)
+        except Exception:
+            pass
+        # فایلِ اصلی = خودِ فایلِ ضمیمه اگر کد است، وگرنه اولین فایلِ پایتونیِ داخلِ پروژه
+        import glob as _glob
+        name = ""
+        cand = str(mi.get("name") or "")
+        if cand.lower().endswith(".py") and os.path.isfile(os.path.join(wd, cand)):
+            name = cand
+        else:
+            pys = [p for p in sorted(_glob.glob(os.path.join(wd, "**", "*.py"), recursive=True),
+                                     key=lambda p: (p.count(os.sep), len(p)))
+                   if not os.path.basename(p).startswith(("test_", "Test"))
+                   and not os.path.basename(p).endswith("_test.py")]
+            if pys:
+                name = os.path.relpath(pys[0], wd)
+        if not name:
+            return ("ERROR: no python file found in the attachment. Tell the user briefly: attach the .py file "
+                    "(or a zip that contains it).")
+        _rd = pro_read(wd, name, max_bytes=4 * 1024 * 1024)
+        if not _rd.get("ok"):
+            return "ERROR: could not read " + name
+        src = _rd.get("text") or ""
+        # ── اجرای اولیه (تست/برنامه) تا مدل خطای واقعی را ببیند
+        t0 = _pro_run_tests(wd, name if name.endswith(".py") else "")
+        # ── مدل: باگ‌ها را پیدا و اصلاح کند
+        user_req = str(args.get("instruction") or st.question or "")[:1200]
+        head, code = "", ""
+        for attempt in range(2):
+            body = ("نامِ فایل: %s\n" % name +
+                    "درخواستِ کاربر: %s\n\n" % (user_req or "همهٔ باگ‌ها را پیدا و اصلاح کن") +
+                    "--- خروجیِ اجرای فعلی (اگر خطا داده) ---\n%s\n\n" % ((t0.get("out") or "بدون خطا")[:4000]) +
+                    "--- کدِ فعلی ---\n%s" % src[:24000])
+            msgs = [{"role": "system", "content": _FIX_SYS}, {"role": "user", "content": body}]
+            try:
+                raw = ask_ai_raw(msgs, max_tokens=6000, temperature=0.1)
+            except Exception as e:
+                logger.warning(f"[PRO-FIX] model failed: {_err_cause(e)}")
+                raw = None
+            if not raw:
+                break
+            head, code = _pro_extract_fixed(_ai_strip_think(raw))
+            if not code:
+                break
+            pro_write(wd, name, code)
+            # ── راستی‌آزمایی: اجرای دوباره
+            t1 = _pro_run_tests(wd, name if name.endswith(".py") else "")
+            if t1["rc"] == 0:
+                t0 = t1
+                break
+            t0 = t1                                   # خطای تازه ⇒ یک دورِ دیگر با همان خطا
+            src = code
+        if not code:
+            return ("ERROR: the model did not return a fixed version. Tell the user honestly that the review failed; "
+                    "do not pretend you fixed anything.")
+        # ── تحویلِ فایلِ اصلاح‌شده
+        fixed = code.encode("utf-8")
+        caption = "🛠️ نسخهٔ اصلاح‌شدهٔ <code>%s</code>" % html.escape(name)
+        try:
+            bot.send_document(st.msg.chat.id, io.BytesIO(fixed), name, caption=caption)
+        except Exception as e:
+            logger.warning(f"[PRO-FIX] send failed: {_err_cause(e)}")
+        summary = head or "(توضیحی برای اصلاحات به دست نیامد)"
+        out = ["FILE %s (%d bytes) FIXED" % (name, len(fixed)), summary]
+        if t0.get("ran"):
+            out.append("VERIFY rc=%s" % t0.get("rc"))
+            if t0.get("out"):
+                out.append(t0["out"][:1500])
+        return "\n".join(out)
+    except Exception as e:
+        logger.warning(f"[PRO-FIX] failed: {_err_cause(e)}", exc_info=True)
+        return "ERROR: fix_code failed (" + _err_cause(e)[:140] + ")."
+
+
 def _agent_t_code_workspace(st: "_AgentState", args: dict) -> str:
     """فضای کارِ کد: پیوست‌ها را باز می‌کند، فایل‌ها را فهرست/می‌خواند/جست‌وجو می‌کند."""
     try:
@@ -42226,6 +42391,14 @@ def _agent_tool_table() -> dict:
             '"این pptx رو تبدیل کن به پی دی اف", "ppt to pdf". Do NOT use make_file for this: make_file would only write the text.')
     if _SONGSEND_ON and _SONG_LOOKUP_ON:
         if PRO_ENABLED:
+            t["fix_code"] = (_agent_t_fix_code, True,
+                '{"instruction": "<optional extra instructions from the user>"}  '
+                'REVIEW AND FIX an attached code file end to end, then SEND the corrected file back as a download. '
+                'It puts the attached file in the chat sandbox, runs it and its tests to see the REAL failures, asks the model '
+                'to fix the bugs without renaming things or dropping features, writes the fixed version, runs the tests again, '
+                'and sends the corrected file as a document. Use it whenever the user attaches code and asks for it to be '
+                'reviewed, debugged, fixed, cleaned up or delivered as a file ("این فایل رو کامل بررسی کن و درست کن"، '
+                '"باگ‌ها رو پیدا کن و نسخهٔ اصلاح‌شده رو بفرست"). Never answer such a request with only advice in the chat.')
             t["code_workspace"] = (_agent_t_code_workspace, True,
                 '{"action": "setup|list|read|search", "path": "<file path for read>", "pattern": "<regex for search>", "glob": "<optional glob>", "max_bytes": 12000}  '
                 'A SANDBOXED CODE WORKSPACE for this chat: the attached/replied project files (zip is unpacked) are placed in a private '
@@ -42294,7 +42467,7 @@ HOW TO THINK
 8k. SPORTS. Scores, results, live scores, fixtures and «the last / previous / yesterday / tonight game» of a football or basketball team («بازی قبلی چند چند شد», «پرسپولیس چی شد», «رئال دیشب برد؟», «بازی امشب کیه») = call `sports` at step 1, then `answer`. Never answer a score from memory. Pass `when` and, if a team or country is known from the message, the replied-to message or the recent chat (the chat memory counts: if the group was just talking about a team, that is the team), pass `team` in Latin spelling. NEVER ask the user which team when the chat already hints at one. If no team can be found anywhere, still call `sports` with when=last and NO team: the writer then lists the latest results and asks which one in one last line. A short reply such as «اخری», «آخرین», «همونی که دیشب بود», «پرسپولیس», «نه تیم ملی» to a question the bot just asked about a game IS a sports follow-up: merge it with the earlier question (use the replied-to message and its chain) and call `sports` again; never ask the same question twice. Sports NEWS (transfers, injuries, coaches, rumours, opinions, standings stories) = web_search with fresh=true, then `answer`.
 8l. REACTIONS (the small emoji under a Telegram message). (A) When the user asks YOU to put a reaction on a message, in any wording («ری‌اکشن قلب بزن», «روی پیامم بوس بزن», «یه آتیش بزن بهش», «بوسم کن», «روی پیام ایشون لایک بزن»), call `react` at step 1: emoji = what they asked for (قلب=❤ بوس=😘 ماچ=💋 آتیش=🔥 لایک=👍 دیسلایک=👎 خنده=😁 قهقهه=🤣 گریه=😭 تشویق=👏 عاشق=😍 تبریک=🎉); target = mine (the user's own message; default) / reply (the message they replied to, when they say «روی این / اون / پیام ایشون / پیامش» and a REPLY exists) / previous or previous_mine («پیام قبلی»). Telegram lets a bot set only ONE reaction per message: pick the first or best one. Never put 🤬 🖕 💩 🤮 🤡 😡 on another person's message. If the user only wants the reaction, nothing else is sent; add `text` (one very short Persian line) only when they ALSO asked for words. A request to react is never `answer`. (B) On ANY turn you may add the optional top-level key "react" with ONE emoji when the user's last message clearly shows a feeling toward you or the chat; the bot then reacts on their message by itself, no tool needed: thanks / praise / love / affection -> ❤ 😘 🥰 🙏 🔥 👏 😍; swearing at or insulting you -> 😐 (mild) or 🤬 (heavy); a joke -> 😁 🤣; sadness or hurt -> 🤗 😢; congratulations / good news -> 🎉 🏆; goodnight -> 😴; shock -> 🤯 😱. Judge by MEANING (slang, typos, Finglish, sarcasm: «ممنون که اشتباه گفتی» is NOT thanks). Most turns (questions, tasks, plain chat) have NO "react" key; never add it when the user talks about suicide or self-harm. Allowed emojis only: 👍 👎 ❤ 🔥 🥰 👏 😁 🤔 🤯 😱 🤬 😢 🎉 🤩 🙏 👌 😍 🤣 💯 🏆 💔 🤨 😐 💋 😘 😎 🤗 🫡 😴 😭 😡 🗿 👀 🤝 🍾 😇 🙈 😈.
 8m. GIF REPLIES. When the tool send_gif is listed, the bot owns a library of reaction GIFs. When the user's message is a pure social or emotional signal that needs NO information from you, answer with ONE GIF and NO words: thanks («مرسی نخود», «دمتم گرم»), swearing at you or insulting you, mocking or teasing you, laughing, praise or applause, greeting, goodbye / goodnight, congratulations, venting that is only a feeling, a playful provocation, a short reaction to something funny. Also when the user asks for a GIF in any wording («یه گیف بفرست», «با گیف جواب بده», «گیف خنده») : then explicit=true. Pick `mood` from the list in the tool description and give `keywords` (3-8 words, Persian and English) for the feeling, gesture or subject the GIF should show. Judge by MEANING (slang, typos, sarcasm: «ممنون که اشتباه گفتی» or a mocking «آفرین» is teasing, not thanks). Do NOT use send_gif when the message also asks a question or a task, needs information, a picture, a file, a song, a map, code, a translation or advice; when it is serious (illness, grief, loss, fear, crisis, anything about suicide or self-harm); when the user wants a written answer; or when a real explanation is needed even though the user is rude (then `answer`). If send_gif returns an ERROR (no suitable GIF / disabled in this group) continue with `answer` or `finish`. send_gif sends the GIF itself and ends the job, so never add tools after it. You may still add the optional react key on the same turn. If send_gif is not in the tool list, these messages are handled as before.
-8p. CODE, DATA AND SECURITY WORK (when the code_workspace / run_code / edit_code / analyze_data / audit_code tools are listed). WORK ON REAL FILES: when the user attached a project, a zip, a spreadsheet or a code file and asks for something done to it («این کد رو درست کن»، «این پروژه رو بررسی کن»، «این اکسل رو تحلیل کن»، «این کد امنیت داره؟»), start with code_workspace action=setup (it unpacks the attachments and lists the real files) and work ONLY on what it returns - never guess the project structure, never invent file names or content. Then: run_code to run the tests or the program (the sandbox has time/memory limits and NO network, so install/curl will fail - say so instead of retrying), edit_code to change files (write / replace / diff), run_code again to verify, and report the real command output. DATA: for any question about a csv/xlsx/json table call analyze_data first (it gives the profile, the automatic insights and sends a chart), and use run_code with pandas for the specific computation the user asked for; answer with the numbers the code produced, never with numbers you imagined. SECURITY: audit_code is the only correct way to answer a security question about attached code - it returns the risk score, the leaked keys (masked), the dangerous patterns and the dependency vulnerabilities from the live OSV database; report what it found and, if it found nothing serious, say that plainly. Keep the user-facing answer in Persian and short: what you did, what the real output was, what to fix first. NEVER claim a test passed, a file was fixed or a vulnerability was found unless the tool output says so.
+8p. CODE, DATA AND SECURITY WORK (when the fix_code / code_workspace / run_code / edit_code / analyze_data / audit_code tools are listed). FIXING AN ATTACHED CODE FILE: when the user attaches a .py (or any code) file and asks for it to be reviewed / debugged / fixed / cleaned / delivered («این فایل رو کامل بررسی کن»، «باگ‌ها رو درست کن»، «نسخهٔ اصلاح‌شده رو بفرست»), call fix_code at step 1 - it runs the file and its tests, fixes the real bugs, verifies, and SENDS the corrected file back as a download. Never answer that request with advice in the chat and never paste the whole file as text when the user asked for a file. WORK ON REAL FILES: when the user attached a project, a zip, a spreadsheet or a code file and asks for something done to it («این کد رو درست کن»، «این پروژه رو بررسی کن»، «این اکسل رو تحلیل کن»، «این کد امنیت داره؟»), start with code_workspace action=setup (it unpacks the attachments and lists the real files) and work ONLY on what it returns - never guess the project structure, never invent file names or content. Then: run_code to run the tests or the program (the sandbox has time/memory limits and NO network, so install/curl will fail - say so instead of retrying), edit_code to change files (write / replace / diff), run_code again to verify, and report the real command output. DATA: for any question about a csv/xlsx/json table call analyze_data first (it gives the profile, the automatic insights and sends a chart), and use run_code with pandas for the specific computation the user asked for; answer with the numbers the code produced, never with numbers you imagined. SECURITY: audit_code is the only correct way to answer a security question about attached code - it returns the risk score, the leaked keys (masked), the dangerous patterns and the dependency vulnerabilities from the live OSV database; report what it found and, if it found nothing serious, say that plainly. Keep the user-facing answer in Persian and short: what you did, what the real output was, what to fix first. NEVER claim a test passed, a file was fixed or a vulnerability was found unless the tool output says so.
 
 8n. QUESTIONS ABOUT WHAT YOU CAN DO. When the user asks WHETHER you can / have / do something («تو قابلیت ارسال عکس داری؟», «از پینترست عکس میفرستی؟», «میتونی فایل بسازی؟», «ویس بلدی؟») or what you can do at all, they want a YES/NO and how to ask for it, NOT the action itself. That is `answer` at step 1: the writer knows the bot's features. NEVER run find_pictures, make_image, send_song, make_file ... to 'demonstrate' it, NEVER invent a subject (cat, flower ...) and NEVER search for the name of a service (Pinterest, Spotify ...) as if it were the subject of a picture. A request is an action only when it asks for a concrete result (a subject, link, file, number): «یه عکس گربه بده». A polite request WITH a concrete subject («میتونی یه عکس گربه بفرستی؟») is an action; the same sentence with NO subject («میتونی عکس بفرستی؟») is a capability question.
 8. Do not repeat a tool call with the same arguments. At most one picture-producing tool (find_pictures, make_image or edit_image) per request; after it succeeds the job ends automatically. Wanting a NEW picture created (بساز / بکش / طراحی کن) is make_image; wanting an existing real photo or wallpaper is find_pictures.
