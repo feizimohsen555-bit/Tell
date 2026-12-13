@@ -64,6 +64,9 @@ import base64 as _b64
 import signal
 import ctypes
 import ctypes.util
+from typing import TYPE_CHECKING
+if TYPE_CHECKING:                 # فقط برای annotationهای رشته‌ایِ "Image.Image"؛ در زمان اجرا import نمی‌شود
+    from PIL import Image
 
 # ---------------------------------------------------------------------------
 # تنظیم تخصیص‌دهندهٔ حافظهٔ glibc — باید قبل از ساخته‌شدن تردها اجرا شود.
@@ -38995,7 +38998,9 @@ _FIX_SYS = (
     "۴) خروجی دقیقاً دو بخش باشد:\n"
     "   بخشِ اول: فهرستِ مشکلات، هر مورد در یک خط با «- » شروع شود و توضیحِ کوتاهِ علت و اصلاح داشته باشد.\n"
     "   سپس در یک خطِ جدا بنویس: ====FIXED====\n"
-    "   بخشِ دوم: کدِ کاملِ اصلاح‌شده (بدون بلوکِ کدِ markdown، بدون توضیحِ اضافه)."
+    "   بخشِ دوم: کدِ کاملِ اصلاح‌شده (بدون بلوکِ کدِ markdown، بدون توضیحِ اضافه).\n"
+    "۵) کد در محیطِ بسته و بدونِ اینترنت و بدونِ توکن/کلیدِ محیطی اجرا شده؛ خطای شبکه، توکنِ خالی یا متغیرِ محیطیِ نبود «باگ» نیست.\n"
+    "۶) هرگز بخشی از کد را کوتاه نکن و «... بقیهٔ کد ...» ننویس؛ کلِ ورودی را کامل برگردان."
 )
 
 
@@ -39010,7 +39015,7 @@ def _pro_pick_attachment(st):
     return None
 
 
-def _pro_run_tests(wd: str, main_name: str = "") -> dict:
+def _pro_run_tests(wd: str, main_name: str = "", run_main: bool = True) -> dict:
     """اجرای تست‌ها/برنامه در فضای کار ⇒ {ran, rc, out}"""
     import glob as _glob
     has_test = False
@@ -39023,7 +39028,7 @@ def _pro_run_tests(wd: str, main_name: str = "") -> dict:
     if has_test:
         tries.append(["python3", "-m", "unittest", "discover", "-v"])
         tries.append(["python3", "-m", "pytest", "-q"])
-    if main_name:
+    if main_name and run_main:
         tries.append(["python3", main_name])
     out = ""
     rc = 0
@@ -39032,6 +39037,9 @@ def _pro_run_tests(wd: str, main_name: str = "") -> dict:
         r = pro_run(cmd, wd, timeout=60)
         ran = True
         rc = r["rc"]
+        if r.get("timed_out") and cmd[-1] == main_name:
+            # برنامه‌ای که تا سقفِ زمان زنده ماند (ربات/سرور/حلقه) خراب نیست؛ قبلاً همین «تایم‌اوت» خطا حساب می‌شد
+            rc = 0
         out = ((r.get("stdout") or "") + ("\n" + r["stderr"] if r.get("stderr") else "")).strip()
         if rc == 0:
             break
@@ -39059,98 +39067,280 @@ def _pro_extract_fixed(text: str) -> tuple:
     return head.strip(), code
 
 
-def _agent_t_fix_code(st: "_AgentState", args: dict) -> str:
-    """«این فایل رو کامل بررسی کن، باگ‌ها رو درست کن و نسخهٔ اصلاح‌شده رو به‌صورت فایل بفرست»."""
+_FIX_CHUNK_CHARS = max(4000, int(os.environ.get("FIX_CHUNK_CHARS", "12000") or 12000))
+_FIX_MAX_CHUNKS = max(1, int(os.environ.get("FIX_MAX_CHUNKS", "8") or 8))
+
+
+def _pro_syntax_error(code: str) -> str:
+    """'' اگر کدِ پایتون سینتکسِ درست دارد؛ وگرنه شرحِ خطا."""
     try:
-        mi = _pro_pick_attachment(st)
-        if mi is None:
-            return ("ERROR: no code file is attached to the user's message or the replied-to message. "
-                    "Tell the user briefly: attach the .py file.")
-        wd = _pro_workspace(st)
-        # همهٔ پیوست‌ها (یا پروژهٔ زیپ) در فضای کار بیایند تا تست‌ها و ماژول‌های کنارِ فایل هم باشند
-        try:
-            _pro_collect_attachments(st)
-        except Exception:
-            pass
-        # فایلِ اصلی = خودِ فایلِ ضمیمه اگر کد است، وگرنه اولین فایلِ پایتونیِ داخلِ پروژه
-        import glob as _glob
-        name = ""
-        cand = str(mi.get("name") or "")
-        if cand.lower().endswith(".py") and os.path.isfile(os.path.join(wd, cand)):
-            name = cand
-        else:
-            pys = [p for p in sorted(_glob.glob(os.path.join(wd, "**", "*.py"), recursive=True),
-                                     key=lambda p: (p.count(os.sep), len(p)))
-                   if not os.path.basename(p).startswith(("test_", "Test"))
-                   and not os.path.basename(p).endswith("_test.py")]
-            if pys:
-                name = os.path.relpath(pys[0], wd)
-        if not name:
-            return ("ERROR: no python file found in the attachment. Tell the user briefly: attach the .py file "
-                    "(or a zip that contains it).")
-        _rd = pro_read(wd, name, max_bytes=4 * 1024 * 1024)
-        if not _rd.get("ok"):
-            return "ERROR: could not read " + name
-        src = _rd.get("text") or ""
-        # ── اجرای اولیه (تست/برنامه) تا مدل خطای واقعی را ببیند
-        t0 = _pro_run_tests(wd, name if name.endswith(".py") else "")
-        # ── مدل: باگ‌ها را پیدا و اصلاح کند
-        user_req = str(args.get("instruction") or st.question or "")[:1200]
-        head, code = "", ""
+        compile(code, "<fix>", "exec")
+        return ""
+    except SyntaxError as e:
+        return "SyntaxError: %s (line %s)" % (e.msg, e.lineno)
+    except Exception as e:
+        return "%s: %s" % (type(e).__name__, str(e)[:120])
+
+
+def _pro_split_chunks(code: str, limit: int = 12000) -> list:
+    """فایلِ بزرگ را روی مرزِ تعریف‌های سطح‌بالا (def/class/دکوراتور) به تکه‌هایی نزدیکِ limit می‌شکند؛
+    هیچ تابعی نصفه نمی‌شود. قبلاً فقط ۲۴هزار نویسهٔ اول به مدل می‌رفت و خروجی کلِ فایل را جایگزین می‌کرد،
+    یعنی بقیهٔ فایل بی‌صدا پاک می‌شد."""
+    if len(code) <= limit:
+        return [code]
+    lines = code.split("\n")
+    starts = []
+    try:
+        import ast as _ast
+        for node in _ast.parse(code).body:
+            ln = node.lineno
+            decs = getattr(node, "decorator_list", None) or []
+            if decs:
+                ln = min(ln, min(d.lineno for d in decs))
+            starts.append(ln - 1)
+    except Exception:
+        starts = [i for i, l in enumerate(lines) if re.match(r"(?:async\s+def\s|def\s|class\s|@)", l)]
+    acc = [0]
+    for l in lines:
+        acc.append(acc[-1] + len(l) + 1)
+    bounds = sorted(set([0] + [s for s in starts if 0 < s < len(lines)] + [len(lines)]))
+    cuts = [0]
+    for i in range(1, len(bounds)):
+        if acc[bounds[i]] - acc[cuts[-1]] > limit and bounds[i - 1] > cuts[-1]:
+            cuts.append(bounds[i - 1])
+    if cuts[-1] != len(lines):
+        cuts.append(len(lines))
+    return ["\n".join(lines[cuts[k]:cuts[k + 1]]) for k in range(len(cuts) - 1)]
+
+
+def _pro_fix_core(st: "_AgentState", args: dict) -> dict:
+    """هستهٔ «بررسی و اصلاحِ فایل»؛ خروجیِ ساختاریافته برای ابزارِ عامل و مسیرِ مستقیم.
+    ok=True یعنی فایلِ اصلاح‌شده ساخته و (sent) به تلگرام فرستاده شده."""
+    res = {"ok": False, "name": "", "head": "", "sent": False, "ran": False, "rc": None, "vout": "",
+           "error": "", "bytes": 0, "chunks": 1, "skipped": 0}
+    mi = _pro_pick_attachment(st)
+    if mi is None:
+        res["error"] = "no_attachment"
+        return res
+    wd = _pro_workspace(st)
+    # همهٔ پیوست‌ها (یا پروژهٔ زیپ) در فضای کار بیایند تا تست‌ها و ماژول‌های کنارِ فایل هم باشند
+    try:
+        _pro_collect_attachments(st)
+    except Exception:
+        pass
+    import glob as _glob
+    name = ""
+    cand = str(mi.get("name") or "")
+    if cand.lower().endswith(".py") and os.path.isfile(os.path.join(wd, cand)):
+        name = cand
+    else:
+        pys = [p for p in sorted(_glob.glob(os.path.join(wd, "**", "*.py"), recursive=True),
+                                 key=lambda p: (p.count(os.sep), len(p)))
+               if not os.path.basename(p).startswith(("test_", "Test"))
+               and not os.path.basename(p).endswith("_test.py")]
+        if pys:
+            name = os.path.relpath(pys[0], wd)
+    if not name:
+        res["error"] = "no_python"
+        return res
+    res["name"] = name
+    _rd = pro_read(wd, name, max_bytes=64 * 1024 * 1024)
+    if not _rd.get("ok"):
+        res["error"] = "read_failed"
+        return res
+    src = _rd.get("text") or ""
+    if not src.strip():
+        res["error"] = "empty"
+        return res
+    # ── اجرای اولیه (تست/برنامه) تا مدل خطای واقعی را ببیند
+    t0 = _pro_run_tests(wd, name if name.endswith(".py") else "")
+    user_req = str(args.get("instruction") or st.question or "")[:1200]
+    chunks = _pro_split_chunks(src, _FIX_CHUNK_CHARS)
+    res["chunks"] = len(chunks)
+    if len(chunks) > _FIX_MAX_CHUNKS:
+        res["error"] = "too_big"
+        return res
+    orig_ok = not _pro_syntax_error(src)
+    heads, fixed_parts = [], []
+    any_model = False
+    for ci, chunk in enumerate(chunks):
+        part_note = ""
+        if len(chunks) > 1:
+            part_note = ("\n[این فقط بخشِ %d از %d فایل است؛ بقیهٔ فایل (importها و تعریف‌های دیگر) موجود است و دست نمی‌خورد. "
+                         "نامِ تعریف‌نشده در این بخش را باگ حساب نکن. فقط همین بخش را کامل برگردان.]\n" % (ci + 1, len(chunks)))
+        chunk_ok = not _pro_syntax_error(chunk)
+        best, err_note = None, ""
+        if len(chunk) > _FIX_CHUNK_CHARS * 2:
+            res["skipped"] += 1                       # یک تابعِ غول‌پیکر: از سقفِ خروجیِ مدل بیشتر است؛ دست‌نخورده می‌ماند
+            fixed_parts.append(chunk.strip("\n"))
+            continue
         for attempt in range(2):
-            body = ("نامِ فایل: %s\n" % name +
+            body = ("نامِ فایل: %s%s\n" % (name, part_note) +
                     "درخواستِ کاربر: %s\n\n" % (user_req or "همهٔ باگ‌ها را پیدا و اصلاح کن") +
-                    "--- خروجیِ اجرای فعلی (اگر خطا داده) ---\n%s\n\n" % ((t0.get("out") or "بدون خطا")[:4000]) +
-                    "--- کدِ فعلی ---\n%s" % src[:24000])
+                    "--- خروجیِ اجرای فعلی (اگر خطا داده؛ محیط بسته و بی‌اینترنت است) ---\n%s\n\n"
+                    % ((t0.get("out") or "بدون خطا")[:3000]) +
+                    (("--- خطای نسخهٔ قبلیِ تو (درستش کن) ---\n%s\n\n" % err_note) if err_note else "") +
+                    "--- کدِ فعلی ---\n%s" % chunk)
             msgs = [{"role": "system", "content": _FIX_SYS}, {"role": "user", "content": body}]
             try:
-                raw = ask_ai_raw(msgs, max_tokens=6000, temperature=0.1)
+                raw = ask_ai_raw(msgs, max_tokens=8000, temperature=0.1)
             except Exception as e:
                 logger.warning(f"[PRO-FIX] model failed: {_err_cause(e)}")
                 raw = None
             if not raw:
                 break
+            any_model = True
             head, code = _pro_extract_fixed(_ai_strip_think(raw))
             if not code:
                 break
-            pro_write(wd, name, code)
-            # ── راستی‌آزمایی: اجرای دوباره
-            t1 = _pro_run_tests(wd, name if name.endswith(".py") else "")
-            if t1["rc"] == 0:
-                t0 = t1
-                break
-            t0 = t1                                   # خطای تازه ⇒ یک دورِ دیگر با همان خطا
-            src = code
-        if not code:
-            return ("ERROR: the model did not return a fixed version. Tell the user honestly that the review failed; "
-                    "do not pretend you fixed anything.")
-        # ── تحویلِ فایلِ اصلاح‌شده
-        fixed = code.encode("utf-8")
-        caption = "🛠️ نسخهٔ اصلاح‌شدهٔ <code>%s</code>" % html.escape(name)
+            # ── اعتبارسنجی: کامل بودن (نه بریده‌شده) + سینتکس
+            if len(chunk) > 600 and len(code) < 0.6 * len(chunk):
+                err_note = "خروجی بریده شده بود؛ کلِ کد را کامل برگردان."
+                continue
+            if chunk_ok or orig_ok:
+                se = _pro_syntax_error(code)
+                if se and chunk_ok:
+                    err_note = se
+                    continue
+            best = (head, code)
+            break
+        if best is None:
+            res["skipped"] += 1
+            fixed_parts.append(chunk.strip("\n"))
+        else:
+            if best[0]:
+                heads.append(best[0])
+            fixed_parts.append(best[1].strip("\n"))
+    if not any_model:
+        res["error"] = "model_failed"
+        return res
+    if res["skipped"] >= len(chunks):
+        res["error"] = "no_valid_fix"
+        return res
+    code = ("\n\n\n".join(fixed_parts) if len(chunks) > 1 else fixed_parts[0]).rstrip("\n") + "\n"
+    # ── راستی‌آزمایی نهایی روی کلِ فایل: هرگز فایلِ خراب تحویل نمی‌دهیم
+    se = _pro_syntax_error(code)
+    if se:
+        res["error"] = "syntax:" + se
+        return res
+    pro_write(wd, name, code)
+    t1 = _pro_run_tests(wd, name if name.endswith(".py") else "", run_main=False)
+    res.update(ran=bool(t1.get("ran")), rc=t1.get("rc"), vout=t1.get("out") or "")
+    heads_txt = "\n".join(h for h in heads if h).strip()
+    if res["skipped"]:
+        heads_txt += ("\n- %d بخش از فایل به‌خاطر حجم/خطای مدل بدون تغییر ماند." % res["skipped"])
+    res["head"] = heads_txt.strip()
+    # ── تحویلِ فایلِ اصلاح‌شده
+    fixed = code.encode("utf-8")
+    res["bytes"] = len(fixed)
+    caption = "🛠️ نسخهٔ اصلاح‌شدهٔ <code>%s</code>" % html.escape(name)
+    try:
+        sent = bot.send_document(st.msg.chat.id, io.BytesIO(fixed), visible_file_name=os.path.basename(name), caption=caption)
+    except Exception as e:
         sent = None
-        try:
-            sent = bot.send_document(st.msg.chat.id, io.BytesIO(fixed), name, caption=caption)
-        except Exception as e:
-            logger.warning(f"[PRO-FIX] send failed: {_err_cause(e)}")
-        summary = head or "(توضیحی برای اصلاحات به دست نیامد)"
-        # قبلاً اینجا همیشه «FIXED» برمی‌گشت، حتی وقتی send_document واقعاً شکست می‌خورد؛ مدلِ نهایی هم با اعتماد
-        # به همین متن می‌گفت «فایل رو فرستادم» و گاهی خودش یک «[فایل: X.py]» جعلی هم می‌نوشت — بدون اینکه هیچ
-        # فایلی واقعاً به کاربر رسیده باشد. حالا شکستِ ارسال صریح به مدل گفته می‌شود تا صادقانه جواب بدهد.
-        if sent is not None:
-            out = ["FILE %s (%d bytes) FIXED AND SENT" % (name, len(fixed)), summary]
+        logger.warning(f"[PRO-FIX] send failed: {_err_cause(e)}")
+    res["sent"] = sent is not None
+    res["ok"] = res["sent"]
+    return res
+
+
+def _agent_t_fix_code(st: "_AgentState", args: dict) -> str:
+    """«این فایل رو کامل بررسی کن، باگ‌ها رو درست کن و نسخهٔ اصلاح‌شده رو به‌صورت فایل بفرست».
+    (پوششِ متنیِ _pro_fix_core برای حلقهٔ عامل.)"""
+    try:
+        r = _pro_fix_core(st, args)
+        err = r.get("error") or ""
+        if err == "no_attachment":
+            return ("ERROR: no code file is attached to the user's message or the replied-to message. "
+                    "Tell the user briefly: attach the .py file.")
+        if err == "no_python":
+            return ("ERROR: no python file found in the attachment. Tell the user briefly: attach the .py file "
+                    "(or a zip that contains it).")
+        if err == "too_big":
+            return ("ERROR: the file is too large to fix automatically in one go. Tell the user honestly and ask them "
+                    "to send it in smaller parts (or one module at a time). Do not pretend you fixed anything.")
+        if err:
+            return ("ERROR: the fix failed (%s). Tell the user honestly that the review failed; "
+                    "do not pretend you fixed anything." % err[:120])
+        summary = r.get("head") or "(توضیحی برای اصلاحات به دست نیامد)"
+        if r.get("sent"):
+            out = ["FILE %s (%d bytes) FIXED AND SENT" % (r["name"], r["bytes"]), summary]
         else:
             out = [("FILE %s (%d bytes) FIX SUCCEEDED BUT THE UPLOAD TO TELEGRAM FAILED — no file actually reached "
-                     "the user. Tell them honestly that the fix is ready but sending it failed, ask them to try "
-                     "again in a moment, and never write a filename in brackets (like \"[file: %s]\") for a file "
-                     "that was not sent.") % (name, len(fixed), name), summary]
-        if t0.get("ran"):
-            out.append("VERIFY rc=%s" % t0.get("rc"))
-            if t0.get("out"):
-                out.append(t0["out"][:1500])
+                    "the user. Tell them honestly that the fix is ready but sending it failed, ask them to try "
+                    "again in a moment, and never write a filename in brackets (like \"[file: %s]\") for a file "
+                    "that was not sent.") % (r["name"], r["bytes"], r["name"]), summary]
+        if r.get("ran"):
+            out.append("VERIFY rc=%s" % r.get("rc"))
+            if r.get("vout"):
+                out.append(r["vout"][:1500])
         return "\n".join(out)
     except Exception as e:
         logger.warning(f"[PRO-FIX] failed: {_err_cause(e)}", exc_info=True)
         return "ERROR: fix_code failed (" + _err_cause(e)[:140] + ")."
+
+
+# ── مسیر قطعی: «فایل پایتون پیوست/ریپلای شده + درخواست بررسی/اصلاح» ⇒ مستقیم fix_code (بدون تصمیمِ مدل)
+# قبلاً این تصمیم فقط دست مدلِ عامل بود؛ وقتی مدل «answer» می‌زد، نویسندهٔ جواب خودش ادعا می‌کرد «اصلاح کردم، از اینجا بگیر»
+# بدونِ هیچ فایلی (و گارد هم فقط «فایلی ضمیمه نشد» می‌گذاشت).
+_FIXREQ_RE = re.compile(
+    r"باگ|اشکال|ایراد|رفع\s*(?:مشکل|خطا|ایراد|باگ)|اصلاح|درست\s*کن|درستش|فیکس|ریفکتور|\bfix\b|\bdebug|دیباگ|"
+    r"(?:کامل\s*)?بررسی\s*(?:کن|کامل|بکن)|کامل\s*بررسی|ادیت|ویرایش|تعمیر|\breview\b|\bbugs?\b|مشکل(?:ات|اش|شو)?\s*(?:رو|را)?\s*(?:پیدا|حل)",
+    re.I)
+_FIXREQ_SKIP_RE = re.compile(r"امنیت|آسیب[\s\u200c]*پذیر|نشت|security|audit|sbom|ترجمه|translate|توضیح\s*بده|چیکار\s*می[\s\u200c]*کنه", re.I)
+
+
+def _wants_code_fix_strict(question: str) -> bool:
+    q = str(question or "")
+    if not q.strip() or _FIXREQ_SKIP_RE.search(q):
+        return False
+    return bool(_FIXREQ_RE.search(q))
+
+
+def _agent_force_fix_code(msg, reply_msg, question, hist, wait_msg, uid, urls, lr_fut, has_img) -> bool:
+    """True = پیام کامل رسیدگی شد (فایل فرستاده یا خطای صادقانه)؛ False = این مسیر مربوط نبود."""
+    if not PRO_ENABLED:
+        return False
+    st = _AgentState(msg, reply_msg, question, hist, wait_msg, uid, urls, lr_fut, has_img)
+    mi = _pro_pick_attachment(st)
+    if mi is None:
+        return False
+    nm = str(mi.get("name") or "").lower()
+    if not nm.endswith((".py", ".zip")):
+        return False
+    if not _wants_code_fix_strict(question):
+        return False
+    try:
+        _wait_set(msg.chat.id, wait_msg, "🛠️ دارم فایل رو کامل بررسی می‌کنم و اصلاحش می‌کنم، چند لحظه صبر کن…")
+    except Exception:
+        pass
+    try:
+        r = _pro_fix_core(st, {})
+    except Exception as e:
+        logger.warning(f"[PRO-FIX] direct crashed: {_err_cause(e)}", exc_info=True)
+        r = {"error": "crash"}
+    err = r.get("error") or ""
+    logger.info(f"[PRO-FIX] مستقیم: name={r.get('name')!r} ok={r.get('ok')} sent={r.get('sent')} chunks={r.get('chunks')} "
+                f"skipped={r.get('skipped')} err={err[:80]!r}")
+    if err == "no_python":
+        txt = "توی فایل/زیپ هیچ فایل پایتونی پیدا نکردم؛ فایل .py رو بفرست."
+    elif err == "too_big":
+        txt = ("این فایل برای اصلاحِ یک‌جا خیلی بزرگه (بیشتر از %d بخش). یه بخشش یا یه ماژولش رو جدا بفرست تا دقیق اصلاحش کنم." % _FIX_MAX_CHUNKS)
+    elif err.startswith("syntax:"):
+        txt = "نسخهٔ اصلاح‌شده که مدل ساخت سینتکسش خراب بود، پس نفرستادمش تا فایلت خراب نشه. دوباره امتحان کن. (%s)" % err[7:90]
+    elif err:
+        txt = "این بار نتونستم فایل رو اصلاح کنم (%s). یه دقیقه دیگه دوباره امتحان کن؛ الکی نمی‌گم اصلاح شد." % err[:60]
+    elif not r.get("sent"):
+        txt = "اصلاح انجام شد ولی ارسال فایل به تلگرام شکست خورد. یه بار دیگه بگو تا دوباره بفرستم."
+    else:
+        head = html.escape((r.get("head") or "").strip(), quote=False)[:1300]
+        ver = ""
+        if r.get("ran"):
+            ver = "\n\n✅ تست/کامپایل بعد از اصلاح: موفق" if r.get("rc") == 0 else \
+                  "\n\n⚠️ تست‌ها بعد از اصلاح هنوز خطا می‌دهند؛ خروجی رو بررسی کن."
+        txt = "<b>مشکلاتی که پیدا و اصلاح کردم:</b>\n" + (head or "مورد مهمی پیدا نشد؛ کد تقریباً دست‌نخورده است.") + ver
+    _agent_t_finish(st, {"text": txt})
+    return True
 
 
 def _agent_t_code_workspace(st: "_AgentState", args: dict) -> str:
@@ -39287,7 +39477,7 @@ def _agent_t_analyze_data(st: "_AgentState", args: dict) -> str:
                     data = fh.read()
                 cap = f"📊 {os.path.basename(fname)}"
                 try:
-                    bot.send_document(st.msg.chat.id, io.BytesIO(data), "chart.png", caption=cap)
+                    bot.send_document(st.msg.chat.id, io.BytesIO(data), visible_file_name="chart.png", caption=cap)
                 except Exception:
                     pass
             except Exception:
@@ -39331,7 +39521,7 @@ def _agent_t_audit_code(st: "_AgentState", args: dict) -> str:
                            ("sbom.json", "📦 فهرست اجزای نرم‌افزار (SBOM)")):
                 with open(os.path.join(wd, fn), "rb") as fh:
                     try:
-                        bot.send_document(st.msg.chat.id, io.BytesIO(fh.read()), fn, caption=cap)
+                        bot.send_document(st.msg.chat.id, io.BytesIO(fh.read()), visible_file_name=fn, caption=cap)
                     except Exception:
                         pass
         except Exception:
@@ -42518,46 +42708,46 @@ def _agent_tool_table() -> dict:
             'Convert a POWERPOINT file (ppt, pptx, pps, odp) to a real PDF with all slides, layout and pictures, and SEND the PDF. '
             'The file is the one attached to the user message or the one the user replied to. Use it for "پاورپوینت رو pdf کن", '
             '"این pptx رو تبدیل کن به پی دی اف", "ppt to pdf". Do NOT use make_file for this: make_file would only write the text.')
-    if _SONGSEND_ON and _SONG_LOOKUP_ON:
-        if PRO_ENABLED:
-            t["fix_code"] = (_agent_t_fix_code, True,
-                '{"instruction": "<optional extra instructions from the user>"}  '
-                'REVIEW AND FIX an attached code file end to end, then SEND the corrected file back as a download. '
-                'It puts the attached file in the chat sandbox, runs it and its tests to see the REAL failures, asks the model '
-                'to fix the bugs without renaming things or dropping features, writes the fixed version, runs the tests again, '
-                'and sends the corrected file as a document. Use it whenever the user attaches code and asks for it to be '
-                'reviewed, debugged, fixed, cleaned up or delivered as a file ("این فایل رو کامل بررسی کن و درست کن"، '
-                '"باگ‌ها رو پیدا کن و نسخهٔ اصلاح‌شده رو بفرست"). Never answer such a request with only advice in the chat.')
-            t["code_workspace"] = (_agent_t_code_workspace, True,
-                '{"action": "setup|list|read|search", "path": "<file path for read>", "pattern": "<regex for search>", "glob": "<optional glob>", "max_bytes": 12000}  '
-                'A SANDBOXED CODE WORKSPACE for this chat: the attached/replied project files (zip is unpacked) are placed in a private '
-                'workspace. action=setup unpacks the attachments and lists the files; action=list lists them; action=read returns the '
-                'content of one file; action=search greps a regex across the workspace. Use it BEFORE running or editing code so you work '
-                'on the REAL files, and its output is the ground truth about what is in the project.')
-            t["run_code"] = (_agent_t_run_code, True,
-                '{"command": "<shell command, e.g. python3 script.py | pytest -q | node index.js>", "timeout": 45}  '
-                'RUN code or a command inside the chat sandbox (hard time limit, CPU/memory/file-size caps, no network, own working '
-                'directory). The workspace files are in the current directory. Use it to run tests, reproduce a bug, build the project, or '
-                'compute something. It returns the exit code, stdout and stderr. If a run times out, say so honestly.')
-            t["edit_code"] = (_agent_t_edit_code, True,
-                '{"action": "write|replace|diff", "path": "<file path>", "content": "<full new content for write>", "old": "<text to find for replace>", "new": "<replacement>", "diff": "<unified diff text>", "new_path": "<optional second file for diff>"}  '
-                'EDIT the files in the chat sandbox: action=write creates/overwrites a file, action=replace does a literal find/replace '
-                '(old -> new) and reports how many occurrences changed, action=diff shows the difference between two files (or applies a '
-                'unified diff). Use it after you have inspected the project, then run_code to verify the change.')
-            t["analyze_data"] = (_agent_t_analyze_data, True,
-                '{"file": "<csv/xlsx/tsv/json file in the workspace>", "question": "<the question the user asked>", "x": "<optional x column>", "y": "<optional y column>", "kind": "auto|line|bar", "title": "<optional chart title>"}  '
-                'ANALYSE a data file (csv/tsv/xlsx/json): it returns a structural profile (rows, columns, dtypes, nulls, uniques, min/max/'
-                'mean/sum, top values, correlations), automatic insights (trend, outliers, momentum, duplicates, missing data) and it draws '
-                'a chart and sends it to the chat. Use it for any spreadsheet question ("این فروش رو تحلیل کن", "کدوم ماه بهتر بود؟", '
-                '"بیشترین فروش کدوم محصوله؟"). For a specific computation, combine it with run_code (pandas is available).')
-            t["audit_code"] = (_agent_t_audit_code, True,
-                '{"target": "<optional path in the workspace>"}  '
-                'SECURITY AUDIT of the attached project or files: it scans for leaked secrets (AWS/GitHub/Slack/Telegram/Stripe keys, '
-                'private keys, high-entropy tokens), dangerous code patterns (eval/exec, pickle, unsafe yaml, shell=True, verify=False, '
-                'weak hashing), checks the dependencies against the live OSV vulnerability database, builds a CycloneDX software bill of '
-                'materials, and sends the risk report and the SBOM to the chat. Use it when the user asks for a security review, a leak '
-                'check, a dependency audit, or an SBOM.')
+    if PRO_ENABLED:
+        t["fix_code"] = (_agent_t_fix_code, True,
+            '{"instruction": "<optional extra instructions from the user>"}  '
+            'REVIEW AND FIX an attached code file end to end, then SEND the corrected file back as a download. '
+            'It puts the attached file in the chat sandbox, runs it and its tests to see the REAL failures, asks the model '
+            'to fix the bugs without renaming things or dropping features, writes the fixed version, runs the tests again, '
+            'and sends the corrected file as a document. Use it whenever the user attaches code and asks for it to be '
+            'reviewed, debugged, fixed, cleaned up or delivered as a file ("این فایل رو کامل بررسی کن و درست کن"، '
+            '"باگ‌ها رو پیدا کن و نسخهٔ اصلاح‌شده رو بفرست"). Never answer such a request with only advice in the chat.')
+        t["code_workspace"] = (_agent_t_code_workspace, True,
+            '{"action": "setup|list|read|search", "path": "<file path for read>", "pattern": "<regex for search>", "glob": "<optional glob>", "max_bytes": 12000}  '
+            'A SANDBOXED CODE WORKSPACE for this chat: the attached/replied project files (zip is unpacked) are placed in a private '
+            'workspace. action=setup unpacks the attachments and lists the files; action=list lists them; action=read returns the '
+            'content of one file; action=search greps a regex across the workspace. Use it BEFORE running or editing code so you work '
+            'on the REAL files, and its output is the ground truth about what is in the project.')
+        t["run_code"] = (_agent_t_run_code, True,
+            '{"command": "<shell command, e.g. python3 script.py | pytest -q | node index.js>", "timeout": 45}  '
+            'RUN code or a command inside the chat sandbox (hard time limit, CPU/memory/file-size caps, no network, own working '
+            'directory). The workspace files are in the current directory. Use it to run tests, reproduce a bug, build the project, or '
+            'compute something. It returns the exit code, stdout and stderr. If a run times out, say so honestly.')
+        t["edit_code"] = (_agent_t_edit_code, True,
+            '{"action": "write|replace|diff", "path": "<file path>", "content": "<full new content for write>", "old": "<text to find for replace>", "new": "<replacement>", "diff": "<unified diff text>", "new_path": "<optional second file for diff>"}  '
+            'EDIT the files in the chat sandbox: action=write creates/overwrites a file, action=replace does a literal find/replace '
+            '(old -> new) and reports how many occurrences changed, action=diff shows the difference between two files (or applies a '
+            'unified diff). Use it after you have inspected the project, then run_code to verify the change.')
+        t["analyze_data"] = (_agent_t_analyze_data, True,
+            '{"file": "<csv/xlsx/tsv/json file in the workspace>", "question": "<the question the user asked>", "x": "<optional x column>", "y": "<optional y column>", "kind": "auto|line|bar", "title": "<optional chart title>"}  '
+            'ANALYSE a data file (csv/tsv/xlsx/json): it returns a structural profile (rows, columns, dtypes, nulls, uniques, min/max/'
+            'mean/sum, top values, correlations), automatic insights (trend, outliers, momentum, duplicates, missing data) and it draws '
+            'a chart and sends it to the chat. Use it for any spreadsheet question ("این فروش رو تحلیل کن", "کدوم ماه بهتر بود؟", '
+            '"بیشترین فروش کدوم محصوله؟"). For a specific computation, combine it with run_code (pandas is available).')
+        t["audit_code"] = (_agent_t_audit_code, True,
+            '{"target": "<optional path in the workspace>"}  '
+            'SECURITY AUDIT of the attached project or files: it scans for leaked secrets (AWS/GitHub/Slack/Telegram/Stripe keys, '
+            'private keys, high-entropy tokens), dangerous code patterns (eval/exec, pickle, unsafe yaml, shell=True, verify=False, '
+            'weak hashing), checks the dependencies against the live OSV vulnerability database, builds a CycloneDX software bill of '
+            'materials, and sends the risk report and the SBOM to the chat. Use it when the user asks for a security review, a leak '
+            'check, a dependency audit, or an SBOM.')
 
+    if _SONGSEND_ON and _SONG_LOOKUP_ON:
         t["send_song"] = (_agent_t_send_song, True,
             '{"lyric": "<exact lyric line, only if the song name is not known>", "title": "<song title, only if known>", "artist": "<singer, only if known>", '
             '"pick": false, "preview": false, "mood": "<only with pick=true: the mood / occasion in a few words, e.g. heartfelt comforting, user feels down>"}  '
@@ -43096,6 +43286,13 @@ def handle_group_ai(msg: types.Message):
                     return
             except Exception as e:
                 logger.warning(f"[AGENT] force make_image failed: {_err_cause(e)}")
+        # بررسی/اصلاحِ فایلِ پایتونِ پیوست: مسیرِ قطعی، بدون تصمیمِ مدل (مدل گاهی فقط ادعا می‌کرد «اصلاح کردم»)
+        if not (use_voice or read_text or ocr_mode):
+            try:
+                if _agent_force_fix_code(msg, reply_msg, question, hist, wait_msg, uid, _lr_urls, _lr_fut, has_img):
+                    return
+            except Exception as e:
+                logger.warning(f"[PRO-FIX] direct route failed: {_err_cause(e)}", exc_info=True)
         _agent_done, _agent_imgs = False, []
         _cap_q = (not (use_voice or read_text or ocr_mode or has_img or _own_img)) and _is_capability_question(question)
         if _cap_q:
