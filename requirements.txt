@@ -14,6 +14,7 @@ requests
 cachetools                # TTLCache
 matplotlib                # نمودار قیمت
 numpy
+pandas                   # تحلیلِ داده (اکسل/سی‌وی‌ای) در ابزارهای حرفه‌ای
 Pillow                    # PIL
 
 # ---------- سرعت / مانیتور ----------
