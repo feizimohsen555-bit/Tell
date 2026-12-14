@@ -11974,18 +11974,6 @@ def _gp_view_main(chat, owner):
     lines = ["⚙️ <b>پنل مدیریت گروه</b>"]
     if title:
         lines.append(f"🏘 {title}")
-    lines += ["",
-              "همهٔ تنظیمات این گروه از همین‌جاست؛ پنل فقط برای خودت کار می‌کنه.",
-              "",
-              "🧰 <b>مدیریت گروه</b> 👈 امکانات ربات، قفل‌ها، گاردها، کاربران، خوشامد",
-              "🛡 <b>امنیت فایل‌ها</b> 👈 جلوی فایل‌های خطرناک رو می‌گیره",
-              "📊 <b>وضعیت</b> 👈 خلاصهٔ حالِ ربات تو گروه"]
-    if _HAS_NEWS:
-        lines.append("📰 <b>روزنامه</b> 👈 پوستر شبانهٔ گروه")
-    lines += ["📖 <b>راهنما</b> 👈 آموزشِ همه‌چیز با مثال",
-              "",
-              "<blockquote>✅ روشن · ⛔️ خاموش؛ روی هر دکمه بزنی عوض می‌شه\n"
-              f"بعد از {mins} دقیقه بیکاری پنل خودش بسته می‌شه</blockquote>"]
     text = "\n".join(lines)
     kb = InlineKeyboardMarkup()
     kb.row(_gp_btn("🧰 مدیریت گروه", owner, "g"),
@@ -12008,18 +11996,11 @@ def _gp_view_enf(chat, owner, note: str = ""):
     lines = [
         "🛡 <b>امنیت فایل‌ها</b>",
         "",
-        "فایلِ پرخطر که بیاد، پیامش پاک می‌شه، فرستنده میوت می‌شه و برای ادمین‌ها هشدار میاد.",
-        "",
-        "<b>چطور استفاده کنم؟</b>",
-        "✅ روشن · ⛔️ خاموش — دکمهٔ پایین رو بزن تا عوض بشه",
-        "",
         f"وضعیت: {'✅ روشن' if on else '⛔️ خاموش'}" + ("" if _ENF_ENABLED else " (برای کلِ ربات خاموشه؛ ENFORCE=0)"),
         f"📊 آستانهٔ ریسک: <b>{_gp_fa(_ENF_MIN_SCORE)}</b> از ۱۰۰",
         f"⏱ مدت میوت: {_enf_dur_text(_ENF_MUTE_SECONDS)}"
         + (" ← ۲۴ ساعت ← ۷ روز (تخلفِ دوم و سوم)" if _ENF_ESCALATE else ""),
         f"📈 اقدام‌های {_gp_fa(_ENF_STRIKE_DAYS)} روزِ اخیر: <b>{_gp_fa(int(n or 0))}</b>",
-        "",
-        "<blockquote>اگه اشتباهاً کسی میوت شد، ادمین با دکمهٔ زیرِ هشدار آزادش می‌کنه</blockquote>",
     ]
     if note:
         lines += ["", note]
@@ -12034,15 +12015,7 @@ def _gp_view_enf(chat, owner, note: str = ""):
 
 def _gp_view_news(owner, note: str = "", chat_id=None):
     _st = _gp_news_status(chat_id) if chat_id is not None else None
-    lines = ["📰 <b>روزنامهٔ شبانه</b>",
-             "",
-             "هر شب یه پوستر روزنامهٔ دههٔ شصتی از اتفاقاتِ ۲۴ ساعتِ گروه ساخته می‌شه و تو گروه فرستاده می‌شه.",
-             "",
-             "<b>چطور استفاده کنم؟</b>",
-             "✅ روشن · ⛔️ خاموش — دکمهٔ روزنامه رو بزن تا عوض بشه",
-             "🕘 <b>ساعت</b> 👈 ساعتِ انتشار رو انتخاب کن"]
-    if owner == ADMIN_ID:
-        lines.append("🗞 <b>همین الان بساز</b> 👈 همین حالا یه نسخه می‌سازه")
+    lines = ["📰 <b>روزنامهٔ شبانه</b>"]
     if _st and _st.get("global_off"):
         lines += ["", "<blockquote>روزنامه الان برای کلِ ربات خاموشه</blockquote>"]
     if note:
@@ -12224,8 +12197,9 @@ def handle_group_panel_cb(call):
             view = _gp_view_main(chat, owner)
         elif act == "cx":
             toast = "🚫 انصراف داده شد"
-            view = _gp_wait_prev_view((_prev_wait or {}).get("field"), chat, owner,
-                                      "🚫 انصراف دادی؛ چیزی تغییر نکرد.")
+            view = _gp_note_top(_gp_wait_prev_view((_prev_wait or {}).get("field"), chat, owner,
+                                                   "🚫 انصراف دادی؛ چیزی تغییر نکرد."),
+                                "🚫 انصراف دادی؛ چیزی تغییر نکرد.")
         elif act == "g":
             view = _gp_view_manage(chat, owner)
         elif act == "t":
@@ -12250,7 +12224,7 @@ def handle_group_panel_cb(call):
             view = _gp_view_manage(chat, owner)
         elif act == "wt":
             _GP_WAIT[(cid, uid)] = {"field": "welcome_text", "mid": mid, "ts": time.time()}
-            view = _gp_wait_wrap(_gp_view_welcome_text(chat, owner, "✍️ منتظرِ متنِ جدیدم."), owner)
+            view = _gp_wait_prompt("welcome_text", chat, owner)
         elif act == "wtr":
             _gp_cfg_set(cid, "welcome_text", "")
             view = _gp_view_welcome_text(chat, owner, "🗑 متن به پیش‌فرضِ ربات برگشت.")
@@ -12285,7 +12259,7 @@ def handle_group_panel_cb(call):
                     view = _gr_view_guards(chat, owner)
                 elif key in _GR_GUARD_FIELDS:
                     _GP_WAIT[(cid, uid)] = {"field": "guard_" + key, "mid": mid, "ts": time.time()}
-                    view = _gp_wait_wrap(_gr_view_guards(chat, owner, _GR_GUARD_HELP.get(key, "مقدار را بفرست.")), owner)
+                    view = _gp_wait_prompt("guard_" + key, chat, owner)
                 else:
                     view = _gr_view_guards(chat, owner)
             else:
@@ -12304,10 +12278,7 @@ def handle_group_panel_cb(call):
         elif act in ("gww", "gwr", "gwa"):
             _fld = {"gww": "welcome_text", "gwr": "rules_text", "gwa": "auto_reply"}[act]
             _GP_WAIT[(cid, uid)] = {"field": _fld, "mid": mid, "ts": time.time()}
-            _hint = {"gww": "✍️ متنِ خوشامد رو بنویس.",
-                     "gwr": "✍️ متنِ قوانین رو بنویس.",
-                     "gwa": "✍️ قالب: «کلمه | پاسخ»"}[act]
-            view = _gp_wait_wrap(_gr_view_welcome(chat, owner, _hint), owner)
+            view = _gp_wait_prompt(_fld, chat, owner)
         elif act == "gu":
             view = _gr_view_users(chat, owner)
         elif act == "gur":
@@ -12438,23 +12409,6 @@ def _gp_view_manage(chat, owner, note: str = ""):
     lines = ["🧰 <b>مدیریت گروه</b>"]
     if title:
         lines.append(f"🏘 {title}")
-    lines += ["",
-              "امکاناتِ ربات رو برای همین گروه روشن یا خاموش کن؛ پایین‌تر هم بخش‌های مدیریتی هست.",
-              "",
-              "<b>چطور استفاده کنم؟</b>",
-              "روی هر دکمهٔ بالایی بزن تا عوض بشه (✅ روشن · ⛔️ خاموش)",
-              "",
-              "<b>بخش‌های پایین</b>",
-              "🔒 <b>قفل‌ها</b> 👈 پاک‌شدنِ خودکارِ عکس، لینک، ویدیو و …",
-              "🚪 <b>گاردها</b> 👈 ضد رگبار، قفل شب، احراز هویت و …",
-              "👥 <b>کاربران</b> 👈 فهرستِ بن، سکوت، ویژه، فیلتر و اخطار",
-              "💬 <b>خوشامد و قوانین</b> 👈 پیامِ عضو جدید، قوانین، پاسخ خودکار",
-              "🚫 <b>ضد اسپم</b> 👈 هر بار بزنی حالتِ بعدی میاد: عادی ← سخت‌گیر ← خاموش",
-              "📈 <b>آمار</b> 👈 تعدادِ پیام‌ها و پرحرف‌ترین‌ها",
-              "🏷 <b>تگ همه</b> 👈 منشنِ مدیرها یا همهٔ اعضا",
-              "🧹 <b>پاک‌کردن حافظه</b> 👈 حافظهٔ گفتگوی ربات پاک می‌شه (پیام‌های گروه سر جاشونن)",
-              "",
-              "<blockquote>تنظیم‌ها فقط روی همین گروه اثر دارن</blockquote>"]
     kb = InlineKeyboardMarkup()
 
     row = []
@@ -12483,7 +12437,7 @@ def _gp_view_manage(chat, owner, note: str = ""):
 def _gp_view_status(chat, owner, note: str = ""):
     """کارتِ وضعیتِ گروه: خلاصهٔ کوتاه."""
     cid = chat.id
-    lines = ["📊 <b>وضعیتِ گروه</b>", "", "خلاصهٔ سریع از حالِ ربات تو این گروه.", ""]
+    lines = ["📊 <b>وضعیتِ گروه</b>", ""]
     title = html.escape((getattr(chat, "title", None) or "")[:60])
     if title:
         lines.append(f"🏘 {title}")
@@ -12522,7 +12476,6 @@ def _gp_view_status(chat, owner, note: str = ""):
     except Exception:
         pass
     lines.append(f"🚫 ضد اسپم: {_GP_SPAM_TEXT.get(_gp_spam_mode(cid), '✅ عادی')}")
-    lines += ["", "<blockquote>برای کار کردنِ قفل‌ها، سکوت و بن، ربات باید ادمین باشه و دسترسی‌های لازم رو داشته باشه</blockquote>"]
     if note:
         lines += ["", note]
     kb = InlineKeyboardMarkup()
@@ -12534,8 +12487,7 @@ def _gp_view_welcome_text(chat, owner, note: str = ""):
     """ویرایشِ متنِ خوش‌آمدِ همین گروه."""
     cid = chat.id
     cur = _gp_cfg_get(cid, "welcome_text", "") or ""
-    lines = ["✎ <b>متنِ خوش‌آمدِ این گروه</b>", "",
-             "این متن وقتی ربات تو این گروه ادمین می‌شه فرستاده می‌شه.", ""]
+    lines = ["✎ <b>متنِ خوش‌آمدِ این گروه</b>", ""]
     if cur:
         lines += ["<b>متنِ فعلی:</b>", html.escape(cur[:900])]
     else:
@@ -12579,15 +12531,52 @@ def _gp_wait_field(m):
     return rec.get("field")
 
 
-def _gp_wait_wrap(view, owner):
-    """صفحهٔ «منتظر متن»: راهنمای ریپلای + دکمهٔ «🚫 انصراف»."""
+_GP_WAIT_TITLES = {
+    "welcome_text": "متنِ خوشامد", "rules_text": "قوانینِ گروه", "auto_reply": "پاسخِ خودکار",
+    "guard_night": "قفلِ شب", "guard_flood": "ضد رگبار", "guard_warnmax": "سقفِ اخطار", "guard_require": "کانالِ اجباری",
+}
+
+
+def _gp_note_top(view, note):
+    """پیامِ نتیجه («✅ ثبت شد» و ...) بالای صفحه بیاید، نه پایین."""
     text, kb = view
-    text = text + "\n\n↩️ <b>روی همین پیام ریپلای کن</b> و متنت رو بفرست؛ پیامِ بدون ریپلای ثبت نمی‌شه.\nمنصرف شدی؟ «🚫 انصراف» رو بزن."
-    try:
-        kb.keyboard.insert(0, [_gp_btn("🚫 انصراف", owner, "cx")])
-    except Exception:
-        kb.row(_gp_btn("🚫 انصراف", owner, "cx"))
-    return text, kb
+    if not note:
+        return view
+    tail = "\n\n" + note
+    if text.endswith(tail):
+        text = text[:-len(tail)]
+    return (note + "\n\n" + text, kb)
+
+
+def _gp_wait_prompt(field, chat, owner, note: str = ""):
+    """صفحهٔ «منتظر متن»: همهٔ دکمه‌های دیگر بسته می‌شوند؛ فقط راهنمای ریپلای و دکمهٔ «🚫 انصراف»."""
+    cid = chat.id
+    title = _GP_WAIT_TITLES.get(field, "مقدار")
+    lines = []
+    if note:
+        lines += [note, ""]
+    lines += [f"✍️ <b>{title}</b>", ""]
+    if field == "welcome_text":
+        lines += ["برای اسمِ عضو بنویس <code>{name}</code> · تا ۹۰۰ حرف", ""]
+        cur = _gp_cfg_get(cid, "welcome_text", "") or ""
+    elif field == "rules_text":
+        lines += ["تا ۹۰۰ حرف", ""]
+        try:
+            cur = _gr_rules_text(cid) or ""
+        except Exception:
+            cur = ""
+    elif field == "auto_reply":
+        lines += ["قالب: «کلمه | پاسخ» · حذف: «کلمه |»", ""]
+        cur = ""
+    else:
+        lines += [_GR_GUARD_HELP.get(field[6:], "مقدار را بنویس."), ""]
+        cur = ""
+    if cur:
+        lines += ["<b>الان:</b>", "<blockquote expandable>" + html.escape(str(cur)[:400]) + "</blockquote>", ""]
+    lines += ["↩️ متنت رو <b>با ریپلای روی همین پیام</b> بفرست."]
+    kb = InlineKeyboardMarkup()
+    kb.row(_gp_btn("🚫 انصراف", owner, "cx"))
+    return "\n".join(lines), kb
 
 
 def _gp_wait_prev_view(field, chat, owner, note):
@@ -12673,7 +12662,7 @@ def handle_gp_wait_text(msg: types.Message):
             if _s2.isdigit() and int(_s2) >= 1:
                 _v = int(_s2)
                 _gp_cfg_set(msg.chat.id, "warn_max", str(_v))
-                note = f"⚠️ سقفِ اخطار روی <b>{_v}</b> تنظیم شد."
+                note = f"✅ سقفِ اخطار روی <b>{_v}</b> تنظیم شد."
             else:
                 note = "⚠️ یک عددِ ۱ یا بیشتر بنویس (مثلاً ۳)."
         elif _gk == "require":
@@ -12698,6 +12687,12 @@ def handle_gp_wait_text(msg: types.Message):
     else:
         note = "❌ چیزی برای تغییر نبود."
         view = _gr_view_welcome(msg.chat, owner, note)
+    _err_input = bool(note) and note.startswith("⚠️") and not cancelled and bool(field) and field in _GP_WAIT_TITLES
+    if _err_input:        # ورودیِ نامعتبر: همان صفحهٔ «منتظر متن» با پیامِ خطا بالایش باز می‌ماند
+        _GP_WAIT[k] = {"field": field, "mid": mid, "ts": time.time()}
+        view = _gp_wait_prompt(field, msg.chat, owner, note)
+    elif note:
+        view = _gp_note_top(view, note)
     try:
         if mid and _gp_edit(msg.chat.id, mid, *view):
             _gp_touch(msg.chat.id, mid)
@@ -13933,15 +13928,7 @@ def handle_group_admin_cmd(msg: types.Message):
 def _gr_view_locks(chat, owner, note: str = ""):
     cid = chat.id
     on = _gr_locks_on(cid)
-    lines = ["🔒 <b>قفل‌های گروه</b>", "",
-             "هر چیزی که تو گروه نمی‌خوای رو قفل کن؛ پیامش خودکار پاک می‌شه.", "",
-             "<b>چطور استفاده کنم؟</b>",
-             "روی هر قفل بزن تا عوض بشه (✅ روشن · ⛔️ خاموش)",
-             "«🔓 باز کردنِ همه» همهٔ قفل‌ها رو یه‌جا خاموش می‌کنه", "",
-             f"📊 الان <b>{_gp_fa(len(on))}</b> قفل روشنه", "",
-             "<blockquote>ادمین‌ها و کاربران ویژه از قفل‌ها معاف‌ان\n"
-             "اگه «سخت‌گیرانه» (تو گاردها) روشن باشه، ناقضِ قفل یه ساعت هم سکوت می‌شه\n"
-             "ربات باید دسترسیِ «حذف پیام» داشته باشه</blockquote>"]
+    lines = [f"🔒 <b>قفل‌های گروه</b> · {_gp_fa(len(on))} روشن"]
     kb = InlineKeyboardMarkup()
     row = []
     for k, n, _f in _GR_LOCKS:
@@ -13972,20 +13959,7 @@ def _gr_view_guards(chat, owner, note: str = ""):
     night_on = bool(night_f and night_t and night_f != night_t)
     req = _gr_require_channel(cid)
     req_raw = (_gp_cfg_get(cid, "require_channel", "") or "").strip()
-    lines = ["🚪 <b>گاردهای گروه</b>", "",
-             "محافظ‌های خودکار؛ یه بار تنظیمشون کن و دیگه کاری نداری.", "",
-             "<b>چطور استفاده کنم؟</b>",
-             "✅ روشن · ⛔️ خاموش — دکمه‌ای که فقط ✅/⛔️ داره با زدن عوض می‌شه",
-             "دکمه‌ای که مقدار داره (عدد، ساعت، کانال) رو بزنی، مقدارِ جدید رو با ریپلای روی همین پیام می‌فرستی", "",
-             "🛠 <b>سخت‌گیرانه</b> 👈 ناقضِ قفل، یه ساعت هم سکوت می‌شه",
-             "🤖 <b>قفل ربات</b> 👈 رباتِ اضافه‌شده بن می‌شه",
-             "🔐 <b>احراز هویت</b> 👈 عضو جدید تا تأیید ساکته",
-             "🌊 <b>ضد رگبار</b> 👈 رسیدن به این تعداد پیام تو چند ثانیه ⇒ پیامِ اضافه پاک می‌شه (۰ = خاموش)",
-             "⚠️ <b>اخطار</b> 👈 وقتی اخطارها به این عدد برسه ⇒ سکوت",
-             "🌙 <b>قفل شب</b> 👈 گروه شب بسته و صبح باز می‌شه (مثلاً «23 7»؛ «0» = خاموش)",
-             "🔗 <b>کانال</b> 👈 عضو اون کانال نباشی، پیامت پاک می‌شه (مثلاً «@mychannel»؛ «0» = برداشتن)", "",
-             "<blockquote>برای کانال اجباری، ربات باید تو اون کانال ادمین باشه\n"
-             "مقدار رو که ریپلای کردی همون‌جا ثبت می‌شه؛ با دکمهٔ «🚫 انصراف» منصرف می‌شی</blockquote>"]
+    lines = ["🚪 <b>گاردهای گروه</b>"]
     if req_raw and not req:
         lines += ["", "⚠️ کانالِ ذخیره‌شده معتبر نبود (فقط @یوزرنیم یا لینکِ t.me قبوله)؛ دوباره تنظیمش کن."]
     kb = InlineKeyboardMarkup()
@@ -14013,18 +13987,7 @@ def _gr_view_welcome(chat, owner, note: str = ""):
     rules = _gr_rules_text(cid)
     reps = _gr_auto_replies(cid)
     lines = ["💬 <b>خوشامد و قوانین</b>", "",
-             "به عضو جدید خوشامد بگو، قوانین رو ثبت کن و برای کلمه‌ها جوابِ آماده بذار.", "",
-             "<b>چطور استفاده کنم؟</b>",
-             "✅/⛔️ رو بزن تا عوض بشه",
-             "دکمه‌های ✎ رو که بزنی، متنِ جدید رو با ریپلای روی همین پیام می‌فرستی", "",
-             "👋 <b>خوشامد</b> 👈 به عضو جدید پیام می‌ده",
-             "🏷 <b>تگِ زنده</b> 👈 اسمِ عضو تو خوشامد منشن می‌شه",
-             "🧹 <b>حذف پیام ورود</b> 👈 پیامِ سرویسیِ «عضو جدید» پاک می‌شه",
-             "✎ <b>متنِ خوشامد</b> 👈 تا ۹۰۰ حرف؛ برای اسمِ عضو بنویس <code>{name}</code>",
-             "✎ <b>قوانین</b> 👈 هر کی تو گروه بنویسه «قوانین»، می‌بینه",
-             "✎ <b>پاسخ خودکار</b> 👈 قالب «کلمه | پاسخ»؛ حذف: «کلمه |»", "",
-             f"📜 قوانین: {'ثبت شده' if rules else 'ثبت نشده'} · 🤖 پاسخ خودکار: {_gp_fa(len(reps))}", "",
-             "<blockquote>با دکمهٔ «🚫 انصراف» از فرستادنِ متن منصرف می‌شی</blockquote>"]
+             f"📜 قوانین: {'ثبت شده' if rules else 'ثبت نشده'} · 🤖 پاسخ خودکار: {_gp_fa(len(reps))}"]
     kb = InlineKeyboardMarkup()
     kb.row(_gp_btn(f"{mk(won)} خوشامد", owner, "gw", "welcome_on"),
            _gp_btn(f"{mk(wtag)} تگِ زنده", owner, "gw", "welcome_tag"))
@@ -14041,13 +14004,7 @@ def _gr_view_users(chat, owner, note: str = ""):
     cid = chat.id
     lists = [("ban", "🚫 بن"), ("mute", "🔇 سکوت"), ("vip", "⭐ ویژه"),
              ("filter", "🧹 فیلتر"), ("warn", "⚠️ اخطار")]
-    lines = ["👥 <b>کاربران و لیست‌ها</b>", "",
-             "بن‌شده‌ها، ساکت‌ها، کاربرای ویژه، فیلترها و اخطارها همه اینجاست.", "",
-             "<b>چطور استفاده کنم؟</b>",
-             "هر مورد رو با دکمهٔ 🗑 کنارش از فهرست برمی‌داری",
-             "برای اضافه‌کردن، تو گروه بنویس",
-             "<code>بن @user</code> · <code>سکوت @user 1h</code> · <code>اخطار @user</code> · <code>ویژه @user</code> · <code>فیلتر کلمه</code>",
-             ""]
+    lines = ["👥 <b>کاربران و لیست‌ها</b>", ""]
     kb = InlineKeyboardMarkup()
     for kind, label in lists:
         items = _gr_list_get(cid, kind)
@@ -14059,8 +14016,6 @@ def _gr_view_users(chat, owner, note: str = ""):
             while item and len(item.encode("utf-8")) > budget:
                 item = item[:-1]
             kb.row(_gp_btn(f"🗑 {label.split()[0]} {raw[:20]}", owner, "gur", kind, item))
-    lines += ["", "<blockquote>از هر فهرست تا ۸ مورد اینجا میاد؛ بقیه رو با دستور مدیریت کن\n"
-                  "برای سکوت و بن، ربات باید دسترسیِ «محدودکردن اعضا» و «بن‌کردن» داشته باشه</blockquote>"]
     if note:
         lines += ["", note]
     kb.row(*_gp_footer(owner))
@@ -14069,8 +14024,7 @@ def _gr_view_users(chat, owner, note: str = ""):
 
 def _gr_view_stats(chat, owner, note: str = ""):
     cid = chat.id
-    text = _gr_stats(cid) + ("\n\n<blockquote>اعداد از پیام‌هایی میاد که ربات تو گروه ثبت کرده\n"
-                             "با «🧹 پاک‌کردن حافظه» صفر می‌شه</blockquote>")
+    text = _gr_stats(cid)
     kb = InlineKeyboardMarkup()
     kb.row(*_gp_footer(owner))
     if note:
@@ -49587,6 +49541,73 @@ def _agent_tool_table() -> dict:
     return t
 
 
+# ---------------------------------------------------------------------------
+# مسیر قطعیِ دستورهای کوتاهِ مدیریتی (پین، آنپین، حذف، سکوت، بن، ...) — بدون تصمیمِ مدل.
+# قبلاً این دستورها به عامل (LLM) سپرده می‌شد؛ مدل گاهی ابزار را صدا نمی‌زد، «پین» را با پینترست قاطی می‌کرد
+# یا الکی می‌گفت «دسترسی ندارم». این‌جا فقط جمله‌های کوتاه و بی‌ابهام (و بیشترشان فقط با ریپلای) گرفته می‌شوند؛
+# بررسیِ ادمین‌بودن و اجازه‌ها همچنان داخلِ خودِ ابزار (_agent_t_group_admin) انجام می‌شود.
+# ---------------------------------------------------------------------------
+_GAF_FILL = {"لطفا", "لطفاً", "جان", "جون", "عزیز", "دیگه", "ی", "یه", "بی‌زحمت", "بیزحمت"}
+_GAF_PREFIX = {"اینو", "این", "همینو", "همین", "اینم", "پیامو", "پیام", "رو", "را", "پیامش", "پیامشو", "اون", "اونو"}
+_GAF_RULES = (
+    ("pin_loud", r"(?:با\s*(?:اعلان|نوتیف|صدا)\s*)?پین(?:ش|شو|ـش)?\s*(?:کن|کنش|کنید|بکن|بکنش|بزن|بزنش)?\s*(?:با\s*)?(?:اعلان|نوتیف|صدا)", True),
+    ("pin_loud", r"با\s*(?:اعلان|نوتیف|صدا)\s*پین(?:ش|شو)?\s*(?:کن|کنش|کنید|بکن|بکنش)?", True),
+    ("unpin_all", r"(?:آنپین|انپین|آن\s*پین|ان\s*پین)\s*همه(?:\s*(?:رو|ی\s*پیام‌?ها))?(?:\s*کن)?", False),
+    ("unpin", r"(?:آنپین|انپین|آن\s*پین|ان\s*پین)(?:ش|شو)?(?:\s*(?:کن|کنش|بکن))?", False),
+    ("unpin", r"پین(?:و|ش|شو)?\s*(?:رو\s*)?(?:بردار|وردار|بردارش|بردارید|حذف\s*کن|بردار\s*دیگه)", False),
+    ("pin", r"پین(?:ش|شو|ـش)?\s*(?:کن|کنش|کنید|بکن|بکنش|بزن|بزنش|کنی|کنم)?", True),
+    ("pin", r"(?:بچسبون|بچسبونش|بچسبونید)(?:\s*(?:بالا|بالای\s*گروه))?", True),
+    ("delete", r"(?:پاکش|حذفش|دیلیتش|پاک\s*کن\s*اینو|حذف\s*کن\s*اینو|اینو\s*پاک\s*کن|اینو\s*حذف\s*کن)(?:\s*(?:کن|بکن))?", True),
+    ("mute", r"(?:ساکتش|خفش|سکوتش|میوتش|خفه‌?ش|ساکت\s*کن\s*اینو)(?:\s*(?:کن|بکن))?", True),
+    ("unmute", r"(?:بازش|آزادش|رفع\s*سکوتش|آنمیوتش|انمیوتش)(?:\s*(?:کن|بکن))?", True),
+    ("ban", r"(?:بنش|بن\s*کنش|بن\s*کن\s*اینو|بن\s*کن)(?:\s*(?:کن|بکن))?", True),
+    ("unban", r"(?:آنبنش|انبنش|رفع\s*بنش|آن\s*بنش|ان\s*بنش)(?:\s*(?:کن|بکن))?", True),
+    ("kick", r"(?:اخراجش|پرتش|کیکش|ریموش)(?:\s*(?:کن|بکن))?(?:\s*بیرون)?", True),
+)
+
+
+def _gaf_detect(question: str, has_reply: bool):
+    """→ نام اکشنِ group_admin، یا None اگر جمله یکی از دستورهای کوتاهِ بی‌ابهام نبود."""
+    t = _ga_norm(str(question or ""))
+    t = re.sub(r"[\s،,:;!؟?.…~\-–—]+", " ", t).strip()
+    t = re.sub(r"[\U0001F000-\U0001FAFF\u2600-\u27BF\uFE0F]+", " ", t).strip()
+    if not t or len(t.split()) > 6:
+        return None
+    toks = [w for w in t.split() if w not in _GAF_FILL]
+    # پیشوندهای «اینو/همینو/پیامو» از اول جمله برداشته می‌شوند؛ «پین» تنهایی پینترست نیست چون فقط با ریپلای می‌پذیریم
+    while len(toks) > 1 and toks[0] in _GAF_PREFIX:
+        toks = toks[1:]
+    t2 = " ".join(toks)
+    for act, pat, need_reply in _GAF_RULES:
+        if re.fullmatch(pat, t2):
+            if need_reply and not has_reply:
+                return None
+            return act
+    return None
+
+
+def _agent_force_group_admin(msg, reply_msg, question, hist, wait_msg, uid, urls, lr_fut, has_img) -> bool:
+    """True = دستور مستقیم اجرا شد (نتیجه فرستاده شد)؛ False = مربوط نبود و عامل ادامه می‌دهد."""
+    if not _GA_ON:
+        return False
+    if getattr(getattr(msg, "chat", None), "type", "") not in ("group", "supergroup"):
+        return False
+    act = _gaf_detect(question, reply_msg is not None)
+    if not act:
+        return False
+    st = _AgentState(msg, reply_msg, question, hist, wait_msg, uid, urls, lr_fut, has_img)
+    args = {"action": act}
+    if act in ("mute", "unmute", "ban", "unban", "kick"):
+        args["who"] = "reply"
+    try:
+        _agent_t_group_admin(st, args)
+    except Exception as e:
+        logger.warning(f"[GROUPADM-FORCE] خطا act={act}: {_err_cause(e)}", exc_info=True)
+        return False
+    logger.info(f"[GROUPADM-FORCE] مسیر قطعی chat={msg.chat.id} act={act} handled={getattr(st, 'handled', None)}")
+    return bool(getattr(st, "handled", False))
+
+
 _AGENT_PROMPT_HEAD = """You are the brain of «نخود» (Nokhod), a Persian-speaking assistant living in a Telegram group chat. Here you do NOT write the chat reply yourself; you decide what to DO, step by step, like a capable human assistant who has a browser, eyes and a Pinterest account.
 
 Every turn output exactly ONE raw JSON object and nothing else (no markdown): {"thought": "<max 25 words>", "action": "<tool name>", "args": {...}, "react": "<optional: ONE emoji, see 8l>"}
@@ -50142,6 +50163,13 @@ def handle_group_ai(msg: types.Message):
                     return
             except Exception as e:
                 logger.warning(f"[AGENT] force make_image failed: {_err_cause(e)}")
+        # دستورهای کوتاهِ مدیریتی (پین/آنپین/حذف/سکوت/بن/...) با ریپلای: مسیرِ قطعی، بدون مدل و بدون خطای «پین = پینترست»
+        if not (use_voice or read_text or ocr_mode or has_img or _own_img) and not _lr_urls:
+            try:
+                if _agent_force_group_admin(msg, reply_msg, question, hist, wait_msg, uid, _lr_urls, _lr_fut, has_img):
+                    return
+            except Exception as e:
+                logger.warning(f"[GROUPADM-FORCE] مسیر قطعی ناموفق: {_err_cause(e)}")
         # بررسی/اصلاحِ فایلِ پایتونِ پیوست: مسیرِ قطعی، بدون تصمیمِ مدل (مدل گاهی فقط ادعا می‌کرد «اصلاح کردم»)
         if not (use_voice or read_text or ocr_mode):
             try:
