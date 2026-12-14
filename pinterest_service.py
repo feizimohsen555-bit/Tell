@@ -73,11 +73,23 @@ def _new_session() -> requests.Session:
         "User-Agent": _UA,
         "Accept-Language": "en-US,en;q=0.9",
     })
+    # Keep-Alive: جستجوی API چند صفحه (bookmark) پشت‌سرهم به یک دامنه می‌زند؛
+    # با poolِ اتصال، هندشیک TLS تکراری حذف می‌شود (سریع‌تر).
+    try:
+        ad = requests.adapters.HTTPAdapter(pool_connections=4, pool_maxsize=8)
+        s.mount("https://", ad)
+        s.mount("http://", ad)
+    except Exception:
+        pass
     px = _proxies()
     if px:
         s.proxies.update(px)
     try:
-        s.get(_BASE + "/", timeout=_TIMEOUT, headers={"Accept": "text/html,application/xhtml+xml,*/*;q=0.8"})
+        # فقط کوکی (csrftoken) لازم است؛ با stream=True بدنهٔ سنگینِ صفحهٔ اصلی
+        # دانلود نمی‌شود و به‌محض رسیدنِ هدرها اتصال آزاد می‌شود (کمتر و سریع‌تر).
+        r = s.get(_BASE + "/", timeout=_TIMEOUT, stream=True,
+                  headers={"Accept": "text/html,application/xhtml+xml,*/*;q=0.8"})
+        r.close()
     except Exception as e:
         _log(f"warm-up failed: {e}")
     return s
