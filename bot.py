@@ -24,6 +24,10 @@ NOKHOD BOT v1.5  (نخود)
 — تحلیل عکس: عکسی که در گروه فرستاده یا ریپلای می‌شود را می‌خواند، توصیف و تحلیل می‌کند
 — ری‌اکشن هوشمند: «نخود روی پیامم ری‌اکشن قلب بزن» (روی پیام خودت / پیام ریپلای‌شده / پیام قبلی) + واکنش خودکار به احساس کاربر وقتی با ربات
   حرف می‌زند: تشکر/محبت ← ❤️ 😘 🥰، تعریف ← 🔥 👏، تبریک ← 🎉، فحش ← 😐 🤬، خنده ← 🤣 …  (REACT_AI / REACT_AUTO؛ ادمین گروه: /react on|off)
+— نجوا (پیام مخفی در گروه): «نجوا سلام» روی پیام یک نفر ریپلای، یا «نجوا @یوزرنیم متن»؛ متن از گروه پاک می‌شود و فقط گیرنده
+  (و فرستنده) با دکمهٔ «👁 خواندن نجوا» می‌خواند (NAJVA=0 خاموشش می‌کند؛ هر گروه از پنل: «🤫 نجوا»)
+— پین / آنپین پیام در گروه: روی پیام ریپلای + «پین» (یا «پین اعلان»)، «آنپین»، «آنپین همه» (فقط ادمینِ دارای اجازهٔ پین؛ PINCMD=0 خاموشش می‌کند؛
+  هر گروه از پنل: «📍 پین پیام»)
 — پاسخ با گیف: ادمین یک کانال/گروه را در پنل («🎞 گیف‌ها») به‌عنوان کتابخانهٔ گیف ثبت می‌کند؛ گیف‌ها با کپشن/هشتگ/ریپلای‌های کانال و برچسب هوشمند
   (بینایی جمینی) ایندکس می‌شوند و عامل خودش تصمیم می‌گیرد کِی فقط با گیف جواب بدهد (تشکر، فحش، مسخره، خنده، سلام، …) — ابزار send_gif؛
   گروه: /gif on|off (GIF_REPLY=0 خاموشش می‌کند)
@@ -4535,6 +4539,7 @@ _BOT_OWN_TABLES = frozenset({
     "group_seen_users", "group_pp_nudge",           # منشن روزانهٔ «تنظیم پرامپت شخصی» در گروه‌ها
     "enf_allow", "enf_events", "enf_chat_cfg",      # کنترلر اجرایی امنیت (فایل‌های تأییدشده / رویدادها / تنظیم گروه)
     "gif_library", "gif_channels",                  # کتابخانهٔ گیف برای پاسخ با گیف
+    "najva_msgs",                                   # نجوا (پیام مخفی گروه)
     "img_prompts", "bot_muted", "img_daily_usage",                                  # پرامپت انگلیسیِ عکس‌های ساخته‌شده (برای ادیت با ریپلای، حتی بعد از ری‌استارت)
 })
 _FIRST_CLEANUP_KEY = "first_db_cleanup_done"
@@ -4873,6 +4878,22 @@ def init_db():
                 last_date DATE NOT NULL
             )
         """)
+        # نجوا: پیام مخفی گروه (متن فقط با دکمه به گیرنده/فرستنده نشان داده می‌شود)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS najva_msgs (
+                id BIGSERIAL PRIMARY KEY,
+                chat_id BIGINT NOT NULL,
+                sender_id BIGINT NOT NULL,
+                sender_name VARCHAR(64) DEFAULT NULL,
+                target_id BIGINT DEFAULT NULL,
+                target_username VARCHAR(64) DEFAULT NULL,
+                target_name VARCHAR(64) DEFAULT NULL,
+                body TEXT NOT NULL,
+                created_at DOUBLE PRECISION NOT NULL,
+                seen_at DOUBLE PRECISION DEFAULT NULL
+            )
+        """)
+        c.execute("CREATE INDEX IF NOT EXISTS idx_najva_created ON najva_msgs (created_at)")
         # کنترلر اجرایی امنیت: فایل‌های تأییدشدهٔ ادمین، گزارش رویدادها (پلکان تخلف)، روشن/خاموش هر گروه
         c.execute("""
             CREATE TABLE IF NOT EXISTS enf_allow (
@@ -5501,15 +5522,19 @@ def _gp_cfg_get(chat_id, key: str, default: str = "") -> str:
         return default
 
 
-def _gp_cfg_set(chat_id, key: str, value) -> None:
-    """ذخیرهٔ یک تنظیمِ مخصوصِ گروه."""
+def _gp_cfg_set(chat_id, key: str, value) -> bool:
+    """ذخیرهٔ یک تنظیمِ مخصوصِ گروه. اول دیتابیس، بعد کشِ رم؛ اگر نوشتن در دیتابیس
+    شکست خورد، کش آلوده نمی‌شود (قبلاً کش اول آپدیت می‌شد و اگر DB خطا می‌داد، تنظیمِ
+    عوض‌شده بعدِ ۶۰ ثانیه بی‌صدا به مقدارِ قبلی «برمی‌گشت» — مثلاً قفلِ خاموش‌شده دوباره روشن می‌شد)."""
     try:
         ck = (int(chat_id), key)
         v = str(value)
-        _GP_CFG_CACHE[ck] = v
         set_setting(f"{key}:{int(chat_id)}", v)
+        _GP_CFG_CACHE[ck] = v
+        return True
     except Exception as e:
         logger.warning(f"[PANEL] ذخیرهٔ تنظیم گروه ناموفق ({key}): {_fs_safe_err(e)}")
+        return False
 
 
 def _gp_off(chat_id, key: str) -> bool:
@@ -11896,6 +11921,36 @@ def _gp_footer(owner, back=True):
     return row
 
 
+# ── قاعدهٔ یک‌دستِ برچسبِ دکمه‌های پنلِ گروه ──────────────────────────────────
+#   ✅ نام            ⇐ روشن (زدن = عوض‌شدن)        ⛔️ نام ⇐ خاموش
+#   ✅ نام · مقدار    ⇐ تنظیمِ مقداردار (زدن = پرسیدنِ مقدار)
+#   ✎ نام             ⇐ فقط متنِ جدید می‌گیرد
+#   🧰 نام            ⇐ باز کردنِ یک صفحه (وضعیت، اگر لازم باشد، آخرِ برچسب)
+_GP_OFF_WORDS = ("0", "خاموش", "off", "-", "حذف")
+_GP_DIGITS_EN = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
+_GP_DIGITS_FA = str.maketrans("0123456789", "۰۱۲۳۴۵۶۷۸۹")
+
+
+def _gp_mark(on) -> str:
+    """نشانهٔ وضعیت در همهٔ دکمه‌ها: ✅ روشن · ⛔️ خاموش."""
+    return "✅" if on else "⛔️"
+
+
+def _gp_name(label) -> str:
+    """برچسب بدون ایموجیِ اول؛ نشانهٔ ✅/⛔️ جای آن را می‌گیرد («🖼 عکس» ⇒ «عکس»)."""
+    t = str(label or "").strip()
+    m = re.match(r"^[^\w\s]\S*\s+(.+)$", t)
+    return m.group(1).strip() if m else t
+
+
+def _gp_fa(v) -> str:
+    return str(v).translate(_GP_DIGITS_FA)
+
+
+def _gp_digits_en(v) -> str:
+    return str(v or "").translate(_GP_DIGITS_EN)
+
+
 def _gp_news_status(chat_id):
     """وضعیت روزنامهٔ شبانه برای پنل: {"on": bool, "time": "۲۳:۰۰", "global_off": bool} یا None اگر خواندنش ممکن نبود."""
     if not _HAS_NEWS:
@@ -11912,19 +11967,26 @@ def _gp_news_status(chat_id):
 def _gp_view_main(chat, owner):
     enf_on = _ENF_ENABLED and _enf_chat_enabled(chat.id)
     title = html.escape((getattr(chat, "title", None) or "")[:60])
-    text = (
-        "⚙️ <b>پنل مدیریت گروه</b>\n"
-        + (f"{title}\n" if title else "")
-        + "\n"
-        + "همهٔ تنظیمات این گروه از همین‌جاست. پنل فقط برای خودت کار می‌کند.\n"
-        + "\n"
-        + "🧰 <b>مدیریت</b> — قفل‌ها، گاردها، کاربران، خوشامد\n"
-        + "🛡 <b>امنیت فایل‌ها</b> — جلوگیری از فایل‌های خطرناک\n"
-        + "📊 <b>وضعیت</b> — خلاصهٔ حالِ ربات در گروه"
-    )
+    mins = _gp_fa(max(1, _GP_IDLE_SEC // 60))
+    lines = ["⚙️ <b>پنل مدیریت گروه</b>"]
+    if title:
+        lines.append(f"🏘 {title}")
+    lines += ["",
+              "همهٔ تنظیمات این گروه از همین‌جاست؛ پنل فقط برای خودت کار می‌کنه.",
+              "",
+              "🧰 <b>مدیریت گروه</b> 👈 امکانات ربات، قفل‌ها، گاردها، کاربران، خوشامد",
+              "🛡 <b>امنیت فایل‌ها</b> 👈 جلوی فایل‌های خطرناک رو می‌گیره",
+              "📊 <b>وضعیت</b> 👈 خلاصهٔ حالِ ربات تو گروه"]
+    if _HAS_NEWS:
+        lines.append("📰 <b>روزنامه</b> 👈 پوستر شبانهٔ گروه")
+    lines += ["📖 <b>راهنما</b> 👈 آموزشِ همه‌چیز با مثال",
+              "",
+              "<blockquote>✅ روشن · ⛔️ خاموش؛ روی هر دکمه بزنی عوض می‌شه\n"
+              f"بعد از {mins} دقیقه بیکاری پنل خودش بسته می‌شه</blockquote>"]
+    text = "\n".join(lines)
     kb = InlineKeyboardMarkup()
     kb.row(_gp_btn("🧰 مدیریت گروه", owner, "g"),
-           _gp_btn(f"🛡 امنیت فایل‌ها {'✅' if enf_on else '⛔️'}", owner, "e"))
+           _gp_btn(f"🛡 امنیت فایل‌ها {_gp_mark(enf_on)}", owner, "e"))
     row2 = [_gp_btn("📊 وضعیت", owner, "st")]
     if _HAS_NEWS:
         _ns = _gp_news_status(chat.id)
@@ -11941,46 +12003,66 @@ def _gp_view_enf(chat, owner, note: str = ""):
     n = _enf_db("SELECT COUNT(*) FROM enf_events WHERE chat_id=%s AND false_positive=FALSE "
                 f"AND created_at > now() - interval '{_ENF_STRIKE_DAYS} days'", (cid,), one=True)
     lines = [
-        "🛡 <b>اعمال قانون امنیتی فایل‌ها</b>",
-        "فایل پرخطر ⇒ حذف پیام + میوت کاربر + هشدار با دکمهٔ تأیید ادمین",
+        "🛡 <b>امنیت فایل‌ها</b>",
         "",
-        f"وضعیت: {'✅ روشن' if on else '⛔️ خاموش'}" + ("" if _ENF_ENABLED else " (غیرفعال سراسری با ENFORCE=0)"),
-        f"آستانهٔ ریسک: <b>{_ENF_MIN_SCORE}/100</b>",
-        f"مدت میوت: {_enf_dur_text(_ENF_MUTE_SECONDS)}"
-        + (" → ۲۴ ساعت → ۷ روز (تخلف دوم/سوم)" if _ENF_ESCALATE else ""),
-        f"اقدام‌های {_ENF_STRIKE_DAYS} روز اخیر: <b>{int(n or 0)}</b>",
+        "فایلِ پرخطر که بیاد، پیامش پاک می‌شه، فرستنده میوت می‌شه و برای ادمین‌ها هشدار میاد.",
+        "",
+        "<b>چطور استفاده کنم؟</b>",
+        "✅ روشن · ⛔️ خاموش — دکمهٔ پایین رو بزن تا عوض بشه",
+        "",
+        f"وضعیت: {'✅ روشن' if on else '⛔️ خاموش'}" + ("" if _ENF_ENABLED else " (برای کلِ ربات خاموشه؛ ENFORCE=0)"),
+        f"📊 آستانهٔ ریسک: <b>{_gp_fa(_ENF_MIN_SCORE)}</b> از ۱۰۰",
+        f"⏱ مدت میوت: {_enf_dur_text(_ENF_MUTE_SECONDS)}"
+        + (" ← ۲۴ ساعت ← ۷ روز (تخلفِ دوم و سوم)" if _ENF_ESCALATE else ""),
+        f"📈 اقدام‌های {_gp_fa(_ENF_STRIKE_DAYS)} روزِ اخیر: <b>{_gp_fa(int(n or 0))}</b>",
+        "",
+        "<blockquote>اگه اشتباهاً کسی میوت شد، ادمین با دکمهٔ زیرِ هشدار آزادش می‌کنه</blockquote>",
     ]
     if note:
         lines += ["", note]
     kb = InlineKeyboardMarkup()
     if on:
-        kb.row(_gp_btn("⛔️ خاموش کردن", owner, "e0"))
+        kb.row(_gp_btn("✅ امنیت فایل‌ها", owner, "e0"))
     else:
-        kb.row(_gp_btn("✅ روشن کردن", owner, "e1"))
+        kb.row(_gp_btn("⛔️ امنیت فایل‌ها", owner, "e1"))
     kb.row(*_gp_footer(owner))
     return "\n".join(lines), kb
 
 
 def _gp_view_news(owner, note: str = "", chat_id=None):
-    text = ("📰 <b>روزنامهٔ شبانه</b>\n"
-            "هر شب یک پوستر روزنامهٔ دههٔ شصتی از اتفاقات ۲۴ ساعت گروه ساخته و در گروه فرستاده می‌شود.")
     _st = _gp_news_status(chat_id) if chat_id is not None else None
+    lines = ["📰 <b>روزنامهٔ شبانه</b>",
+             "",
+             "هر شب یه پوستر روزنامهٔ دههٔ شصتی از اتفاقاتِ ۲۴ ساعتِ گروه ساخته می‌شه و تو گروه فرستاده می‌شه.",
+             "",
+             "<b>چطور استفاده کنم؟</b>",
+             "✅ روشن · ⛔️ خاموش — دکمهٔ روزنامه رو بزن تا عوض بشه",
+             "🕘 <b>ساعت</b> 👈 ساعتِ انتشار رو انتخاب کن"]
+    if owner == ADMIN_ID:
+        lines.append("🗞 <b>همین الان بساز</b> 👈 همین حالا یه نسخه می‌سازه")
+    if _st and _st.get("global_off"):
+        lines += ["", "<blockquote>روزنامه الان برای کلِ ربات خاموشه</blockquote>"]
     if note:
-        text += "\n\n" + note
+        lines += ["", note]
+    text = "\n".join(lines)
     kb = InlineKeyboardMarkup()
     _on = _st["on"] if _st else None
-    kb.row(_gp_btn("✅ روشن" + (" ●" if _on is True else ""), owner, "n1"),
-           _gp_btn("⛔️ خاموش" + (" ●" if _on is False else ""), owner, "n0"))
-    row2 = [_gp_btn("🕘 ساعت انتشار" + (f" {_st['time']}" if _st else ""), owner, "nt")]
+    if _on is None:            # وضعیت خوانده نشد ⇒ هر دو گزینه
+        _tg = [_gp_btn("✅ روشن", owner, "n1"), _gp_btn("⛔️ خاموش", owner, "n0")]
+    elif _on:
+        _tg = [_gp_btn("✅ روزنامه", owner, "n0")]
+    else:
+        _tg = [_gp_btn("⛔️ روزنامه", owner, "n1")]
+    _tg.append(_gp_btn("🕘 ساعت" + (f" · {_st['time']}" if _st else ""), owner, "nt"))
+    kb.row(*_tg)
     if owner == ADMIN_ID:      # «همین الان بساز» فقط برای مالک ربات دیده می‌شود (owner = کسی که پنل را باز کرده)
-        row2.append(_gp_btn("🗞 همین الان بساز", owner, "nn"))
-    kb.row(*row2)
+        kb.row(_gp_btn("🗞 همین الان بساز", owner, "nn"))
     kb.row(*_gp_footer(owner))
     return text, kb
 
 
 def _gp_view_news_hours(owner):
-    text = "🕘 <b>ساعت انتشار روزنامه</b>\nاول ساعت را انتخاب کن:"
+    text = "🕘 <b>ساعتِ انتشار روزنامه</b>\n\nاول ساعت رو انتخاب کن 👇"
     kb = InlineKeyboardMarkup()
     for r in range(4):
         kb.row(*[_gp_btn(f"{h:02d}", owner, "nh", h) for h in range(r * 6, r * 6 + 6)])
@@ -11989,7 +12071,7 @@ def _gp_view_news_hours(owner):
 
 
 def _gp_view_news_minutes(owner, hour: int):
-    text = f"🕘 <b>ساعت انتشار روزنامه</b>\nساعت <b>{hour:02d}</b> و چند دقیقه؟"
+    text = f"🕘 <b>ساعتِ انتشار روزنامه</b>\n\nساعتِ <b>{_gp_fa(f'{hour:02d}')}</b> و چند دقیقه؟ 👇"
     kb = InlineKeyboardMarkup()
     kb.row(*[_gp_btn(f"{hour:02d}:{mi:02d}", owner, "nm", hour, mi) for mi in (0, 15, 30, 45)])
     kb.row(_gp_btn("⬅️ برگشت", owner, "nt"), _gp_btn("❌ بستن", owner, "x"))
@@ -12035,8 +12117,8 @@ def handle_group_panel_open(m):
     if sc is not None and sc.id == m.chat.id:                # ادمین ناشناس: هویتش مشخص نیست
         ok, sent = _enf_call(
             bot.reply_to, m,
-            "برای باز کردن پنل، حالت «ادمین ناشناس» را برای خودت خاموش کن و دوباره «پنل» بفرست؛ "
-            "تا پنل مخصوص خودت باز شود.")
+            "ادمینِ ناشناس نمی‌تونه پنل بگیره؛ حالت «ادمین ناشناس» رو برای خودت خاموش کن و دوباره «پنل» بنویس، "
+            "تا پنلِ مخصوصِ خودت باز بشه.")
         if ok:
             _auto_delete_message(m.chat.id, sent.message_id, delay=15)
         return
@@ -12100,18 +12182,18 @@ def handle_group_panel_cb(call):
 
     # ۱) فقط همان کسی که پنل را باز کرده (حتی ادمین‌های دیگر و صاحب گروه هم نمی‌توانند)
     if uid != owner:
-        _ans("🔒 این پنل را شخص دیگری باز کرده و فقط خودش می‌تواند از آن استفاده کند. "
+        _ans("🔒 این پنل رو یکی دیگه باز کرده و فقط خودش می‌تونه ازش استفاده کنه. "
              "برای خودت بنویس «پنل».", True)
         return
 
     # ۲) هنوز ادمین/صاحب گروه باشد (ممکن است بعد از باز کردن پنل عزل شده باشد)
     ok = _gp_can_use(cid, uid)
     if ok is False:
-        _ans("⛔️ دیگر دسترسی ادمین نداری.", True)
+        _ans("⛔️ دیگه ادمین نیستی.", True)
         _delete_message_async(cid, mid)
         return
     if ok is None:
-        _ans("الان نتوانستم دسترسی‌ات را بررسی کنم؛ چند لحظهٔ دیگر دوباره امتحان کن.", True)
+        _ans("الان نتونستم ادمین بودنت رو چک کنم؛ چند لحظهٔ دیگه دوباره امتحان کن.", True)
         return
 
     # بستن: پنل + پیام «پنل» که با آن باز شده پاک می‌شود
@@ -12157,7 +12239,7 @@ def handle_group_panel_cb(call):
             view = _gp_view_manage(chat, owner)
         elif act == "wt":
             _GP_WAIT[(cid, uid)] = {"field": "welcome_text", "mid": mid, "ts": time.time()}
-            view = _gp_view_welcome_text(chat, owner, "✍️ متنِ جدید را همین‌جا بفرست.")
+            view = _gp_view_welcome_text(chat, owner, "✍️ متنِ جدید رو همین‌جا بفرست.")
         elif act == "wtr":
             _gp_cfg_set(cid, "welcome_text", "")
             view = _gp_view_welcome_text(chat, owner, "🗑 متن به پیش‌فرضِ ربات برگشت.")
@@ -12173,7 +12255,8 @@ def handle_group_panel_cb(call):
                     new_on = key not in _gr_locks_on(cid)
                     _gr_lock_toggle(cid, key, new_on)
                     logger.info(f"[PANEL] lock {key}={'on' if new_on else 'off'} chat={cid} by={uid}")
-                    toast = f"🔒 {_GR_LOCK_NAMES[key]}" if new_on else f"🔓 {_GR_LOCK_NAMES[key]}"
+                    _lk = _gp_name(_GR_LOCK_NAMES[key])
+                    toast = f"✅ قفل {_lk} روشن شد" if new_on else f"⛔️ قفل {_lk} خاموش شد"
                 view = _gr_view_locks(chat, owner)
             else:
                 view = _gr_view_locks(chat, owner)
@@ -12210,8 +12293,8 @@ def handle_group_panel_cb(call):
         elif act in ("gww", "gwr", "gwa"):
             _fld = {"gww": "welcome_text", "gwr": "rules_text", "gwa": "auto_reply"}[act]
             _GP_WAIT[(cid, uid)] = {"field": _fld, "mid": mid, "ts": time.time()}
-            _hint = {"gww": "✍️ متنِ خوشامد را بفرست.",
-                     "gwr": "✍️ متنِ قوانین را بفرست.",
+            _hint = {"gww": "✍️ متنِ خوشامد رو بفرست.",
+                     "gwr": "✍️ متنِ قوانین رو بفرست.",
                      "gwa": "✍️ قالب: «کلمه | پاسخ»"}[act]
             view = _gr_view_welcome(chat, owner, _hint)
         elif act == "gu":
@@ -12244,7 +12327,7 @@ def handle_group_panel_cb(call):
             toast = "✅ روشن شد" if act == "e1" else "⛔️ خاموش شد"
             view = _gp_view_enf(chat, owner)
         elif act in ("n", "n1", "n0", "nt", "nh", "nm", "nn") and not _HAS_NEWS:
-            toast = "قابلیت روزنامه روی این ربات نصب نیست"
+            toast = "روزنامه روی این ربات نصب نیست"
             view = _gp_view_main(chat, owner)
         elif act == "n":
             view = _gp_view_news(owner, chat_id=cid)
@@ -12298,7 +12381,7 @@ def handle_group_panel_cb(call):
         return
     except Exception as e:
         logger.warning(f"[PANEL] خطا در {act}: {type(e).__name__}: {_fs_safe_err(e)}")
-        _ans("⚠️ خطایی پیش آمد؛ دوباره امتحان کن.", True)
+        _ans("⚠️ یه خطایی پیش اومد؛ دوباره امتحان کن.", True)
         return
 
     _ans(toast)
@@ -12327,10 +12410,13 @@ _GP_TOGGLES = [
     ("tr_off", "🌐 ترجمه", "ترجمهٔ متن و ویس"),
     ("help_off", "📖 راهنما", "پاسخِ ربات به /راهنما در این گروه"),
     ("welcome_off", "👋 معرفی ربات", "پیامِ ربات وقتی در گروه ادمین می‌شود"),
+    ("najva_off", "🤫 نجوا", "پیام مخفی که فقط گیرنده می‌تواند بخواند"),
+    ("pinmsg_off", "📍 پین پیام", "دستورهای «پین» و «آنپین» برای ادمین‌ها"),
 ]
 
 _GP_SPAM_MODES = ("0", "1", "2")
-_GP_SPAM_TEXT = {"0": "🟢 عادی", "1": "🟠 سخت‌گیر", "2": "🔴 خاموش"}
+_GP_SPAM_TEXT = {"0": "✅ عادی", "1": "✅ سخت‌گیر", "2": "⛔️ خاموش"}
+_GP_SPAM_SHORT = {"0": "عادی", "1": "سخت‌گیر", "2": "خاموش"}
 _GP_TOGGLE_KEYS = tuple(k for k, _l, _d in _GP_TOGGLES)
 
 
@@ -12342,15 +12428,28 @@ def _gp_view_manage(chat, owner, note: str = ""):
     if title:
         lines.append(f"🏘 {title}")
     lines += ["",
-              "امکاناتِ ربات را برای همین گروه روشن یا خاموش کن.",
-              "✅ روشن · ⛔️ خاموش — روی هر دکمه بزن تا عوض شود.",
-              "پایین‌تر: قفل‌ها و گاردها پیامِ ناخواسته را می‌گیرند؛ کاربران و خوشامد، اعضا را مدیریت می‌کنند."]
+              "امکاناتِ ربات رو برای همین گروه روشن یا خاموش کن؛ پایین‌تر هم بخش‌های مدیریتی هست.",
+              "",
+              "<b>چطور استفاده کنم؟</b>",
+              "روی هر دکمهٔ بالایی بزن تا عوض بشه (✅ روشن · ⛔️ خاموش)",
+              "",
+              "<b>بخش‌های پایین</b>",
+              "🔒 <b>قفل‌ها</b> 👈 پاک‌شدنِ خودکارِ عکس، لینک، ویدیو و …",
+              "🚪 <b>گاردها</b> 👈 ضد رگبار، قفل شب، احراز هویت و …",
+              "👥 <b>کاربران</b> 👈 فهرستِ بن، سکوت، ویژه، فیلتر و اخطار",
+              "💬 <b>خوشامد و قوانین</b> 👈 پیامِ عضو جدید، قوانین، پاسخ خودکار",
+              "🚫 <b>ضد اسپم</b> 👈 هر بار بزنی حالتِ بعدی میاد: عادی ← سخت‌گیر ← خاموش",
+              "📈 <b>آمار</b> 👈 تعدادِ پیام‌ها و پرحرف‌ترین‌ها",
+              "🏷 <b>تگ همه</b> 👈 منشنِ مدیرها یا همهٔ اعضا",
+              "🧹 <b>پاک‌کردن حافظه</b> 👈 حافظهٔ گفتگوی ربات پاک می‌شه (پیام‌های گروه سر جاشونن)",
+              "",
+              "<blockquote>تنظیم‌ها فقط روی همین گروه اثر دارن</blockquote>"]
     kb = InlineKeyboardMarkup()
 
     row = []
     for key, label, _desc in _GP_TOGGLES:
         mark = "⛔️" if _gp_off(cid, key) else "✅"
-        row.append(_gp_btn(f"{mark} {label}", owner, "t", key))
+        row.append(_gp_btn(f"{mark} {_gp_name(label)}", owner, "t", key))
         if len(row) == 2:
             kb.row(*row)
             row = []
@@ -12358,10 +12457,11 @@ def _gp_view_manage(chat, owner, note: str = ""):
         kb.row(*row)
 
     mode = _gp_spam_mode(cid)
-    spam_txt = _GP_SPAM_TEXT.get(mode, "🟢 عادی")
+    spam_lbl = ("⛔️ ضد اسپم" if mode == "2"
+                else f"✅ ضد اسپم · {_GP_SPAM_SHORT.get(mode, 'عادی')}")
     kb.row(_gp_btn("🔒 قفل‌ها", owner, "gl"), _gp_btn("🚪 گاردها", owner, "gg"))
     kb.row(_gp_btn("👥 کاربران", owner, "gu"), _gp_btn("💬 خوشامد و قوانین", owner, "gw"))
-    kb.row(_gp_btn(f"🚫 اسپم: {spam_txt}", owner, "s"), _gp_btn("📈 آمار", owner, "gs"))
+    kb.row(_gp_btn(spam_lbl, owner, "s"), _gp_btn("📈 آمار", owner, "gs"))
     kb.row(_gp_btn("🏷 تگ همه", owner, "tag"), _gp_btn("🧹 پاک‌کردن حافظه", owner, "mc"))
     if note:
         lines += ["", note]
@@ -12372,14 +12472,14 @@ def _gp_view_manage(chat, owner, note: str = ""):
 def _gp_view_status(chat, owner, note: str = ""):
     """کارتِ وضعیتِ گروه: خلاصهٔ کوتاه."""
     cid = chat.id
-    lines = ["📊 <b>وضعیتِ گروه</b>", "", "خلاصهٔ سریع از حالِ ربات در این گروه.", ""]
+    lines = ["📊 <b>وضعیتِ گروه</b>", "", "خلاصهٔ سریع از حالِ ربات تو این گروه.", ""]
     title = html.escape((getattr(chat, "title", None) or "")[:60])
     if title:
         lines.append(f"🏘 {title}")
     try:
         ok, cnt = _enf_call(bot.get_chat_member_count, cid)
         if ok and isinstance(cnt, int):
-            lines.append(f"👥 اعضا: <b>{cnt}</b>")
+            lines.append(f"👥 اعضا: <b>{_gp_fa(cnt)}</b>")
     except Exception:
         pass
     try:
@@ -12387,19 +12487,31 @@ def _gp_view_status(chat, owner, note: str = ""):
         if bid:
             ok, mem = _enf_call(bot.get_chat_member, cid, bid)
             st = getattr(mem, "status", "") if ok else ""
-            txt = {"administrator": "✅ ادمین", "creator": "✅ ادمین", "member": "⚠️ عضو عادی (ادمینش کن)",
-                   "left": "⛔️ خارج شده", "kicked": "⛔️ اخراج شده",
-                   "restricted": "⚠️ محدود"}.get(st, "نامشخص")
+            txt = {"administrator": "✅ ادمینه", "creator": "✅ ادمینه", "member": "⚠️ عضوِ عادیه (ادمینش کن)",
+                   "left": "⛔️ از گروه رفته", "kicked": "⛔️ اخراج شده",
+                   "restricted": "⚠️ محدود شده"}.get(st, "نامشخص")
             lines.append(f"🤖 ربات: {txt}")
     except Exception:
         pass
     n_on = sum(1 for key, _l, _d in _GP_TOGGLES if not _gp_off(cid, key))
-    lines.append(f"🧩 امکانات روشن: <b>{n_on}</b> از {len(_GP_TOGGLES)}")
+    lines.append(f"🧩 امکانات روشن: <b>{_gp_fa(n_on)}</b> از {_gp_fa(len(_GP_TOGGLES))}")
     try:
-        lines.append(f"🔒 قفل‌های روشن: <b>{len(_gr_locks_on(cid))}</b>")
+        lines.append(f"🔒 قفل‌های روشن: <b>{_gp_fa(len(_gr_locks_on(cid)))}</b>")
     except Exception:
         pass
-    lines.append(f"🚫 ضد اسپم: {_GP_SPAM_TEXT.get(_gp_spam_mode(cid), '🟢 عادی')}")
+    try:
+        _nf, _nt = _gp_cfg_get(cid, "night_from", "") or "", _gp_cfg_get(cid, "night_to", "") or ""
+        _g = [_gp_cfg_get(cid, "strict", "0") == "1",
+              _gp_cfg_get(cid, "bot_lock", "0") == "1",
+              _gp_cfg_get(cid, "captcha", "0") == "1",
+              (_gp_cfg_get(cid, "flood_max", "0") or "0") not in ("", "0"),
+              bool(_nf and _nt and _nf != _nt),
+              bool(_gr_require_channel(cid))]
+        lines.append(f"🚪 گاردهای روشن: <b>{_gp_fa(sum(_g))}</b> از {_gp_fa(len(_g))}")
+    except Exception:
+        pass
+    lines.append(f"🚫 ضد اسپم: {_GP_SPAM_TEXT.get(_gp_spam_mode(cid), '✅ عادی')}")
+    lines += ["", "<blockquote>برای کار کردنِ قفل‌ها، سکوت و بن، ربات باید ادمین باشه و دسترسی‌های لازم رو داشته باشه</blockquote>"]
     if note:
         lines += ["", note]
     kb = InlineKeyboardMarkup()
@@ -12412,14 +12524,14 @@ def _gp_view_welcome_text(chat, owner, note: str = ""):
     cid = chat.id
     cur = _gp_cfg_get(cid, "welcome_text", "") or ""
     lines = ["✎ <b>متنِ خوش‌آمدِ این گروه</b>", "",
-             "این متن، وقتی ربات در این گروه ادمین می‌شود فرستاده می‌شود.", ""]
+             "این متن وقتی ربات تو این گروه ادمین می‌شه فرستاده می‌شه.", ""]
     if cur:
         lines += ["<b>متنِ فعلی:</b>", html.escape(cur[:900])]
     else:
         lines.append("<b>متنِ فعلی:</b> پیش‌فرضِ خودِ ربات")
     if note:
         lines += ["", note]
-    lines += ["", "برای تغییر، متنِ جدید را همین‌جا بفرست."]
+    lines += ["", "برای تغییر، متنِ جدید رو همین‌جا بفرست · «لغو» بنویسی منصرف می‌شی"]
     kb = InlineKeyboardMarkup()
     kb.row(_gp_btn("🗑 برگشت به متنِ پیش‌فرض", owner, "wtr"))
     kb.row(*_gp_footer(owner))
@@ -12501,30 +12613,53 @@ def handle_gp_wait_text(msg: types.Message):
         if cancelled:
             note = "❌ لغو شد."
         elif _gk == "night":
-            _nums = re.findall(r"\d+", txt)
-            if len(_nums) >= 2:
-                _gp_cfg_set(msg.chat.id, "night_from", str(int(_nums[0])))
-                _gp_cfg_set(msg.chat.id, "night_to", str(int(_nums[1])))
-                note = f"🌙 قفلِ شب از {int(_nums[0]):02d} تا {int(_nums[1]):02d} تنظیم شد."
+            _t = _gp_digits_en(txt).strip().lower()
+            if _t in _GP_OFF_WORDS:
+                _gp_cfg_set(msg.chat.id, "night_from", "0")
+                _gp_cfg_set(msg.chat.id, "night_to", "0")
+                note = "🌙 قفلِ شب خاموش شد."
             else:
-                note = "⚠️ قالب درست: «23 7»"
+                _nums = [int(x) for x in re.findall(r"\d+", _t)[:2]]
+                if len(_nums) == 2 and all(0 <= x <= 23 for x in _nums) and _nums[0] != _nums[1]:
+                    _gp_cfg_set(msg.chat.id, "night_from", str(_nums[0]))
+                    _gp_cfg_set(msg.chat.id, "night_to", str(_nums[1]))
+                    note = f"🌙 قفلِ شب از {_nums[0]:02d} تا {_nums[1]:02d} تنظیم شد."
+                else:
+                    note = "⚠️ قالب درست: «23 7» (شروع و پایان، ۰ تا ۲۳ و متفاوت) · برای خاموش‌کردن: «0»"
         elif _gk == "flood":
-            try:
-                _v = max(0, int(txt.translate(str.maketrans("۰۱۲۳۴۵۶۷۸۹", "0123456789"))))
-            except Exception:
-                _v = 0
-            _gp_cfg_set(msg.chat.id, "flood_max", str(_v))
-            note = f"🌊 سقفِ ضد رگبار روی <b>{_v}</b> تنظیم شد."
+            _s2 = _gp_digits_en(txt).strip()
+            if _s2.isdigit():
+                _v = int(_s2)
+                _gp_cfg_set(msg.chat.id, "flood_max", str(_v))
+                note = "🌊 ضد رگبار خاموش شد." if _v == 0 else f"🌊 سقفِ ضد رگبار روی <b>{_v}</b> تنظیم شد."
+            else:
+                note = "⚠️ فقط یک عدد بنویس (۰ = خاموش)."
         elif _gk == "warnmax":
-            try:
-                _v = max(1, int(txt.translate(str.maketrans("۰۱۲۳۴۵۶۷۸۹", "0123456789"))))
-            except Exception:
-                _v = 3
-            _gp_cfg_set(msg.chat.id, "warn_max", str(_v))
-            note = f"⚠️ سقفِ اخطار روی <b>{_v}</b> تنظیم شد."
+            _s2 = _gp_digits_en(txt).strip()
+            if _s2.isdigit() and int(_s2) >= 1:
+                _v = int(_s2)
+                _gp_cfg_set(msg.chat.id, "warn_max", str(_v))
+                note = f"⚠️ سقفِ اخطار روی <b>{_v}</b> تنظیم شد."
+            else:
+                note = "⚠️ یک عددِ ۱ یا بیشتر بنویس (مثلاً ۳)."
         elif _gk == "require":
-            _gp_cfg_set(msg.chat.id, "require_channel", txt.strip().lstrip("@")[:100])
-            note = "🔗 کانالِ اجباریِ این گروه ذخیره شد."
+            if _gp_digits_en(txt).strip().lower() in _GP_OFF_WORDS:
+                _gp_cfg_set(msg.chat.id, "require_channel", "")
+                note = "🔗 کانالِ اجباری برداشته شد."
+            else:
+                _ch = _gr_norm_channel(txt)
+                if not _ch:
+                    note = "⚠️ کانال را به‌شکل «@یوزرنیم» یا لینکِ «t.me/…» بنویس؛ لینکِ سایت‌های دیگر پذیرفته نمی‌شود. برای برداشتنِ اجبار: «0»"
+                else:
+                    _gp_cfg_set(msg.chat.id, "require_channel", _ch)
+                    note = f"🔗 کانالِ اجباری روی <b>{html.escape(_ch)}</b> تنظیم شد."
+                    try:
+                        _bid = _get_bot_id()
+                        _ok2, _mem = _enf_call(bot.get_chat_member, _ch, _bid) if _bid else (False, None)
+                        if not (_ok2 and getattr(_mem, "status", "") in ("administrator", "creator")):
+                            note += "\n⚠️ ربات هنوز ادمینِ آن کانال نیست؛ تا ادمین نشود اجبار کار نمی‌کند."
+                    except Exception:
+                        pass
         view = _gr_view_guards(msg.chat, owner, note)
     else:
         note = "❌ چیزی برای تغییر نبود."
@@ -12580,12 +12715,26 @@ def _gr_lists_init() -> bool:
         return False
 
 
+_GR_LIST_CACHE = TTLCache(maxsize=4000, ttl=60)   # (chat_id, kind) → ردیف‌ها
+# فهرست‌ها (ویژه/فیلتر/اخطار) در مسیرِ هر پیامِ گروه خوانده می‌شوند و نباید هر بار به
+# دیتابیس بروند (کندی + 429). هر افزودن/حذف/پاک‌کردن بلافاصله کشِ همان (chat_id, kind)
+# را باطل می‌کند تا تغییرِ پنل/دستور بدون تأخیر اثر کند.
+
+
+def _gr_list_inval(chat_id, kind: str) -> None:
+    try:
+        _GR_LIST_CACHE.pop((int(chat_id), kind), None)
+    except Exception:
+        pass
+
+
 def _gr_list_add(chat_id, kind: str, item, meta: str = "") -> bool:
     try:
         with db_cursor() as c:
             c.execute("INSERT INTO group_admin_lists (chat_id, kind, item, meta) VALUES (%s,%s,%s,%s) "
                       "ON CONFLICT (chat_id, kind, item) DO UPDATE SET meta=EXCLUDED.meta",
                       (int(chat_id), kind, str(item)[:190], str(meta or "")[:2000]))
+        _gr_list_inval(chat_id, kind)
         return True
     except Exception as e:
         logger.warning(f"[GROUPADM] افزودن به لیست ناموفق: {_err_cause(e)}")
@@ -12597,36 +12746,61 @@ def _gr_list_del(chat_id, kind: str, item) -> bool:
         with db_cursor() as c:
             c.execute("DELETE FROM group_admin_lists WHERE chat_id=%s AND kind=%s AND item=%s",
                       (int(chat_id), kind, str(item)[:190]))
+        _gr_list_inval(chat_id, kind)
         return True
     except Exception:
         return False
 
 
 def _gr_list_get(chat_id, kind: str) -> list:
+    ck = None
+    try:
+        ck = (int(chat_id), kind)
+        v = _GR_LIST_CACHE.get(ck)
+        if v is not None:
+            return list(v)
+    except Exception:
+        ck = None
     try:
         with db_cursor() as c:
             c.execute("SELECT item, meta FROM group_admin_lists WHERE chat_id=%s AND kind=%s ORDER BY created_at",
                       (int(chat_id), kind))
-            return [(r["item"], r.get("meta") or "") for r in (c.fetchall() or [])]
+            rows = [(r["item"], r.get("meta") or "") for r in (c.fetchall() or [])]
     except Exception:
         return []
+    if ck is not None:
+        try:
+            _GR_LIST_CACHE[ck] = rows
+        except Exception:
+            pass
+    return list(rows)
 
 
 def _gr_list_clear(chat_id, kind: str) -> int:
     try:
         with db_cursor() as c:
             c.execute("DELETE FROM group_admin_lists WHERE chat_id=%s AND kind=%s", (int(chat_id), kind))
-            return c.rowcount
+            n = c.rowcount
+        _gr_list_inval(chat_id, kind)
+        return n
     except Exception:
         return 0
 
 
 def _gr_is_vip(chat_id, user_id) -> bool:
-    """کاربر ویژه (معاف از قفل‌ها و اخطار)؟"""
+    """کاربر ویژه (معاف از قفل‌ها، فیلتر و اخطار)؟ — یک کوئری (قبلاً فهرست دوبار خوانده می‌شد)."""
     try:
-        return _gr_list_get(chat_id, "vip") and any(str(i) == str(user_id) for i, _m in _gr_list_get(chat_id, "vip"))
+        return any(str(i) == str(user_id) for i, _m in _gr_list_get(chat_id, "vip"))
     except Exception:
         return False
+
+
+def _gr_filter_words(chat_id) -> list:
+    """فهرستِ کلمه‌های ممنوعِ این گروه (lowercase) — «فیلتر کلمه» با این اجرا می‌شود."""
+    try:
+        return [str(w).lower() for w, _m in _gr_list_get(chat_id, "filter") if w]
+    except Exception:
+        return []
 
 
 def _gr_vip_set(chat_id, user_id, on: bool) -> bool:
@@ -12714,15 +12888,19 @@ _GR_LOCKS = [
     ("command", "⌨️ دستورها", lambda m, t: (t or "").strip().startswith("/")),
     ("bot", "🤖 پیام ربات‌ها", lambda m, t: bool(getattr(getattr(m, "from_user", None), "is_bot", False))),
     ("anonymous", "🕶️ پیام ناشناس", lambda m, t: getattr(getattr(m, "sender_chat", None), "id", None) is not None),
-    ("service", "🔔 پیام سرویسی", lambda m, t: bool(getattr(m, "new_chat_members", None))),
+    ("service", "🔔 پیام سرویسی", lambda m, t: bool(getattr(m, "new_chat_members", None)
+                                                    or getattr(m, "left_chat_member", None)
+                                                    or getattr(m, "new_chat_title", None)
+                                                    or getattr(m, "new_chat_photo", None)
+                                                    or getattr(m, "pinned_message", None))),
 ]
 
 _GR_GUARD_FIELDS = ("night", "flood", "warnmax", "require")
 _GR_GUARD_HELP = {
-    "night": "🌙 ساعتِ شروع و پایان را بنویس: «23 7»",
-    "flood": "🌊 سقفِ پیام در بازه را بنویس (۰ = خاموش)",
-    "warnmax": "⚠️ سقفِ اخطار را بنویس (مثلاً ۳)",
-    "require": "🔗 یوزرنیم یا آیدیِ کانال را بنویس (خالی = برداشتنِ اجبار)",
+    "night": "🌙 ساعتِ شروع و پایان رو بنویس: «23 7» · خاموش‌کردن: «0»",
+    "flood": "🌊 سقفِ پیام تو بازه رو بنویس (۰ = خاموش)",
+    "warnmax": "⚠️ سقفِ اخطار رو بنویس (مثلاً ۳)",
+    "require": "🔗 یوزرنیمِ کانال رو بنویس: «@mychannel» · برداشتنِ اجبار: «0»",
 }
 
 _GR_LOCK_NAMES = {k: n for k, n, _f in _GR_LOCKS}
@@ -12735,7 +12913,9 @@ for _k, _n, _f in _GR_LOCKS:
 
 
 def _gr_locks_on(chat_id) -> set:
-    """قفل‌های روشنِ این گروه (از کشِ درون‌حافظه‌ای)."""
+    """قفل‌های روشنِ این گروه (از کشِ درون‌حافظه‌ای).
+    همیشه «کپی» برمی‌گرداند: فراخوان‌ها (مثل _gr_lock_toggle) قبلاً خودِ setِ داخلِ کش را
+    درجا تغییر می‌دادند ⇒ نشتی/رقبت بین تردها و ناهمگامی با دیتابیس."""
     try:
         v = _GR_LOCK_CACHE.get(int(chat_id))
     except Exception:
@@ -12747,15 +12927,15 @@ def _gr_locks_on(chat_id) -> set:
             _GR_LOCK_CACHE[int(chat_id)] = v
         except Exception:
             pass
-    return v
+    return set(v)
 
 
 def _gr_locks_save(chat_id, locks: set) -> None:
-    _gp_cfg_set(chat_id, _GR_LOCKS_KEY, ",".join(sorted(x for x in locks if x)))
-    try:
-        _GR_LOCK_CACHE[int(chat_id)] = set(locks)
-    except Exception:
-        pass
+    if _gp_cfg_set(chat_id, _GR_LOCKS_KEY, ",".join(sorted(x for x in locks if x))):
+        try:
+            _GR_LOCK_CACHE[int(chat_id)] = set(locks)   # فقط اگر در دیتابیس ذخیره شد
+        except Exception:
+            pass
 
 
 def _gr_lock_toggle(chat_id, key: str, on: bool) -> bool:
@@ -12769,10 +12949,14 @@ def _gr_lock_toggle(chat_id, key: str, on: bool) -> bool:
 
 
 def _gr_lock_match(m) -> str:
-    """نامِ قفلی که این پیام نقضش می‌کند (یا '')."""
+    """نامِ قفلی که این پیام نقضش می‌کند (یا ''). فهرستِ قفل‌ها یک‌بار خوانده می‌شود
+    (قبلاً برای هر یک از ۲۸ قفل، جداگانه از کش خوانده می‌شد)."""
     t = _gr_msg_text(m)
+    on = _gr_locks_on(getattr(getattr(m, "chat", None), "id", 0) or 0)
+    if not on:
+        return ""
     for key, _name, fn in _GR_LOCKS:
-        if key not in _gr_locks_on(getattr(getattr(m, "chat", None), "id", 0) or 0):
+        if key not in on:
             continue
         try:
             if fn(m, t):
@@ -12901,15 +13085,21 @@ def _gr_user_link(m, uid, name: str = "") -> str:
         return html.escape(str(uid))
 
 
-_GR_EXTRA_LABELS = {"flood": "ضد رگبار", "join": "عضویت اجباری"}
+_GR_EXTRA_LABELS = {"flood": "ضد رگبار", "join": "عضویت اجباری", "filter": "فیلتر کلمه"}
 
 
 def _gr_delete_and_warn(m, lock_key: str, reason: str = "") -> None:
-    """پیامِ نقض‌کننده را پاک می‌کند و به فرستنده هشدار می‌دهد."""
+    """پیامِ نقض‌کننده را پاک می‌کند و به فرستنده هشدار می‌دهد.
+    پیام همین‌جا در _GR_LOCKED علامت می‌خورد (قبلاً فقط قفل‌های محتوایی علامت می‌خوردند و
+    هندلرهای دیگر — هوش مصنوعی/اینستاگرام و … — به پیامِ حذف‌شدهٔ flood/join/filter جواب می‌دادند)."""
     chat = getattr(m, "chat", None)
     cid = getattr(chat, "id", None)
     uid = getattr(getattr(m, "from_user", None), "id", None)
     name = html.escape(str(getattr(getattr(m, "from_user", None), "first_name", "") or ""))
+    try:
+        _GR_LOCKED[(int(cid), int(m.message_id))] = lock_key
+    except Exception:
+        pass
 
     def _job():
         try:
@@ -12936,55 +13126,102 @@ def _gr_delete_and_warn(m, lock_key: str, reason: str = "") -> None:
 
 
 def _gr_locks_dispatch(m) -> None:
-    """بررسیِ قفل‌ها برای هر پیامِ گروه (از شنوندهٔ سراسری)."""
+    """بررسیِ قفل‌ها برای هر پیامِ گروه (از شنوندهٔ سراسری).
+
+    ترتیب مهم است: «حذف پیام» برگشت‌ناپذیر است، پس اول معافیت‌ها قطعی بررسی می‌شوند
+    (مالک ربات، خودِ ربات، ادمین/صاحب گروه، کاربر ویژه) و بعد ضد رگبار، عضویت اجباری،
+    فیلتر کلمه و قفل‌های محتوایی. اگر بررسیِ ادمین بودن به خطای موقت تلگرام (۴۲۹/قطعی)
+    بخورد، پیام حذف نمی‌شود — قبلاً نتیجهٔ خطا به‌شکل «ادمین نیست» کش می‌شد و تا ۲ دقیقه
+    پیامِ لینک/محتوای خودِ ادمین هم پاک می‌شد."""
     try:
         chat = getattr(m, "chat", None)
         if chat is None or getattr(chat, "type", "") not in ("group", "supergroup"):
             return
         cid = chat.id
-        uid = getattr(getattr(m, "from_user", None), "id", None)
+        fu = getattr(m, "from_user", None)
+        uid = getattr(fu, "id", None)
         if uid is None:
+            # پیامِ بدونِ from (پستِ کانالِ فورواردشده و …): فقط «قفلِ پیام ناشناس» شاملش می‌شود.
+            # قبلاً همین‌جا return می‌شد و قفلِ anonymous هیچ‌وقت کار نمی‌کرد.
+            scid = getattr(getattr(m, "sender_chat", None), "id", None)
+            if scid is None or scid == cid:
+                return                # نبودِ فرستنده، یا ادمینِ ناشناسِ خودِ گروه ⇒ معاف
+            if "anonymous" in _gr_locks_on(cid):
+                _gr_delete_and_warn(m, "anonymous")
+                logger.info(f"[GROUPADM] قفل anonymous اجرا شد chat={cid} sender_chat={scid}")
             return
         if uid == _get_bot_id():
             return
-        # ۱) ضد رگبار (مستقل از قفل‌ها)
         try:
-            if _gr_flood_check(cid, uid):
+            if int(uid) == int(ADMIN_ID):     # مالکِ ربات هم مثل ادمینِ گروه معاف است
+                return
+        except Exception:
+            pass
+        # اول ببین اصلاً چیزی در این گروه فعال است که «منجر به حذفِ پیام» شود؟
+        # اگر هیچ‌کدام فعال نباشد، حتی یک فراخوانِ API هم زده نمی‌شود (هر پیام هزینه دارد).
+        on_locks = _gr_locks_on(cid)
+        try:
+            words = _gr_filter_words(cid)
+        except Exception:
+            words = []
+        try:
+            join_ch = _gr_require_channel(cid)
+        except Exception:
+            join_ch = ""
+        try:
+            flood_on = int(_gp_cfg_get(cid, "flood_max", "0") or 0) > 0
+        except Exception:
+            flood_on = False
+        if not (on_locks or words or join_ch or flood_on):
+            return
+        # معافیت‌ها — پیش از هر حذفی:
+        #   True  ⇒ ادمین/صاحب است
+        #   None  ⇒ بررسی ممکن نبود (خطای تلگرام) ⇒ حذف نکن؛ دفعهٔ بعد دوباره تلاش می‌شود
+        #   False ⇒ کاربر عادی است و بررسی‌های پایین اجرا می‌شوند
+        try:
+            if _gr_admin_check(cid, uid) is not False:
+                return
+        except Exception:
+            return
+        try:
+            if _gr_is_vip(cid, uid):
+                return
+        except Exception:
+            pass
+        # ۱) ضد رگبار (مستقل از قفل‌ها) — ادمین/ویژه بالا معاف شدند
+        try:
+            if flood_on and _gr_flood_check(cid, uid):
                 _gr_delete_and_warn(m, "flood", "پیام‌های پشت‌سرهم مجاز نیست.")
                 return
         except Exception:
             pass
         # ۲) عضویتِ اجباریِ همین گروه
         try:
-            if _gr_require_channel(cid) and not _gr_check_join(cid, uid):
+            if join_ch and not _gr_check_join(cid, uid):
                 _gr_delete_and_warn(m, "join", "اول عضوِ کانال شو.")
                 return
         except Exception:
             pass
-        if not _gr_locks_on(cid):
+        # ۳) فیلترِ کلمه («فیلتر <کلمه>») — در راهنما وعده داده شده بود ولی هیچ‌جا اجرا نمی‌شد
+        try:
+            if words:
+                low = (_gr_msg_text(m) or "").lower()
+                hit = next((w for w in words if w in low), "")
+                if hit:
+                    _gr_delete_and_warn(m, "filter", f"کلمهٔ «{html.escape(hit)}» در این گروه ممنوع است.")
+                    return
+        except Exception:
+            pass
+        # ۴) قفل‌های محتوایی
+        if not on_locks:
             return
-        if getattr(getattr(m, "from_user", None), "is_bot", False):
-            lock_key = "bot" if "bot" in _gr_locks_on(cid) else ""
+        if getattr(fu, "is_bot", False):
+            lock_key = "bot" if "bot" in on_locks else ""   # رباتِ دیگر: فقط «قفل ربات»
         else:
             lock_key = _gr_lock_match(m)
         if not lock_key:
             return
-        # ادمین‌ها و کاربران ویژه معاف‌اند
-        try:
-            if _gr_is_admin_cached(cid, uid):
-                return
-        except Exception:
-            pass
-        try:
-            if _gr_is_vip(cid, uid):
-                return
-        except Exception:
-            pass
-        try:
-            _GR_LOCKED[(cid, m.message_id)] = lock_key
-        except Exception:
-            pass
-        _gr_delete_and_warn(m, lock_key)
+        _gr_delete_and_warn(m, lock_key)      # علامت‌گذاریِ _GR_LOCKED داخلِ خودش انجام می‌شود
         if _gr_strict_on(cid):
             try:
                 _gr_restrict(cid, uid, True, 3600, "حالت سخت‌گیرانه")
@@ -12995,24 +13232,39 @@ def _gr_locks_dispatch(m) -> None:
         logger.debug(f"[GROUPADM] بررسی قفل‌ها: {_err_cause(e)}")
 
 
-def _gr_is_admin_cached(chat_id, uid) -> bool:
-    """ادمین/صاحبِ گروه؟ (با کشِ کوتاه تا هر پیام کوئری نرود)"""
+_GR_ADMIN_CACHE = TTLCache(maxsize=4000, ttl=120)   # (chat_id, uid) → True/False؛ نتیجهٔ «خطا» هرگز کش نمی‌شود
+
+
+def _gr_admin_check(chat_id, uid):
+    """True = ادمین/صاحب · False = کاربر عادی · None = بررسی ممکن نبود (خطای تلگرام).
+    خطاهای گذرا (۴۲۹/قطعی شبکه) قبلاً به‌شکل False کش می‌شدند و تا ۲ دقیقه باعث پاک‌شدنِ
+    پیامِ خودِ ادمین‌ها می‌شدند؛ حالا کش نمی‌شوند و فراخوان تصمیم می‌گیرد با None چه کند."""
     try:
         ck = (int(chat_id), int(uid))
     except Exception:
-        return False
+        return None
     v = _GR_ADMIN_CACHE.get(ck)
-    if v is None:
-        ok, mem = _enf_call(bot.get_chat_member, chat_id, uid)
-        v = bool(ok and getattr(mem, "status", "") in ("administrator", "creator"))
-        try:
-            _GR_ADMIN_CACHE[ck] = v
-        except Exception:
-            pass
-    return bool(v)
+    if v is not None:
+        return bool(v)
+    ok, mem = _enf_call(bot.get_chat_member, chat_id, uid)
+    if not ok:
+        logger.info(f"[GROUPADM] getChatMember ناموفق chat={chat_id} uid={uid}: {_fs_safe_err(mem)}")
+        return None
+    v = getattr(mem, "status", "") in ("administrator", "creator")
+    try:
+        _GR_ADMIN_CACHE[ck] = v
+    except Exception:
+        pass
+    return v
 
 
-_GR_ADMIN_CACHE = TTLCache(maxsize=4000, ttl=120)
+def _gr_is_admin_cached(chat_id, uid) -> bool:
+    """ادمین/صاحبِ گروه؟ (با کشِ کوتاه تا هر پیام کوئری نرود)
+    برای دستورهای مدیریتی: فقط Trueِ قطعی قبول است؛ «نتوانستم بررسی کنم» ⇒ False."""
+    try:
+        return _gr_admin_check(chat_id, uid) is True
+    except Exception:
+        return False
 
 
 def _gr_msg_locked(m) -> bool:
@@ -13026,23 +13278,60 @@ def _gr_msg_locked(m) -> bool:
 # ──────────────────────────────────────────────────────────────────────────────
 #  عضویت اجباریِ مخصوصِ گروه  +  احراز هویت  +  قفل ربات
 # ──────────────────────────────────────────────────────────────────────────────
+def _gr_norm_channel(raw) -> str:
+    """ورودیِ کاربر ⇒ «@username» یا «-100…»؛ نامعتبر ⇒ «».
+    فقط یوزرنیم، آیدیِ عددیِ کانال و لینکِ t.me/یوزرنیم پذیرفته می‌شود (لینکِ سایت‌های دیگر، مثل اینستاگرام، رد می‌شود).
+    تلگرام برای getChatMember یوزرنیم را با «@» می‌خواهد؛ بدونِ آن «chat not found» می‌دهد و اجبار بی‌صدا کار نمی‌کرد."""
+    t = _gp_digits_en(raw).strip()
+    if not t:
+        return ""
+    t = t.split()[0]
+    if re.fullmatch(r"-100\d{5,}", t):
+        return t
+    m = re.fullmatch(r"(?:https?://)?(?:www\.)?(?:t|telegram)\.me/([A-Za-z][A-Za-z0-9_]{4,31})/?(?:\?\S*)?", t, re.I)
+    if m:
+        return "@" + m.group(1)
+    m = re.fullmatch(r"@?([A-Za-z][A-Za-z0-9_]{4,31})", t)
+    if m:
+        return "@" + m.group(1)
+    return ""
+
+
 def _gr_require_channel(chat_id) -> str:
-    return _gp_cfg_get(chat_id, "require_channel", "") or ""
+    return _gr_norm_channel(_gp_cfg_get(chat_id, "require_channel", "") or "")
+
+
+_GR_JOIN_CACHE = TTLCache(maxsize=4000, ttl=300)   # (کانال، کاربر) → True؛ فقط نتیجهٔ مثبت کش می‌شود
 
 
 def _gr_check_join(chat_id, user_id) -> bool:
-    """عضوِ کانالِ اجباریِ این گروه هست؟ (اگر کانال تنظیم نشده ⇒ True)"""
+    """عضوِ کانالِ اجباریِ این گروه هست؟ (اگر کانال تنظیم نشده ⇒ True)
+    نتیجهٔ مثبت کش می‌شود تا برای هر پیام به API نرویم (۴۲۹ ⇒ بررسی‌های بعدی هم خراب
+    می‌شدند)؛ نتیجهٔ منفی کش نمی‌شود تا بلافاصله پس از عضو شدن، پیام‌ها پاک نشوند."""
     ch = _gr_require_channel(chat_id)
     if not ch:
         return True
+    ck = None
+    try:
+        ck = (ch, int(user_id))
+        if _GR_JOIN_CACHE.get(ck):
+            return True
+    except Exception:
+        ck = None
     try:
         ok, mem = _enf_call(bot.get_chat_member, ch, int(user_id))
         if not ok:
             return True            # بررسی ممکن نبود ⇒ پیام را سخت‌گیرانه حذف نکن
         st = getattr(mem, "status", "")
-        return st in ("member", "administrator", "creator", "restricted")
+        joined = st in ("member", "administrator", "creator", "restricted")
     except Exception:
         return True
+    if joined and ck is not None:
+        try:
+            _GR_JOIN_CACHE[ck] = True
+        except Exception:
+            pass
+    return joined
 
 
 def _gr_captcha_on(chat_id) -> bool:
@@ -13148,7 +13437,9 @@ def _gr_bot_lock(update) -> None:
         adder = getattr(update, "from_user", None)
         if adder is not None and not getattr(adder, "is_bot", False):
             try:
-                if not _gr_is_admin_cached(cid, adder.id):
+                # فقط وقتی مطمئنیم ادمین نیست بن می‌شود؛ اگر بررسی ممکن نبود (خطای تلگرام)
+                # کسی بن نمی‌شود — بن برگشت‌پذیرِ بی‌صدا نیست و اشتباهش پرهزینه است.
+                if _gr_admin_check(cid, adder.id) is False:
                     _gr_ban(cid, adder.id, True, 0, "افزودن ربات")
             except Exception:
                 pass
@@ -13247,7 +13538,7 @@ def _gr_stats(chat_id) -> str:
     try:
         ok, cnt = _enf_call(bot.get_chat_member_count, chat_id)
         if ok:
-            lines.append(f"👥 اعضا: <b>{cnt}</b>")
+            lines.append(f"👥 اعضا: <b>{_gp_fa(cnt)}</b>")
     except Exception:
         pass
     top = []
@@ -13255,7 +13546,7 @@ def _gr_stats(chat_id) -> str:
         with db_cursor() as c:
             c.execute("SELECT COUNT(*) AS n FROM group_messages WHERE chat_id=%s", (int(chat_id),))
             n = (c.fetchone() or {}).get("n") or 0
-            lines.append(f"💬 پیام‌های ثبت‌شده: <b>{int(n)}</b>")
+            lines.append(f"💬 پیام‌های ثبت‌شده: <b>{_gp_fa(int(n))}</b>")
             c.execute("SELECT author, COUNT(*) AS n FROM group_messages WHERE chat_id=%s "
                       "GROUP BY author ORDER BY n DESC LIMIT 5", (int(chat_id),))
             top = c.fetchall() or []
@@ -13263,14 +13554,14 @@ def _gr_stats(chat_id) -> str:
             lines.append("")
             lines.append("🏅 پرحرف‌ترین‌ها:")
             for r in top:
-                lines.append(f"• {html.escape(str(r.get('author') or '')[:24])} — <b>{int(r.get('n') or 0)}</b>")
+                lines.append(f"• {html.escape(str(r.get('author') or '')[:24])} — <b>{_gp_fa(int(r.get('n') or 0))}</b>")
     except Exception:
         pass
     locks = _gr_locks_on(chat_id)
-    lines += ["", f"🔒 قفل‌های روشن: <b>{len(locks)}</b>"]
+    lines += ["", f"🔒 قفل‌های روشن: <b>{_gp_fa(len(locks))}</b>"]
     if locks:
         lines.append(" • " + " • ".join(html.escape(_GR_LOCK_NAMES.get(x, x)) for x in sorted(locks)))
-    lines.append(f"🚫 ضد اسپم: {_GP_SPAM_TEXT.get(_gp_spam_mode(chat_id), '🟢 عادی')}")
+    lines.append(f"🚫 ضد اسپم: {_GP_SPAM_TEXT.get(_gp_spam_mode(chat_id), '✅ عادی')}")
     return "\n".join(lines)
 
 
@@ -13388,14 +13679,14 @@ def handle_group_admin_cmd(msg: types.Message):
                 return
             on = (low == "قفل")
             _gr_lock_toggle(cid, key, on)
-            bot.reply_to(msg, f"{'🔒 قفل شد' if on else '🔓 باز شد'}: {_GR_LOCK_NAMES.get(key, key)}")
+            bot.reply_to(msg, f"{'✅ قفل روشن شد' if on else '⛔️ قفل خاموش شد'}: {_GR_LOCK_NAMES.get(key, key)}")
             return
 
         if cmd in ("قفل ها", "قفلها"):
             on = _gr_locks_on(cid)
             rows = []
             for k, n, _f in _GR_LOCKS:
-                rows.append(f"{'🔒' if k in on else '▫️'} {n}")
+                rows.append(f"{_gp_mark(k in on)} {_gp_name(n)}")
             bot.reply_to(msg, "🔒 <b>قفل‌های این گروه</b>\n" + "\n".join(rows))
             return
 
@@ -13559,13 +13850,19 @@ def handle_group_admin_cmd(msg: types.Message):
             return
 
         if cmd == "قفل شب":
-            nums = re.findall(r"\d+", rest)
-            if len(nums) >= 2:
-                _gp_cfg_set(cid, "night_from", str(int(nums[0])))
-                _gp_cfg_set(cid, "night_to", str(int(nums[1])))
-                bot.reply_to(msg, f"🌙 قفلِ شب از {int(nums[0]):02d} تا {int(nums[1]):02d} تنظیم شد.")
+            _t = _gp_digits_en(rest).strip().lower()
+            if _t in _GP_OFF_WORDS:
+                _gp_cfg_set(cid, "night_from", "0")
+                _gp_cfg_set(cid, "night_to", "0")
+                bot.reply_to(msg, "🌙 قفلِ شب خاموش شد.")
+                return
+            nums = [int(x) for x in re.findall(r"\d+", _t)[:2]]
+            if len(nums) == 2 and all(0 <= x <= 23 for x in nums) and nums[0] != nums[1]:
+                _gp_cfg_set(cid, "night_from", str(nums[0]))
+                _gp_cfg_set(cid, "night_to", str(nums[1]))
+                bot.reply_to(msg, f"🌙 قفلِ شب از {nums[0]:02d} تا {nums[1]:02d} تنظیم شد.")
             else:
-                bot.reply_to(msg, "⚠️ ساعت‌ها را بنویس: «قفل شب 23 تا 7»")
+                bot.reply_to(msg, "⚠️ ساعت‌ها را بنویس: «قفل شب 23 تا 7» (۰ تا ۲۳) · برای خاموش‌کردن: «قفل شب خاموش»")
             return
 
         if cmd == "تنظیم":
@@ -13580,8 +13877,14 @@ def handle_group_admin_cmd(msg: types.Message):
             if key not in known:
                 bot.reply_to(msg, "⚠️ این تنظیم شناخته نشد. معتبرها: " + " · ".join(known.keys()))
                 return
+            if key == "require_channel":
+                _ch = _gr_norm_channel(val)
+                if val and val.strip().lower() not in _GP_OFF_WORDS and not _ch:
+                    bot.reply_to(msg, "⚠️ کانال را به‌شکل «@یوزرنیم» یا لینکِ «t.me/…» بنویس.")
+                    return
+                val = _ch
             _gp_cfg_set(cid, key, val)
-            bot.reply_to(msg, f"✅ «{known[key]}» روی <code>{html.escape(val)}</code> تنظیم شد.")
+            bot.reply_to(msg, f"✅ «{known[key]}» روی <code>{html.escape(val or '—')}</code> تنظیم شد.")
             return
     except Exception as e:
         logger.warning(f"[GROUPADM] خطای دستور: {_err_cause(e)}")
@@ -13597,21 +13900,24 @@ def _gr_view_locks(chat, owner, note: str = ""):
     cid = chat.id
     on = _gr_locks_on(cid)
     lines = ["🔒 <b>قفل‌های گروه</b>", "",
-             "هر قفلِ روشن، پیام‌های هم‌نوعش را خودکار پاک می‌کند.",
-             "🔒 روشن · ▫️ خاموش — روی هر دکمه بزن تا عوض شود.",
-             "ادمین‌ها و کاربران ویژه از قفل‌ها معاف‌اند.",
-             f"الان <b>{len(on)}</b> قفل روشن است."]
+             "هر چیزی که تو گروه نمی‌خوای رو قفل کن؛ پیامش خودکار پاک می‌شه.", "",
+             "<b>چطور استفاده کنم؟</b>",
+             "روی هر قفل بزن تا عوض بشه (✅ روشن · ⛔️ خاموش)",
+             "«🔓 باز کردنِ همه» همهٔ قفل‌ها رو یه‌جا خاموش می‌کنه", "",
+             f"📊 الان <b>{_gp_fa(len(on))}</b> قفل روشنه", "",
+             "<blockquote>ادمین‌ها و کاربران ویژه از قفل‌ها معاف‌ان\n"
+             "اگه «سخت‌گیرانه» (تو گاردها) روشن باشه، ناقضِ قفل یه ساعت هم سکوت می‌شه\n"
+             "ربات باید دسترسیِ «حذف پیام» داشته باشه</blockquote>"]
     kb = InlineKeyboardMarkup()
     row = []
     for k, n, _f in _GR_LOCKS:
-        mark = "🔒" if k in on else "▫️"
-        row.append(_gp_btn(f"{mark} {n}", owner, "gl", k))
+        row.append(_gp_btn(f"{_gp_mark(k in on)} {_gp_name(n)}", owner, "gl", k))
         if len(row) == 2:
             kb.row(*row)
             row = []
     if row:
         kb.row(*row)
-    kb.row(_gp_btn("🔓 بازکردنِ همهٔ قفل‌ها", owner, "gla"))
+    kb.row(_gp_btn("🔓 باز کردنِ همه", owner, "gla"))
     if note:
         lines += ["", note]
     kb.row(*_gp_footer(owner))
@@ -13620,30 +13926,44 @@ def _gr_view_locks(chat, owner, note: str = ""):
 
 def _gr_view_guards(chat, owner, note: str = ""):
     cid = chat.id
+    mk = _gp_mark
     strict = _gp_cfg_get(cid, "strict", "0") == "1"
     botlock = _gp_cfg_get(cid, "bot_lock", "0") == "1"
     captcha = _gp_cfg_get(cid, "captcha", "0") == "1"
-    flood = _gp_cfg_get(cid, "flood_max", "0") or "0"
+    flood = (_gp_cfg_get(cid, "flood_max", "0") or "0").strip()
+    flood_on = flood not in ("", "0")
     warnmax = _gp_cfg_get(cid, "warn_max", "3") or "3"
-    night_f = _gp_cfg_get(cid, "night_from", "") or ""
-    night_t = _gp_cfg_get(cid, "night_to", "") or ""
-    req = _gp_cfg_get(cid, "require_channel", "") or ""
-    mk = lambda b: "✅" if b else "⛔️"
+    night_f = (_gp_cfg_get(cid, "night_from", "") or "").strip()
+    night_t = (_gp_cfg_get(cid, "night_to", "") or "").strip()
+    night_on = bool(night_f and night_t and night_f != night_t)
+    req = _gr_require_channel(cid)
+    req_raw = (_gp_cfg_get(cid, "require_channel", "") or "").strip()
     lines = ["🚪 <b>گاردهای گروه</b>", "",
-             "محافظ‌های خودکار در برابر شلوغی و ورودِ ناخواسته.",
-             "✅/⛔️ دکمه‌ها را بزن تا عوض شوند؛ دکمه‌های عددی مقدار را از خودت می‌گیرند.",
-             "",
-             "🛠 سخت‌گیرانه: ناقضِ قفل، سکوت هم می‌شود",
-             "🔐 احراز هویت: عضو جدید تا تأیید ساکت است",
-             "🌊 ضد رگبار: پیامِ پشت‌سرهمِ زیاد ⇒ سکوت"]
+             "محافظ‌های خودکار؛ یه بار تنظیمشون کن و دیگه کاری نداری.", "",
+             "<b>چطور استفاده کنم؟</b>",
+             "✅ روشن · ⛔️ خاموش — دکمه‌ای که فقط ✅/⛔️ داره با زدن عوض می‌شه",
+             "دکمه‌ای که مقدار داره (عدد، ساعت، کانال) رو بزنی، مقدارِ جدید رو همین‌جا می‌فرستی", "",
+             "🛠 <b>سخت‌گیرانه</b> 👈 ناقضِ قفل، یه ساعت هم سکوت می‌شه",
+             "🤖 <b>قفل ربات</b> 👈 رباتِ اضافه‌شده بن می‌شه",
+             "🔐 <b>احراز هویت</b> 👈 عضو جدید تا تأیید ساکته",
+             "🌊 <b>ضد رگبار</b> 👈 پیامِ پشت‌سرهمِ بیشتر از این عدد ⇒ سکوت (۰ = خاموش)",
+             "⚠️ <b>اخطار</b> 👈 وقتی اخطارها به این عدد برسه ⇒ سکوت",
+             "🌙 <b>قفل شب</b> 👈 گروه شب بسته و صبح باز می‌شه (مثلاً «23 7»؛ «0» = خاموش)",
+             "🔗 <b>کانال</b> 👈 عضو اون کانال نباشی، پیامت پاک می‌شه (مثلاً «@mychannel»؛ «0» = برداشتن)", "",
+             "<blockquote>برای کانال اجباری، ربات باید تو اون کانال ادمین باشه\n"
+             "مقدار رو که فرستادی همون‌جا ثبت می‌شه؛ «لغو» بنویسی منصرف می‌شی</blockquote>"]
+    if req_raw and not req:
+        lines += ["", "⚠️ کانالِ ذخیره‌شده معتبر نبود (فقط @یوزرنیم یا لینکِ t.me قبوله)؛ دوباره تنظیمش کن."]
     kb = InlineKeyboardMarkup()
     kb.row(_gp_btn(f"{mk(strict)} سخت‌گیرانه", owner, "gg", "strict"),
            _gp_btn(f"{mk(botlock)} قفل ربات", owner, "gg", "bot_lock"))
     kb.row(_gp_btn(f"{mk(captcha)} احراز هویت", owner, "gg", "captcha"),
-           _gp_btn(f"🌊 ضد رگبار: {flood if flood != '0' else 'خاموش'}", owner, "gg", "flood"))
-    kb.row(_gp_btn(f"⚠️ اخطار: {warnmax}", owner, "gg", "warnmax"),
-           _gp_btn(f"🌙 قفل شب: {night_f}→{night_t}" if night_f and night_t else "🌙 قفل شب: خاموش", owner, "gg", "night"))
-    kb.row(_gp_btn(("🔗 کانال: " + req[:16]) if req else "🔗 کانال اجباری", owner, "gg", "require"))
+           _gp_btn(f"{mk(flood_on)} ضد رگبار" + (f" · {_gp_fa(flood)}" if flood_on else ""),
+                   owner, "gg", "flood"))
+    kb.row(_gp_btn(f"✅ اخطار · {_gp_fa(warnmax)}", owner, "gg", "warnmax"),
+           _gp_btn(f"{mk(night_on)} قفل شب" + (f" · {_gp_fa(night_f)} تا {_gp_fa(night_t)}" if night_on else ""),
+                   owner, "gg", "night"))
+    kb.row(_gp_btn(f"{mk(bool(req))} کانال" + (f" · {req[:16]}" if req else " اجباری"), owner, "gg", "require"))
     if note:
         lines += ["", note]
     kb.row(*_gp_footer(owner))
@@ -13652,24 +13972,31 @@ def _gr_view_guards(chat, owner, note: str = ""):
 
 def _gr_view_welcome(chat, owner, note: str = ""):
     cid = chat.id
+    mk = _gp_mark
     won = _gp_cfg_get(cid, "welcome_on", "1") != "0"
     wtag = _gp_cfg_get(cid, "welcome_tag", "1") == "1"
     wdel = _gp_cfg_get(cid, "welcome_del", "0") == "1"
     rules = _gr_rules_text(cid)
     reps = _gr_auto_replies(cid)
-    mk = lambda b: "✅" if b else "⛔️"
     lines = ["💬 <b>خوشامد و قوانین</b>", "",
-             "پیامِ خوشامد برای عضو جدید، قوانینِ گروه و پاسخ‌های خودکار.",
-             "برای نامِ عضو در متنِ خوشامد از <code>{name}</code> استفاده کن.",
-             "برای عوض‌کردنِ متن‌ها دکمه را بزن و متنِ جدید را همین‌جا بفرست.",
-             "",
-             f"📜 قوانین: {'ثبت شده' if rules else 'ثبت نشده'} · 🤖 پاسخ خودکار: {len(reps)}"]
+             "به عضو جدید خوشامد بگو، قوانین رو ثبت کن و برای کلمه‌ها جوابِ آماده بذار.", "",
+             "<b>چطور استفاده کنم؟</b>",
+             "✅/⛔️ رو بزن تا عوض بشه",
+             "دکمه‌های ✎ رو که بزنی، متنِ جدید رو همین‌جا می‌فرستی", "",
+             "👋 <b>خوشامد</b> 👈 به عضو جدید پیام می‌ده",
+             "🏷 <b>تگِ زنده</b> 👈 اسمِ عضو تو خوشامد منشن می‌شه",
+             "🧹 <b>حذف پیام ورود</b> 👈 پیامِ سرویسیِ «عضو جدید» پاک می‌شه",
+             "✎ <b>متنِ خوشامد</b> 👈 تا ۹۰۰ حرف؛ برای اسمِ عضو بنویس <code>{name}</code>",
+             "✎ <b>قوانین</b> 👈 هر کی تو گروه بنویسه «قوانین»، می‌بینه",
+             "✎ <b>پاسخ خودکار</b> 👈 قالب «کلمه | پاسخ»؛ حذف: «کلمه |»", "",
+             f"📜 قوانین: {'ثبت شده' if rules else 'ثبت نشده'} · 🤖 پاسخ خودکار: {_gp_fa(len(reps))}", "",
+             "<blockquote>«لغو» بنویسی از فرستادنِ متن منصرف می‌شی</blockquote>"]
     kb = InlineKeyboardMarkup()
     kb.row(_gp_btn(f"{mk(won)} خوشامد", owner, "gw", "welcome_on"),
            _gp_btn(f"{mk(wtag)} تگِ زنده", owner, "gw", "welcome_tag"))
-    kb.row(_gp_btn(f"{mk(wdel)} حذفِ پیامِ «عضو جدید»", owner, "gw", "welcome_del"))
-    kb.row(_gp_btn("✎ متنِ خوشامد", owner, "gww"), _gp_btn("📜 متنِ قوانین", owner, "gwr"))
-    kb.row(_gp_btn(f"🤖 پاسخ خودکار ({len(reps)})", owner, "gwa"))
+    kb.row(_gp_btn(f"{mk(wdel)} حذف پیام ورود", owner, "gw", "welcome_del"))
+    kb.row(_gp_btn("✎ متنِ خوشامد", owner, "gww"), _gp_btn("✎ قوانین", owner, "gwr"))
+    kb.row(_gp_btn(f"✎ پاسخ خودکار · {_gp_fa(len(reps))}", owner, "gwa"))
     if note:
         lines += ["", note]
     kb.row(*_gp_footer(owner))
@@ -13681,14 +14008,16 @@ def _gr_view_users(chat, owner, note: str = ""):
     lists = [("ban", "🚫 بن"), ("mute", "🔇 سکوت"), ("vip", "⭐ ویژه"),
              ("filter", "🧹 فیلتر"), ("warn", "⚠️ اخطار")]
     lines = ["👥 <b>کاربران و لیست‌ها</b>", "",
-             "فهرستِ کاربرانِ بن، سکوت، ویژه، فیلتر و اخطار.",
-             "برای حذفِ هر مورد از فهرست، دکمهٔ 🗑 کنارش را بزن.",
-             "برای افزودن، در گروه بنویس: «بن @user» · «سکوت @user 1h» · «اخطار @user» · «ویژه @user».",
+             "بن‌شده‌ها، ساکت‌ها، کاربرای ویژه، فیلترها و اخطارها همه اینجاست.", "",
+             "<b>چطور استفاده کنم؟</b>",
+             "هر مورد رو با دکمهٔ 🗑 کنارش از فهرست برمی‌داری",
+             "برای اضافه‌کردن، تو گروه بنویس",
+             "<code>بن @user</code> · <code>سکوت @user 1h</code> · <code>اخطار @user</code> · <code>ویژه @user</code> · <code>فیلتر کلمه</code>",
              ""]
     kb = InlineKeyboardMarkup()
     for kind, label in lists:
         items = _gr_list_get(cid, kind)
-        lines.append(f"{label}: <b>{len(items)}</b>")
+        lines.append(f"{label}: <b>{_gp_fa(len(items))}</b>")
         for it, _meta in items[:8]:
             raw = str(it)
             budget = 64 - len(_gp_cb(owner, "gur", kind, "").encode("utf-8"))   # سقفِ ۶۴ بایتیِ callback_data
@@ -13696,6 +14025,8 @@ def _gr_view_users(chat, owner, note: str = ""):
             while item and len(item.encode("utf-8")) > budget:
                 item = item[:-1]
             kb.row(_gp_btn(f"🗑 {label.split()[0]} {raw[:20]}", owner, "gur", kind, item))
+    lines += ["", "<blockquote>از هر فهرست تا ۸ مورد اینجا میاد؛ بقیه رو با دستور مدیریت کن\n"
+                  "برای سکوت و بن، ربات باید دسترسیِ «محدودکردن اعضا» و «بن‌کردن» داشته باشه</blockquote>"]
     if note:
         lines += ["", note]
     kb.row(*_gp_footer(owner))
@@ -13704,7 +14035,8 @@ def _gr_view_users(chat, owner, note: str = ""):
 
 def _gr_view_stats(chat, owner, note: str = ""):
     cid = chat.id
-    text = _gr_stats(cid)
+    text = _gr_stats(cid) + ("\n\n<blockquote>اعداد از پیام‌هایی میاد که ربات تو گروه ثبت کرده\n"
+                             "با «🧹 پاک‌کردن حافظه» صفر می‌شه</blockquote>")
     kb = InlineKeyboardMarkup()
     kb.row(*_gp_footer(owner))
     if note:
@@ -13730,8 +14062,9 @@ def _gr_night_lock_job() -> None:
             frm = int(r.get("setting_value") or 0)
             to = int(_gp_cfg_get(cid, "night_to", "0") or 0)
             if frm == to:
-                continue
-            active = (frm <= now < to) if frm < to else (now >= frm or now < to)
+                active = False          # خاموش؛ اگر گروه قفل مانده بود، پایین‌تر بازش می‌کنیم
+            else:
+                active = (frm <= now < to) if frm < to else (now >= frm or now < to)
             locked = _gp_cfg_get(cid, "night_locked", "0") == "1"
             if active and not locked:
                 try:
@@ -13843,7 +14176,13 @@ _GR_GUIDE_PAGES = {
         "🧰 <b>مدیریت گروه</b> 👈 قفل‌ها، گاردها، کاربران، خوشامد\n"
         "🛡 <b>امنیت فایل‌ها</b> 👈 جلوگیری از فایل‌های خطرناک\n"
         "📰 <b>روزنامه</b> 👈 پوستر شبانهٔ گروه\n"
-        "📊 <b>وضعیت</b> 👈 خلاصهٔ حالِ ربات تو گروه\n\n"
+        "📊 <b>وضعیت</b> 👈 خلاصهٔ حالِ ربات تو گروه\n"
+        "📖 <b>راهنما</b> 👈 همین‌جایی که الان هستی\n\n"
+        "<b>علامت‌های دکمه‌ها</b>\n"
+        "✅ <b>نام</b> 👈 روشنه؛ بزنی خاموش می‌شه\n"
+        "⛔️ <b>نام</b> 👈 خاموشه؛ بزنی روشن می‌شه\n"
+        "✅ <b>نام · مقدار</b> 👈 مقدار داره؛ بزنی مقدارِ جدید رو می‌فرستی\n"
+        "✎ <b>نام</b> 👈 متنِ جدید می‌گیره\n\n"
         "<b>خوبه بدونی</b>\n"
         "<blockquote>فقط ادمین‌ها و صاحب گروه می‌تونن پنل بگیرن\n"
         "هر پنل فقط برای کسی که بازش کرده کار می‌کنه\n"
@@ -13869,7 +14208,7 @@ _GR_GUIDE_PAGES = {
         "<b>خوبه بدونی</b>\n"
         "<blockquote>ادمین‌ها و «کاربران ویژه» از قفل‌ها معاف‌ان\n"
         "اگه «سخت‌گیرانه» روشن باشه، ناقضِ قفل یه ساعت هم سکوت می‌شه\n"
-        "«🔓 بازکردنِ همهٔ قفل‌ها» تو پنل همه رو یه‌جا خاموش می‌کنه\n"
+        "«🔓 باز کردنِ همه» تو پنل همه رو یه‌جا خاموش می‌کنه\n"
         "برای پاک‌کردن پیام، ربات باید دسترسی «حذف پیام» داشته باشه</blockquote>"
     ),
     "guard": (
@@ -13890,7 +14229,8 @@ _GR_GUIDE_PAGES = {
         "<code>تنظیم warn_max 3</code>\n\n"
         "🌙 <b>قفل شب</b>\n"
         "گروه شب بسته و صبح باز می‌شه\n"
-        "<code>قفل شب 23 7</code> 👈 از ۲۳ تا ۷\n\n"
+        "<code>قفل شب 23 7</code> 👈 از ۲۳ تا ۷\n"
+        "<code>قفل شب خاموش</code> 👈 برداشتنِ قفل شب\n\n"
         "🤖 <b>قفل ربات</b>\n"
         "رباتِ اضافه‌شده بن می‌شه؛ اگه اضافه‌کننده ادمین نباشه، اونم بن می‌شه\n"
         "<code>تنظیم bot_lock 1</code>\n\n"
@@ -13899,9 +14239,12 @@ _GR_GUIDE_PAGES = {
         "<code>تنظیم captcha 1</code>\n\n"
         "🔗 <b>کانال اجباری</b>\n"
         "پیامِ کسی که عضو اون کانال نیست پاک می‌شه\n"
-        "<code>تنظیم require_channel @mychannel</code>\n\n"
+        "<code>تنظیم require_channel @mychannel</code>\n"
+        "برداشتن: <code>تنظیم require_channel 0</code>\n"
+        "فقط @یوزرنیم یا لینکِ t.me قبوله، لینکِ سایتای دیگه نه\n\n"
         "<b>خوبه بدونی</b>\n"
-        "<blockquote>۱ = روشن · ۰ = خاموش\n"
+        "<blockquote>✅ روشن · ⛔️ خاموش؛ دکمه‌ای که مقدار داره رو بزنی، مقدارِ جدید رو همون‌جا می‌فرستی («لغو» بنویسی منصرف می‌شی)\n"
+        "۱ = روشن · ۰ = خاموش\n"
         "برای کانال اجباری، ربات باید تو اون کانال ادمین باشه تا عضویت‌ها رو چک کنه\n"
         "ادمین‌ها و کاربران ویژه از قفل‌ها معاف‌ان</blockquote>"
     ),
@@ -13961,20 +14304,21 @@ _GR_GUIDE_PAGES = {
         "<code>خوشامد سلام {name}! خوش اومدی 👋</code>\n"
         "فقط بنویسی <code>خوشامد</code>، متنِ فعلی رو نشون می‌ده\n"
         "<code>{name}</code> اسمِ عضو · <code>{username}</code> یوزرنیمش\n"
-        "تو پنل دو تا کلید هم داره 👈 «تگِ زنده» (منشنِ عضو جدید) و «حذفِ پیامِ عضو جدید» (پیامِ سرویسیِ تلگرام پاک می‌شه)\n\n"
+        "تو پنل سه تا کلید هم داره 👈 «خوشامد» (روشن/خاموش)، «تگِ زنده» (منشنِ عضو جدید) و «حذف پیام ورود» (پیامِ سرویسیِ تلگرام پاک می‌شه)\n\n"
         "📜 <b>قوانین</b>\n"
         "<code>قانون اینجا آروم باشید، تبلیغ ممنوع</code>\n"
         "<code>قوانین</code> 👈 هر کسی بنویسه، قوانین رو می‌بینه\n\n"
         "🤖 <b>پاسخ خودکار</b>\n"
         "هر وقت پیامی اون کلمه رو داشته باشه، ربات جوابِ آماده می‌ده\n"
-        "از پنل: «💬 خوشامد و قوانین» ← «🤖 پاسخ خودکار» و بنویس\n"
+        "از پنل: «💬 خوشامد و قوانین» ← «✎ پاسخ خودکار» و بنویس\n"
         "<code>سلام | درود، خوش اومدی!</code> (کلمه | پاسخ)\n"
         "ویرایش: همون کلمه رو با پاسخِ جدید بفرست\n"
         "حذف: کلمه رو با پاسخِ خالی بفرست، مثل <code>سلام |</code>\n\n"
         "<b>خوبه بدونی</b>\n"
         "<blockquote>متن خوشامد و قوانین تا ۹۰۰ حرف می‌تونه باشه\n"
         "پاسخ خودکار تا ۴۰۰ حرف\n"
-        "متن‌ها رو از پنل هم عوض می‌کنی: دکمه رو بزن و متن جدید رو همون‌جا بفرست</blockquote>"
+        "متن‌ها رو از پنل هم عوض می‌کنی: دکمه‌های ✎ رو بزن و متنِ جدید رو همون‌جا بفرست\n"
+        "«لغو» بنویسی، منصرف می‌شی (۱۰ دقیقه وقت داری)</blockquote>"
     ),
     "report": (
         "🚨 <b>گزارش و کارتِ کاربر</b>\n\n"
@@ -14015,7 +14359,9 @@ _GR_GUIDE_PAGES = {
         "💵 <b>قیمت‌ها</b> 👈 کارت و نمودارِ ارز، طلا و سکه\n"
         "🌐 <b>ترجمه</b> 👈 ترجمهٔ متن و ویس\n"
         "📖 <b>راهنما</b> 👈 جواب به «راهنما» تو این گروه\n"
-        "👋 <b>معرفی ربات</b> 👈 پیامی که ربات وقتی ادمین می‌شه می‌فرسته\n\n"
+        "👋 <b>معرفی ربات</b> 👈 پیامی که ربات وقتی ادمین می‌شه می‌فرسته\n"
+        "🤫 <b>نجوا</b> 👈 پیام مخفی؛ <code>نجوا سلام</code> روی پیامِ یک نفر (ریپلای) یا <code>نجوا @یوزرنیم متن</code>\n"
+        "📍 <b>پین پیام</b> 👈 ریپلای + <code>پین</code> یا <code>آنپین</code>؛ فقط ادمین‌ها\n\n"
         "<b>دستورهای سریع</b>\n"
         "<code>/gif on</code> · <code>/gif off</code>\n"
         "<code>/react on</code> · <code>/react off</code>\n\n"
@@ -14030,8 +14376,8 @@ _GR_GUIDE_PAGES = {
         "از پنل: «🛡 امنیت فایل‌ها» یا <code>/enforce on</code> · <code>/enforce off</code>\n\n"
         "🚫 <b>ضد اسپم</b>\n"
         "جلوی درخواست‌های پشت‌سرهم به ربات رو می‌گیره\n"
-        "سه حالت 👈 🟢 عادی · 🟠 سخت‌گیر · 🔴 خاموش\n"
-        "از پنل: «🧰 مدیریت گروه» ← «🚫 اسپم» (هر بار بزنی، حالت بعدی میاد)\n\n"
+        "سه حالت 👈 ✅ عادی · ✅ سخت‌گیر · ⛔️ خاموش\n"
+        "از پنل: «🧰 مدیریت گروه» ← «ضد اسپم» (هر بار بزنی، حالت بعدی میاد)\n\n"
         "📰 <b>روزنامهٔ شبانه</b>\n"
         "هر شب یه پوستر از اتفاقاتِ ۲۴ ساعتِ گروه ساخته می‌شه\n"
         "از پنل: «📰 روزنامه» 👈 روشن/خاموش و ساعتِ انتشار\n\n"
@@ -14070,11 +14416,11 @@ _GR_GUIDE_PAGES = {
         "<b>🚨 گزارش و آمار</b>\n"
         "<code>گزارش</code> (روی پیام ریپلای کن) · <code>آمار</code> · <code>پینگ</code>\n\n"
         "<b>⚙️ تنظیم‌ها</b>\n"
-        "<code>قفل شب 23 7</code>\n"
+        "<code>قفل شب 23 7</code> · <code>قفل شب خاموش</code>\n"
         "<code>تنظیم flood_max 5</code> · <code>تنظیم flood_win 10</code>\n"
         "<code>تنظیم warn_max 3</code> · <code>تنظیم strict 1</code>\n"
         "<code>تنظیم bot_lock 1</code> · <code>تنظیم captcha 1</code>\n"
-        "<code>تنظیم require_channel @chan</code>\n"
+        "<code>تنظیم require_channel @chan</code> · <code>تنظیم require_channel 0</code>\n"
         "<code>تنظیم welcome_on 1</code> · <code>تنظیم welcome_tag 1</code> · <code>تنظیم welcome_del 1</code>\n\n"
         "<b>🎛 و بقیه</b>\n"
         "<code>پنل</code> · <code>تگ</code> · <code>/enforce on|off</code> · <code>/react on|off</code> · <code>/gif on|off</code>\n\n"
@@ -14099,7 +14445,11 @@ _GR_GUIDE_PAGES = {
         "<b>پنل بسته شد</b>\n"
         "بعد از ۱۰ دقیقه بیکاری خودش بسته می‌شه؛ دوباره «پنل» رو بنویس\n\n"
         "<b>کانال اجباری کار نمی‌کنه</b>\n"
-        "ربات باید تو اون کانال ادمین باشه\n\n"
+        "ربات باید تو اون کانال ادمین باشه\n"
+        "کانال رو هم به شکلِ @یوزرنیم یا لینکِ t.me بنویس؛ لینکِ سایتای دیگه قبول نمی‌شه\n\n"
+        "<b>قفل شب بسته یا باز نمی‌شه</b>\n"
+        "ربات باید دسترسیِ «محدودکردن اعضا» داشته باشه\n"
+        "ساعت‌ها رو بین ۰ تا ۲۳ بنویس، مثل <code>قفل شب 23 7</code>\n\n"
         "<b>خوبه بدونی</b>\n"
         "<blockquote>تو پنل 👈 «📊 وضعیت» نشون می‌ده ربات ادمینه یا نه</blockquote>"
     ),
@@ -14132,7 +14482,7 @@ def _gp_view_guide(chat, owner, page: str = "index", note: str = ""):
             kb.row(*row)
         if note:
             lines += ["", note]
-        kb.row(_gp_btn("⬅️ برگشت به پنل", owner, "m"))
+        kb.row(_gp_btn("⬅️ برگشت", owner, "m"))
         return "\n".join(lines), kb
     body = _GR_GUIDE_PAGES.get(page)
     if not body:
@@ -14140,7 +14490,7 @@ def _gp_view_guide(chat, owner, page: str = "index", note: str = ""):
     lines = [body, ""]
     if note:
         lines += [note, ""]
-    kb.row(_gh_btn("📖 فهرستِ راهنما", owner, "index"), _gp_btn("⬅️ پنل", owner, "m"))
+    kb.row(_gh_btn("📖 فهرست", owner, "index"), _gp_btn("⬅️ پنل", owner, "m"))
     return "\n".join(lines), kb
 
 
@@ -14171,11 +14521,11 @@ def handle_group_guide_cb(call):
         return
     uid = call.from_user.id
     if uid != owner:
-        _ans("🔒 این پنل را شخص دیگری باز کرده و فقط خودش می‌تواند از آن استفاده کند.", True)
+        _ans("🔒 این پنل رو یکی دیگه باز کرده و فقط خودش می‌تونه ازش استفاده کنه.", True)
         return
     ok = _gp_can_use(msg.chat.id, uid)
     if ok is False:
-        _ans("⛔️ دیگر دسترسی ادمین نداری.", True)
+        _ans("⛔️ دیگه ادمین نیستی.", True)
         return
     view = _gp_view_guide(msg.chat, owner, page)
     _ans()
@@ -14456,11 +14806,11 @@ def handle_tag_cb(call):
         return
     ok = _gp_can_use(cid, uid)
     if ok is False:
-        _ans("⛔️ دیگر دسترسی ادمین نداری.", True)
+        _ans("⛔️ دیگه ادمین نیستی.", True)
         _delete_message_async(cid, mid)
         return
     if ok is None:
-        _ans("الان نتوانستم دسترسی‌ات را بررسی کنم؛ چند لحظهٔ دیگر دوباره امتحان کن.", True)
+        _ans("الان نتونستم ادمین بودنت رو چک کنم؛ چند لحظهٔ دیگه دوباره امتحان کن.", True)
         return
     left = _tag_cooldown_left(cid, uid)
     if left:
@@ -14484,6 +14834,502 @@ def handle_tag_cb(call):
         reply_id = None
     threading.Thread(target=_tag_send_all, args=(cid, reply_id, members, everyone), daemon=True).start()
     logger.info(f"[TAG] chat={cid} by={uid} everyone={everyone} n={len(members)}")
+
+
+
+# ============================================================
+# نجوا — پیام مخفی در گروه
+#   • ریپلای روی پیامِ یک نفر + «نجوا متن»   یا   «نجوا @یوزرنیم متن»   یا   «نجوا <آیدی‌عددی> متن»
+#   • پیامِ اصلی (که متنش را همه می‌بینند) حذف می‌شود؛ ربات یک کارت می‌گذارد: «🤫 نجوا برای …» + دکمهٔ «👁 خواندن نجوا».
+#   • متن فقط با زدنِ دکمه و فقط برای گیرنده و فرستنده در alert نشان داده می‌شود؛ بقیه «این نجوا برای تو نیست» می‌گیرند.
+#   • اگر ربات اجازهٔ حذفِ پیام نداشته باشد، نجوا ساخته نمی‌شود (تا متنِ مخفی لو نرود).
+#   • سقف متن ≈ ۱۹۰ نویسه (محدودیتِ alert تلگرام)؛ ۷ روز بعد از ساخت از دیتابیس پاک می‌شود.
+#   • هر گروه از پنل («🧰 مدیریت گروه» ← «🤫 نجوا») خاموش می‌کند؛ NAJVA=0 کلاً خاموشش می‌کند.
+# callback_data = nj:<id>
+# ============================================================
+_NJ_PREFIX = "nj:"
+_NJ_ON = str(os.getenv("NAJVA", "1")).strip().lower() not in ("0", "false", "off", "no")
+_NJ_MAX_UTF16 = 195                       # سقفِ متنِ alert تلگرام ۲۰۰ است
+_NJ_TTL_SEC = 7 * 86400
+_NJ_RATE_MAX = 6                          # حداکثر نجوا در هر پنجره (برای هر کاربر در هر گروه)
+_NJ_RATE_WIN = 60
+_NJ_RATE = {}
+_NJ_RATE_LOCK = threading.Lock()
+_NJ_HEAD_RE = re.compile(r"^/?(نجوا|najva|whisper)(?:@(\w+))?(?:\s+(.*))?$", re.S | re.I)
+
+
+def _nj_norm(t: str) -> str:
+    return (t or "").replace("\u200f", "").replace("\u200e", "").strip()
+
+
+def _nj_parse(m):
+    """→ (rest_text) اگر پیام با «نجوا» شروع شود، وگرنه None. (rest ممکن است خالی باشد)"""
+    try:
+        t = _nj_norm(getattr(m, "text", None))
+        if not t or len(t) > 2000:
+            return None
+        mm = _NJ_HEAD_RE.match(t)
+        if not mm:
+            return None
+        mention = mm.group(2)
+        if mention:
+            uname = _get_bot_username()
+            if not uname or mention.strip().lower() != uname.lower():
+                return None
+        return (mm.group(3) or "").strip()
+    except Exception:
+        return None
+
+
+def _nj_filter(m) -> bool:
+    if not _NJ_ON:
+        return False
+    if _nj_parse(m) is None:
+        return False
+    try:
+        return not _gp_off(m.chat.id, "najva_off")
+    except Exception:
+        return True
+
+
+def _nj_u16len(t: str) -> int:
+    return len((t or "").encode("utf-16-le")) // 2
+
+
+def _nj_rate_hit(chat_id: int, uid: int) -> bool:
+    """True = بیش از حد نجوا فرستاده."""
+    now = time.time()
+    k = (chat_id, uid)
+    with _NJ_RATE_LOCK:
+        arr = [x for x in _NJ_RATE.get(k, ()) if now - x < _NJ_RATE_WIN]
+        if len(arr) >= _NJ_RATE_MAX:
+            _NJ_RATE[k] = arr
+            return True
+        arr.append(now)
+        _NJ_RATE[k] = arr
+        if len(_NJ_RATE) > 5000:                      # جلوگیری از رشد بی‌پایان
+            for kk in [kk for kk, v in _NJ_RATE.items() if not v or now - v[-1] > _NJ_RATE_WIN]:
+                _NJ_RATE.pop(kk, None)
+    return False
+
+
+def _nj_name(first, username, uid) -> str:
+    n = (first or "").strip() or ((("@" + username) if username else "")) or str(uid)
+    return n[:25]
+
+
+def _nj_resolve_target(m, rest: str):
+    """→ (target_id|None, target_username|None, target_name, text) یا None اگر گیرنده مشخص نشد."""
+    ents = getattr(m, "entities", None) or []
+    # 1) text_mention: کاربرِ بدون یوزرنیم که از لیست منشن شده (اولین کلمهٔ بعد از «نجوا»)
+    for e in ents:
+        if getattr(e, "type", "") == "text_mention" and getattr(e, "user", None) is not None:
+            try:
+                label = (getattr(m, "text", "") or "")[e.offset:e.offset + e.length]
+            except Exception:
+                label = ""
+            if label and rest.startswith(label):
+                u = e.user
+                return (u.id, (u.username or None), _nj_name(u.first_name, u.username, u.id),
+                        rest[len(label):].strip())
+    # 2) @username در ابتدای متن
+    mu = re.match(r"^@([A-Za-z0-9_]{4,32})\s*(.*)$", rest, re.S)
+    if mu:
+        uname = mu.group(1)
+        tid, tname = None, None
+        try:
+            with db_cursor() as c:
+                c.execute("SELECT user_id, first_name FROM group_seen_users "
+                          "WHERE group_id=%s AND LOWER(username)=LOWER(%s) LIMIT 1", (m.chat.id, uname))
+                r = c.fetchone()
+                if r:
+                    tid = int(r["user_id"] if isinstance(r, dict) else r[0])
+                    tname = (r.get("first_name") if isinstance(r, dict) else r[1]) or None
+        except Exception as e:
+            logger.warning(f"[NAJVA] جست‌وجوی یوزرنیم ناموفق: {_err_cause(e)}")
+        return (tid, uname, _nj_name(tname, uname, tid or uname), mu.group(2).strip())
+    # 3) آیدی عددی
+    mi = re.match(r"^(\d{6,15})\s+(.*)$", rest, re.S)
+    if mi:
+        tid = int(mi.group(1))
+        tname, tuser = None, None
+        try:
+            with db_cursor() as c:
+                c.execute("SELECT first_name, username FROM group_seen_users WHERE group_id=%s AND user_id=%s",
+                          (m.chat.id, tid))
+                r = c.fetchone()
+                if r:
+                    tname = r.get("first_name") if isinstance(r, dict) else r[0]
+                    tuser = r.get("username") if isinstance(r, dict) else r[1]
+        except Exception:
+            pass
+        return (tid, tuser, _nj_name(tname, tuser, tid), mi.group(2).strip())
+    # 4) ریپلای روی پیامِ یک نفر
+    rt = getattr(m, "reply_to_message", None)
+    ru = getattr(rt, "from_user", None) if rt is not None else None
+    if ru is not None:
+        return (ru.id, (ru.username or None), _nj_name(ru.first_name, ru.username, ru.id), rest)
+    return None
+
+
+def _nj_card_text(sender_id, sender_name, target_id, target_name, seen: bool) -> str:
+    to = (f'<a href="tg://user?id={int(target_id)}">{html.escape(target_name)}</a>'
+          if target_id else f"<b>{html.escape(target_name)}</b>")
+    who = f'<a href="tg://user?id={int(sender_id)}">{html.escape(sender_name or "؟")}</a>'
+    t = f"🤫 <b>نجوا</b> برای {to}\nاز طرف {who}"
+    if seen:
+        t += "\n\n👁 <i>خوانده شد</i>"
+    else:
+        t += "\n\n<i>فقط گیرنده می‌تواند بخواند</i>"
+    return t
+
+
+def _nj_usage(m, extra: str = ""):
+    txt = ((extra + "\n\n") if extra else "") + (
+        "🤫 <b>نجوا</b>\n"
+        "پیامی که فقط یک نفر می‌تواند بخواند\n\n"
+        "<b>چطور استفاده کنم؟</b>\n"
+        "روی پیامِ اون شخص ریپلای کن و بنویس:\n"
+        "<code>نجوا سلام، یه چیزی بگم؟</code>\n"
+        "یا:\n"
+        "<code>نجوا @username متن پیام</code>\n\n"
+        "<blockquote>متن حداکثر ۱۹۰ نویسه · ربات باید ادمین باشه و اجازهٔ حذف پیام داشته باشه</blockquote>")
+    ok, sent = _enf_call(bot.reply_to, m, txt, parse_mode="HTML")
+    if ok:
+        _auto_delete_message(m.chat.id, sent.message_id, delay=30)
+
+
+@bot.message_handler(func=_nj_filter, content_types=["text"], chat_types=["group", "supergroup"])
+def handle_najva_create(m):
+    try:
+        if fj_group_blocked(m.chat):
+            return
+        sc = getattr(m, "sender_chat", None)
+        if sc is not None and sc.id == m.chat.id:             # ادمین ناشناس
+            _nj_usage(m, "⚠️ برای «نجوا»، حالت «ادمین ناشناس» را خاموش کن و دوباره بفرست.")
+            return
+        if not m.from_user or getattr(m.from_user, "is_bot", False):
+            return
+        cid, uid = m.chat.id, m.from_user.id
+        rest = _nj_parse(m) or ""
+        tgt = _nj_resolve_target(m, rest) if rest or getattr(m, "reply_to_message", None) else None
+        if not tgt:
+            _nj_usage(m)
+            return
+        tid, tuser, tname, body = tgt
+        body = (body or "").strip()
+        if not body:
+            _nj_usage(m, "✍️ متنِ نجوا رو هم بنویس.")
+            return
+        if tid is not None and tid == uid:
+            _nj_usage(m, "😅 به خودت که نمی‌شه نجوا کرد.")
+            return
+        if tid is not None and tid == (_get_bot_id() or -1):
+            _nj_usage(m, "🤖 به من نجوا نکن؛ همه‌چیز رو می‌خونم 😄")
+            return
+        if _nj_u16len(body) > _NJ_MAX_UTF16:
+            _nj_usage(m, f"✂️ متنِ نجوا بلنده؛ حداکثر ۱۹۰ نویسه (الان {_gp_fa(len(body))}).")
+            return
+        if _nj_rate_hit(cid, uid):
+            _nj_usage(m, "⏳ خیلی سریع نجوا می‌فرستی؛ چند لحظه صبر کن.")
+            return
+
+        # اول پیامِ اصلی را حذف می‌کنیم؛ اگر نشد، متن لو رفته و نجوا نمی‌سازیم.
+        okd, resd = _enf_call(bot.delete_message, cid, m.message_id)
+        if not okd:
+            logger.warning(f"[NAJVA] حذف پیام ناموفق chat={cid}: {_fs_safe_err(resd)}")
+            ok, sent = _enf_call(
+                bot.send_message, cid,
+                "⚠️ برای نجوا، ربات باید ادمین باشه و اجازهٔ «حذف پیام» داشته باشه؛ وگرنه متنِ نجوا لو می‌ره.\n"
+                "ادمین‌ها: ربات رو با اجازهٔ حذف پیام ادمین کنید.",
+                reply_to_message_id=None)
+            if ok:
+                _auto_delete_message(cid, sent.message_id, delay=30)
+            return
+
+        sname = _nj_name(m.from_user.first_name, m.from_user.username, uid)
+        now = time.time()
+        nid = None
+        with db_cursor() as c:
+            c.execute("DELETE FROM najva_msgs WHERE created_at < %s", (now - _NJ_TTL_SEC,))
+            c.execute(
+                "INSERT INTO najva_msgs (chat_id, sender_id, sender_name, target_id, target_username, target_name, body, created_at) "
+                "VALUES (%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id",
+                (cid, uid, sname, tid, (tuser or None), tname, body, now))
+            r = c.fetchone()
+            nid = int(r["id"] if isinstance(r, dict) else r[0])
+        kb = InlineKeyboardMarkup()
+        kb.row(btn("👁 خواندن نجوا", callback_data=f"{_NJ_PREFIX}{nid}", style="primary"))
+        rt = getattr(m, "reply_to_message", None)
+        kw = {"parse_mode": "HTML", "reply_markup": kb}
+        if rt is not None:
+            kw["reply_to_message_id"] = rt.message_id
+            kw["allow_sending_without_reply"] = True
+        ok, sent = _enf_call(bot.send_message, cid, _nj_card_text(uid, sname, tid, tname, False), **kw)
+        if not ok and "reply_to_message_id" in kw:
+            kw.pop("reply_to_message_id", None)
+            kw.pop("allow_sending_without_reply", None)
+            ok, sent = _enf_call(bot.send_message, cid, _nj_card_text(uid, sname, tid, tname, False), **kw)
+        if not ok:
+            logger.warning(f"[NAJVA] ارسال کارت ناموفق chat={cid}: {_fs_safe_err(sent)}")
+            try:
+                with db_cursor() as c:
+                    c.execute("DELETE FROM najva_msgs WHERE id=%s", (nid,))
+            except Exception:
+                pass
+            return
+        logger.info(f"[NAJVA] chat={cid} id={nid} from={uid} to={tid or tuser}")
+    except Exception as e:
+        logger.warning(f"[NAJVA] خطا :: {_err_cause(e)}")
+
+
+@bot.callback_query_handler(func=lambda c: bool(c.data) and c.data.startswith(_NJ_PREFIX))
+def handle_najva_cb(call):
+    def _ans(text=None, alert=False):
+        try:
+            bot.answer_callback_query(call.id, text, show_alert=alert)
+        except Exception:
+            pass
+
+    msg = call.message
+    try:
+        nid = int((call.data or "")[len(_NJ_PREFIX):])
+    except ValueError:
+        _ans()
+        return
+    try:
+        with db_cursor() as c:
+            c.execute("SELECT * FROM najva_msgs WHERE id=%s", (nid,))
+            row = c.fetchone()
+    except Exception as e:
+        logger.warning(f"[NAJVA] خواندن ناموفق: {_err_cause(e)}")
+        _ans("⚠️ الان نتونستم نجوا رو بخونم؛ دوباره بزن.", True)
+        return
+    if not row:
+        _ans("⌛️ این نجوا منقضی شده یا پاک شده.", True)
+        return
+    if msg is not None and int(row["chat_id"]) != msg.chat.id:     # دکمهٔ جعلی/فوروارد‌شده
+        _ans()
+        return
+    uid = call.from_user.id
+    uname = (call.from_user.username or "").lower()
+    is_sender = (uid == int(row["sender_id"]))
+    tid = row.get("target_id")
+    tuser = (row.get("target_username") or "").lower()
+    is_target = bool((tid and uid == int(tid)) or (tuser and uname and uname == tuser))
+    if not (is_sender or is_target):
+        _ans("🔒 این نجوا برای تو نیست.", True)
+        return
+    _ans(str(row["body"])[:400], True)
+    if is_target and not row.get("seen_at"):
+        try:
+            with db_cursor() as c:
+                c.execute("UPDATE najva_msgs SET seen_at=%s, target_id=COALESCE(target_id,%s) WHERE id=%s",
+                          (time.time(), uid, nid))
+        except Exception:
+            pass
+        if msg is not None:
+            tname = row.get("target_name") or _nj_name(call.from_user.first_name, call.from_user.username, uid)
+            kb = InlineKeyboardMarkup()
+            kb.row(btn("👁 خواندن نجوا", callback_data=f"{_NJ_PREFIX}{nid}", style="primary"))
+            _enf_call(bot.edit_message_text,
+                      _nj_card_text(int(row["sender_id"]), row.get("sender_name") or "", uid, tname, True),
+                      msg.chat.id, msg.message_id, parse_mode="HTML", reply_markup=kb)
+
+
+
+# ============================================================
+# پین / آنپین پیام در گروه (فقط ادمین‌ها)
+#   • ریپلای روی پیام + «پین»          ← پین بی‌صدا (بدون اعلان برای اعضا)
+#   • ریپلای روی پیام + «پین اعلان»    ← پین با اعلان
+#   • ریپلای روی پیامِ پین‌شده + «آنپین» ← برداشتنِ همان پین؛ «آنپین» بدون ریپلای = آخرین پین
+#   • «آنپین همه» ← بعد از تأییدِ دکمه‌ای، همهٔ پین‌های گروه برداشته می‌شود
+#   • فقط ادمین/صاحب گروه (با اجازهٔ «پین کردن پیام‌ها») و مالک ربات؛ بقیه بی‌صدا نادیده گرفته می‌شوند.
+#   • ربات هم باید اجازهٔ «پین کردن پیام‌ها» داشته باشد.
+#   • هر گروه از پنل («🧰 مدیریت گروه» ← «📍 پین پیام») خاموش می‌کند؛ PINCMD=0 کلاً خاموشش می‌کند.
+# callback_data = pn:<owner_uid>:<y|x>   (y = تأیید «آنپین همه»، x = لغو)
+# ============================================================
+_PN_PREFIX = "pn:"
+_PN_ON = str(os.getenv("PINCMD", "1")).strip().lower() not in ("0", "false", "off", "no")
+_PN_CMDS = {
+    "پین": "pin", "پین کن": "pin", "/pin": "pin",
+    "پین اعلان": "pinn", "پین با اعلان": "pinn", "/pinloud": "pinn", "/pin loud": "pinn",
+    "آنپین": "unpin", "انپین": "unpin", "آن پین": "unpin", "ان پین": "unpin", "/unpin": "unpin",
+    "آنپین همه": "unpinall", "انپین همه": "unpinall", "آن پین همه": "unpinall", "ان پین همه": "unpinall",
+    "/unpinall": "unpinall", "/unpin all": "unpinall",
+}
+
+
+def _pn_cmd(m):
+    """→ 'pin' | 'pinn' | 'unpin' | 'unpinall' | None (متن باید دقیقاً یکی از دستورها باشد)."""
+    try:
+        t = (getattr(m, "text", None) or "").replace("\u200c", " ").replace("\u200f", "").replace("\u200e", "")
+        t = t.replace("ي", "ی").replace("ك", "ک").strip().lower()
+        t = re.sub(r"\s+", " ", t)
+        if not t or len(t) > 30:
+            return None
+        if t.startswith("/"):
+            head, _, mention = t.partition("@")
+            if mention:
+                uname = _get_bot_username()
+                if not uname or mention.strip().lower() != uname.lower():
+                    return None
+                t = head.strip()
+        return _PN_CMDS.get(t)
+    except Exception:
+        return None
+
+
+def _pn_filter(m) -> bool:
+    if not _PN_ON or _pn_cmd(m) is None:
+        return False
+    try:
+        return not _gp_off(m.chat.id, "pinmsg_off")
+    except Exception:
+        return True
+
+
+def _pn_user_can(chat_id, uid):
+    """True/False؛ None اگر بررسی ممکن نشد. ادمینِ دارای اجازهٔ «پین کردن پیام‌ها» یا صاحب گروه یا مالک ربات."""
+    if uid == ADMIN_ID:
+        return True
+    ok, mem = _enf_call(bot.get_chat_member, chat_id, uid)
+    if not ok:
+        logger.warning(f"[PINCMD] getChatMember ناموفق chat={chat_id} uid={uid}: {_fs_safe_err(mem)}")
+        return None
+    st = getattr(mem, "status", "")
+    if st == "creator":
+        return True
+    if st == "administrator":
+        v = getattr(mem, "can_pin_messages", None)       # در گروه‌های معمولی None است ⇒ ادمین مجاز است
+        return True if v is None else bool(v)
+    return False
+
+
+def _pn_err_text(res) -> str:
+    e = str(_fs_safe_err(res) or "").lower()
+    if "not enough rights" in e or "admin_required" in e or "administrator rights" in e or "chat_admin_required" in e:
+        return ("⚠️ ربات اجازهٔ «پین کردن پیام‌ها» رو نداره؛ ربات رو ادمین کن و این اجازه رو بهش بده.")
+    if "not found" in e or "message_id_invalid" in e:
+        return "⚠️ اون پیام پیدا نشد (شاید پاک شده)."
+    return "⚠️ الان نتونستم این کار رو انجام بدم؛ دوباره امتحان کن."
+
+
+def _pn_say(m, text: str, delay: int = 15, **kw):
+    ok, sent = _enf_call(bot.reply_to, m, text, parse_mode="HTML", **kw)
+    if ok:
+        _auto_delete_message(m.chat.id, sent.message_id, delay=delay)
+    return ok, sent
+
+
+def _pn_usage(m, extra: str = ""):
+    txt = ((extra + "\n\n") if extra else "") + (
+        "📍 <b>پین پیام</b>\n\n"
+        "<b>چطور استفاده کنم؟</b>\n"
+        "روی پیام ریپلای کن و بنویس\n"
+        "<code>پین</code> بی‌صدا · <code>پین اعلان</code> با اعلان\n"
+        "<code>آنپین</code> برداشتنِ پین · <code>آنپین همه</code> برداشتنِ همهٔ پین‌ها")
+    _pn_say(m, txt, delay=30)
+
+
+@bot.message_handler(func=_pn_filter, content_types=["text"], chat_types=["group", "supergroup"])
+def handle_pin_cmd(m):
+    try:
+        if fj_group_blocked(m.chat):
+            return
+        sc = getattr(m, "sender_chat", None)
+        if sc is not None and sc.id == m.chat.id:                 # ادمین ناشناس: هویتش مشخص نیست
+            _pn_say(m, "برای «پین»، حالت «ادمین ناشناس» را خاموش کن و دوباره بفرست.")
+            return
+        if not m.from_user or getattr(m.from_user, "is_bot", False):
+            return
+        cid, uid = m.chat.id, m.from_user.id
+        can = _pn_user_can(cid, uid)
+        if can is None:
+            _pn_say(m, "⚠️ الان نتونستم ادمین بودنت رو چک کنم؛ مطمئن شو ربات تو گروه ادمینه و دوباره امتحان کن.")
+            return
+        if can is False:
+            return                                                  # غیرادمین: بی‌صدا
+        act = _pn_cmd(m)
+        rt = getattr(m, "reply_to_message", None)
+        if act in ("pin", "pinn"):
+            if rt is None:
+                _pn_usage(m, "↩️ روی پیامی که می‌خوای پین بشه ریپلای کن.")
+                return
+            ok, res = _enf_call(bot.pin_chat_message, cid, rt.message_id, disable_notification=(act == "pin"))
+            if not ok:
+                logger.warning(f"[PINCMD] پین ناموفق chat={cid}: {_fs_safe_err(res)}")
+                _pn_say(m, _pn_err_text(res))
+                return
+            logger.info(f"[PINCMD] pin chat={cid} mid={rt.message_id} by={uid} notify={act == 'pinn'}")
+        elif act == "unpin":
+            if rt is not None:
+                ok, res = _enf_call(bot.unpin_chat_message, cid, rt.message_id)
+            else:
+                ok, res = _enf_call(bot.unpin_chat_message, cid)      # آخرین پینِ گروه
+            if not ok:
+                logger.warning(f"[PINCMD] آنپین ناموفق chat={cid}: {_fs_safe_err(res)}")
+                _pn_say(m, _pn_err_text(res))
+                return
+            logger.info(f"[PINCMD] unpin chat={cid} mid={getattr(rt, 'message_id', None)} by={uid}")
+            _pn_say(m, "📍 پین برداشته شد.", delay=10)
+        elif act == "unpinall":
+            kb = InlineKeyboardMarkup()
+            kb.row(btn("✅ بله، همه رو بردار", callback_data=f"{_PN_PREFIX}{uid}:y", style="danger"),
+                   btn("❌ لغو", callback_data=f"{_PN_PREFIX}{uid}:x"))
+            _pn_say(m, "⚠️ همهٔ پین‌های این گروه برداشته بشه؟", delay=60, reply_markup=kb)
+    except Exception as e:
+        logger.warning(f"[PINCMD] خطا :: {_err_cause(e)}")
+
+
+@bot.callback_query_handler(func=lambda c: bool(c.data) and c.data.startswith(_PN_PREFIX))
+def handle_pin_cb(call):
+    def _ans(text=None, alert=False):
+        try:
+            bot.answer_callback_query(call.id, text, show_alert=alert)
+        except Exception:
+            pass
+
+    msg = call.message
+    if msg is None:
+        _ans()
+        return
+    parts = (call.data or "").split(":")
+    try:
+        owner, act = int(parts[1]), parts[2]
+    except (IndexError, ValueError):
+        _ans()
+        return
+    uid = call.from_user.id
+    cid, mid = msg.chat.id, msg.message_id
+    if uid != owner:
+        _ans("🔒 فقط کسی که «آنپین همه» رو فرستاده می‌تونه تأیید کنه.", True)
+        return
+    if act == "x":
+        _delete_message_async(cid, mid)
+        _ans()
+        return
+    if act != "y":
+        _ans()
+        return
+    can = _pn_user_can(cid, uid)
+    if can is False:
+        _ans("⛔️ دیگه اجازهٔ پین‌کردن نداری.", True)
+        _delete_message_async(cid, mid)
+        return
+    if can is None:
+        _ans("الان نتونستم ادمین بودنت رو چک کنم؛ چند لحظهٔ دیگه دوباره امتحان کن.", True)
+        return
+    ok, res = _enf_call(bot.unpin_all_chat_messages, cid)
+    if not ok:
+        logger.warning(f"[PINCMD] آنپین همه ناموفق chat={cid}: {_fs_safe_err(res)}")
+        _ans(_pn_err_text(res), True)
+        return
+    logger.info(f"[PINCMD] unpin_all chat={cid} by={uid}")
+    _ans("✅ همهٔ پین‌ها برداشته شد")
+    okE, _r = _enf_call(bot.edit_message_text, "📍 همهٔ پین‌های گروه برداشته شد.", cid, mid)
+    if okE:
+        _auto_delete_message(cid, mid, delay=10)
 
 
 @bot.message_handler(func=_news_cmd_filter, content_types=["text"], chat_types=["group", "supergroup"])
@@ -27942,7 +28788,7 @@ def _msg_to_html(msg: types.Message) -> str:
 # ردیف‌های نسخهٔ آماده در همان جدول help_buttons با src=1 ذخیره می‌شوند و مثل بقیه قابل‌ویرایش‌اند.
 HELP_SRC_KEY = "help_source"          # مقدار: custom (پیش‌فرض) | builtin
 HELP_BUILTIN_PER_ROW = 2
-HELP_BUILTIN_REV = "9"               # با هر تغییر در متن/عنوان نسخهٔ آماده این عدد را بالا ببر تا موقع روشن‌شدن ربات دوباره ساخته شود
+HELP_BUILTIN_REV = "11"               # با هر تغییر در متن/عنوان نسخهٔ آماده این عدد را بالا ببر تا موقع روشن‌شدن ربات دوباره ساخته شود
 
 def _HS(title, body):
     return {"title": title, "body": body.strip(), "children": None}
@@ -28856,6 +29702,25 @@ py و sh و bat و ps1 و vbs و js و scr
 اگه نبود، گروه قفل می‌شه
 بعد از ادمین شدن ربات، پیام عضویت میاد
 """),
+    _HS("📍 پین پیام", """
+<b>📍 پین و آنپین پیام</b>
+
+هر پیامی رو تو گروه پین کن یا پینش رو بردار
+
+<b>چطور استفاده کنم؟</b>
+روی پیام ریپلای کن و بنویس
+<code>پین</code> پین بی‌صدا، بدون اعلان برای اعضا
+<code>پین اعلان</code> پین همراه با اعلان
+<code>آنپین</code> برداشتنِ پینِ همون پیام
+<code>آنپین همه</code> برداشتنِ همهٔ پین‌ها (قبلش تأیید می‌خواد)
+
+<b>خوبه بدونی</b>
+<blockquote>فقط ادمین‌ها و صاحب گروه (با اجازهٔ «پین کردن پیام‌ها») می‌تونن؛ از بقیه بی‌صدا نادیده گرفته می‌شه
+ربات هم باید ادمین باشه و اجازهٔ «پین کردن پیام‌ها» رو داشته باشه
+اگه «آنپین» رو بدون ریپلای بفرستی، آخرین پینِ گروه برداشته می‌شه
+اگه «ادمین ناشناس» روشنه، خاموشش کن تا ربات بتونه بشناستت
+از پنل: «🧰 مدیریت گروه» ← «📍 پین پیام» روشن یا خاموش می‌شه</blockquote>
+"""),
 ]))
 
 # ------------------------------------------------------------
@@ -28962,6 +29827,29 @@ _HELP_BUILTIN.append(_HF("🧰 ابزارهای دیگر", """
 عکس‌ها «فایلِ اصلی» هستند (تلگرام دوباره فشرده‌شان نمی‌کند ⇒ کیفیتِ کامل) و ویدیوها هم با صدای اصلی و بدون کوچک‌سازیِ بی‌دلیل می‌آیند
 پستِ خصوصی دانلود نمی‌شه و استوری/هایلایت معمولاً نیاز به ورود به حساب دارن</blockquote>
 """),
+    _HS("🤫 نجوا", """
+<b>🤫 نجوا</b>
+
+یه پیام مخفی تو گروه بفرست که فقط خودِ اون آدم بتونه بخونه
+
+<b>چطور استفاده کنم؟</b>
+روی پیامِ اون آدم ریپلای کن و بنویس
+<code>نجوا سلام، یه چیزی بگم؟</code>
+یا بدون ریپلای
+<code>نجوا @username متن پیام</code>
+
+<b>چطور کار می‌کنه؟</b>
+👈 پیامِ تو از گروه پاک می‌شه و ربات یه کارت می‌ذاره: «🤫 نجوا برای ...»
+👈 زیرش دکمهٔ «👁 خواندن نجوا» هست؛ متن فقط برای گیرنده و خودت باز می‌شه
+👈 بقیه اگه دکمه رو بزنن می‌بینن «این نجوا برای تو نیست»
+👈 وقتی گیرنده بخونه، روی کارت «خوانده شد» میاد
+
+<b>خوبه بدونی</b>
+<blockquote>متن نجوا حداکثر ۱۹۰ نویسه‌ست
+ربات باید تو گروه ادمین باشه و اجازهٔ «حذف پیام» داشته باشه؛ وگرنه نجوا ساخته نمی‌شه تا متنت لو نره
+نجواها ۷ روز بعد از ساخته‌شدن پاک می‌شن
+ادمین‌ها می‌تونن از پنل: «🧰 مدیریت گروه» ← «🤫 نجوا» اینو برای گروه خاموش یا روشن کنن</blockquote>
+"""),
 ]))
 
 # ------------------------------------------------------------
@@ -28997,12 +29885,18 @@ _HELP_BUILTIN.append(_HS("⚡ دستورهای سریع", """
 📸 <b>اینستاگرام</b>
 <code>لینک پست/ریل/استوری</code> دانلود و ارسال فایل
 
+🤫 <b>نجوا</b> (پیام مخفی)
+<code>نجوا متن</code> روی پیام یک نفر ریپلای کن
+<code>نجوا @username متن</code> بدون ریپلای
+
 👮 <b>ادمین‌ها</b>
 <code>پنل</code> پنل گروه
 <code>تگ</code> منشن اعضا
 <code>/tag</code> منشن اعضا
 <code>/enforce</code> امنیت فایل
 <code>/react</code> ری‌اکشن
+<code>پین</code> یا <code>پین اعلان</code> پین پیام (ریپلای)
+<code>آنپین</code> یا <code>آنپین همه</code> برداشتن پین
 
 📖 <b>راهنما</b>
 <code>راهنما</code> یا <code>/راهنما</code>
