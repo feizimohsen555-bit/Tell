@@ -27009,14 +27009,58 @@ def _selfcheck_report() -> str:
     return "\n".join(lines)
 
 
-def admin_edit_menu() -> InlineKeyboardMarkup:
+## منوی «ویرایش پیام‌ها» قبلاً همهٔ کلیدها را یک‌جا به‌صورت یک کیبورد ردیفی
+## می‌ساخت. با رشد تعداد کلیدها (اکنون ~۱۵۰) این از «سقف تعداد دکمه در هر
+## پیامِ تلگرام» رد می‌شود و bot.edit_message_text بی‌صدا خطا می‌دهد → دکمهٔ
+## «✎ ویرایش پیام‌ها» برای همیشه در حال لودینگ می‌ماند (همان «باز نمی‌شه»).
+## راه‌حل: صفحه‌بندی، دقیقاً مثل vars_help_keyboard. شمارهٔ صفحه در callback_data
+## دکمه‌ها کد می‌شود تا بعد از ویرایش/خالی‌کردن، کاربر به همان صفحه برگردد.
+EDIT_MENU_PAGE_SIZE = 14
+
+
+def _edit_menu_total_pages() -> int:
+    n = len(TEXT_SETTING_META)
+    return max(1, (n + EDIT_MENU_PAGE_SIZE - 1) // EDIT_MENU_PAGE_SIZE)
+
+
+def _edit_menu_clamp_page(page) -> int:
+    try:
+        page = int(page)
+    except (TypeError, ValueError):
+        page = 0
+    return max(0, min(page, _edit_menu_total_pages() - 1))
+
+
+def build_edit_menu_text(page: int = 0) -> str:
+    page = _edit_menu_clamp_page(page)
+    total = _edit_menu_total_pages()
+    return (
+        "✏️ <b>ویرایش پیام‌ها</b>\n"
+        "متن‌ها را سفارشی کن. برای دیدن متغیرها «راهنمای متغیرها» را بزن.\n"
+        f"صفحهٔ {page + 1} از {total} — کل متن‌ها: {len(TEXT_SETTING_META)}"
+    )
+
+
+def admin_edit_menu(page: int = 0) -> InlineKeyboardMarkup:
+    page = _edit_menu_clamp_page(page)
+    total = _edit_menu_total_pages()
+    keys = list(TEXT_SETTING_META.keys())
+    chunk = keys[page * EDIT_MENU_PAGE_SIZE: (page + 1) * EDIT_MENU_PAGE_SIZE]
     kb = InlineKeyboardMarkup(row_width=1)
-    for key, meta in TEXT_SETTING_META.items():
+    for key in chunk:
+        meta = TEXT_SETTING_META[key]
         kb.add(btn(
             f"✎ {meta['label']}",
-            callback_data=f"adm:edit:{key}",
+            callback_data=f"adm:edit:{key}@{page}",
             style="primary",
         ))
+    if total > 1:
+        kb.row(
+            btn("◄" if page > 0 else " ", callback_data=(f"adm:edit_menu:{page - 1}" if page > 0 else "noop")),
+            btn(f"{page + 1}/{total}", callback_data="noop"),
+            btn("►" if page < total - 1 else " ",
+                callback_data=(f"adm:edit_menu:{page + 1}" if page < total - 1 else "noop")),
+        )
     kb.add(btn("راهنمای متغیرها", callback_data="adm:edit:vars_help", style="success"))
     kb.add(btn("◄ برگشت", callback_data="adm:main", style="danger"))
     return kb
@@ -51843,12 +51887,15 @@ def handle_admin_cb(call: types.CallbackQuery):
             reply_markup=admin_keyboard(), parse_mode="HTML",
         )
 
-    elif data == "adm:edit_menu":
+    elif data == "adm:edit_menu" or data.startswith("adm:edit_menu:"):
+        _ep = 0
+        if data.startswith("adm:edit_menu:"):
+            _ep = data[len("adm:edit_menu:"):]
+        _ep = _edit_menu_clamp_page(_ep)
         bot.edit_message_text(
-            "✏️ <b>ویرایش پیام‌ها</b>\n"
-            "متن‌ها را سفارشی کن. برای دیدن متغیرها «راهنمای متغیرها» را بزن.",
+            build_edit_menu_text(_ep),
             call.message.chat.id, call.message.message_id,
-            reply_markup=admin_edit_menu(), parse_mode="HTML",
+            reply_markup=admin_edit_menu(_ep), parse_mode="HTML",
         )
 
     elif data == "adm:edit:vars_help" or data.startswith("adm:edit:vars_help:"):
@@ -51864,19 +51911,25 @@ def handle_admin_cb(call: types.CallbackQuery):
             reply_markup=vars_help_keyboard(page), parse_mode="HTML",
         )
 
-    elif data == "adm:edit:cancel":
+    elif data == "adm:edit:cancel" or data.startswith("adm:edit:cancel@"):
+        _ep = _edit_menu_clamp_page(data.split("@", 1)[1] if "@" in data else 0)
         clear_admin_state()
         bot.edit_message_text(
-            "✏️ <b>ویرایش پیام‌ها</b>\n"
-            "متن‌ها را سفارشی کن. برای دیدن متغیرها «راهنمای متغیرها» را بزن.",
+            build_edit_menu_text(_ep),
             call.message.chat.id, call.message.message_id,
-            reply_markup=admin_edit_menu(), parse_mode="HTML",
+            reply_markup=admin_edit_menu(_ep), parse_mode="HTML",
         )
         bot.answer_callback_query(call.id, "لغو شد")
         return
 
     elif data.startswith("adm:edit:clear:"):
-        key = data[len("adm:edit:clear:"):]
+        _rest = data[len("adm:edit:clear:"):]
+        _ep = 0
+        if "@" in _rest:
+            key, _pg = _rest.rsplit("@", 1)
+            _ep = _edit_menu_clamp_page(_pg)
+        else:
+            key = _rest
         if key not in TEXT_SETTING_META:
             bot.answer_callback_query(call.id, "کلید نامعتبر")
             return
@@ -51884,26 +51937,32 @@ def handle_admin_cb(call: types.CallbackQuery):
         clear_admin_state()
         bot.edit_message_text(
             f"✅ <code>{key}</code> خالی شد — {_empty_hint(TEXT_SETTING_META.get(key))}.\n\n"
-            "✏️ <b>ویرایش پیام‌ها</b>",
+            + build_edit_menu_text(_ep),
             call.message.chat.id, call.message.message_id,
-            reply_markup=admin_edit_menu(), parse_mode="HTML",
+            reply_markup=admin_edit_menu(_ep), parse_mode="HTML",
         )
         bot.answer_callback_query(call.id, "خالی شد")
         return
 
     elif data.startswith("adm:edit:"):
-        key = data[len("adm:edit:"):]
+        _rest = data[len("adm:edit:"):]
+        _ep = 0
+        if "@" in _rest:
+            key, _pg = _rest.rsplit("@", 1)
+            _ep = _edit_menu_clamp_page(_pg)
+        else:
+            key = _rest
         if key not in TEXT_SETTING_META:
             bot.answer_callback_query(call.id, "کلید نامعتبر")
             return
         meta = TEXT_SETTING_META[key]
         current = get_setting(key, meta.get("default", "—"))
         display = current if current else "«غیرفعال — به کاربر نشان داده نمی‌شود»"
-        set_admin_state("waiting_edit", {"key": key, "mid": call.message.message_id})
+        set_admin_state("waiting_edit", {"key": key, "mid": call.message.message_id, "page": _ep})
         edit_kb = InlineKeyboardMarkup(row_width=2)
         edit_kb.row(
-            btn("خالی", callback_data=f"adm:edit:clear:{key}", style="primary"),
-            btn("◄ بازگشت / لغو", callback_data="adm:edit:cancel", style="danger"),
+            btn("خالی", callback_data=f"adm:edit:clear:{key}@{_ep}", style="primary"),
+            btn("◄ بازگشت / لغو", callback_data=f"adm:edit:cancel@{_ep}", style="danger"),
         )
         bot.edit_message_text(
             f"✏️ <b>{meta['label']}</b>\n"
@@ -52642,6 +52701,7 @@ def _handle_admin_edit_input(msg: types.Message):
     data = state.get("data") or {}
     key = data.get("key")
     mid = data.get("mid")
+    page = _edit_menu_clamp_page(data.get("page", 0))
     if not key:
         clear_admin_state()
         return
@@ -52658,7 +52718,7 @@ def _handle_admin_edit_input(msg: types.Message):
             bot.send_message(
                 ADMIN_ID,
                 "❌ ویرایش لغو شد.",
-                reply_markup=admin_edit_menu(),
+                reply_markup=admin_edit_menu(page),
                 parse_mode="HTML",
             )
         except Exception:
@@ -52682,18 +52742,18 @@ def _handle_admin_edit_input(msg: types.Message):
         if mid:
             bot.edit_message_text(
                 done, ADMIN_ID, mid,
-                reply_markup=admin_edit_menu(), parse_mode="HTML",
+                reply_markup=admin_edit_menu(page), parse_mode="HTML",
             )
         else:
             bot.send_message(
                 ADMIN_ID, done,
-                reply_markup=admin_edit_menu(), parse_mode="HTML",
+                reply_markup=admin_edit_menu(page), parse_mode="HTML",
             )
     except Exception:
         try:
             bot.send_message(
                 ADMIN_ID, done,
-                reply_markup=admin_edit_menu(), parse_mode="HTML",
+                reply_markup=admin_edit_menu(page), parse_mode="HTML",
             )
         except Exception:
             pass
