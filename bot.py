@@ -244,6 +244,17 @@ except Exception as _ps_err:  # pragma: no cover
     _MOD_IMPORT_ERR["pinterest_service"] = _merr(_ps_err)
     print(f"[PINTEREST] ماژول بارگذاری نشد: {_ps_err}", file=sys.stderr)
 
+# گوگل فلو (flow.google.com) — ساخت ویدیو با کوکیِ لاگین‌شدهٔ خودِ ادمین (فایل flow_service.py کنار bot.py).
+# ⚠️ غیررسمی: شرایط استفادهٔ گوگل را نقض می‌کند و ممکن است اکانت گوگل را به خطر بیندازد. کوکی/اندپوینت از پنل ادمین.
+try:
+    import flow_service as _flow
+    _HAS_FLOW = True
+except Exception as _flow_err:  # pragma: no cover
+    _flow = None
+    _HAS_FLOW = False
+    _MOD_IMPORT_ERR["flow_service"] = _merr(_flow_err)
+    print(f"[FLOW] ماژول بارگذاری نشد: {_flow_err}", file=sys.stderr)
+
 # ماژول قیمت خودرو (فایل مستقل car_prices.py کنار bot.py؛ داده از ایران‌جیب، اسنپ‌شات در خودرو.txt).
 # اگر نبود یا خطا داد، فقط دستور «خودرو» غیرفعال می‌شود.
 try:
@@ -26706,6 +26717,15 @@ def _db_backup_json_default(o):
     return str(o)       # Decimal، UUID و ...
 
 
+# کوکی‌های نشست (مثل flow_cookies) در بکاپی که به تلگرام فرستاده می‌شود نباید باشند؛
+# DB_BACKUP_INCLUDE_SECRETS=1 رفتار قبلی (شامل‌کردن) را برمی‌گرداند.
+_DB_BACKUP_INCLUDE_SECRETS = (os.environ.get("DB_BACKUP_INCLUDE_SECRETS", "") or "").strip() == "1"
+
+
+def _db_backup_is_secret_setting(key) -> bool:
+    return "cookie" in str(key or "").lower()
+
+
 def _db_backup_build_file() -> tuple[str, dict]:
     """همهٔ جدول‌های اسکیمای جاری (به‌جز _DB_BACKUP_SKIP) را در یک فایل .json.gz می‌نویسد.
     خروجی: (مسیر فایل موقت، خلاصه {table: rows}). تکه‌تکه می‌خواند تا رم زیاد نگیرد."""
@@ -26750,7 +26770,12 @@ def _db_backup_build_file() -> tuple[str, dict]:
                         if not first_r:
                             gz.write(",")
                         first_r = False
-                        gz.write(json.dumps([row[k] for k in cols], default=_db_backup_json_default,
+                        _vals = [row[k] for k in cols]
+                        if (t == "settings" and not _DB_BACKUP_INCLUDE_SECRETS
+                                and "setting_key" in cols and "setting_value" in cols
+                                and _db_backup_is_secret_setting(row["setting_key"])):
+                            _vals[cols.index("setting_value")] = ""
+                        gz.write(json.dumps(_vals, default=_db_backup_json_default,
                                             ensure_ascii=False))
                         n_rows += 1
                     offset += len(batch)
@@ -26964,9 +26989,542 @@ def admin_keyboard() -> InlineKeyboardMarkup:
         btn("🔍 بررسی فایل/دیپلوی", callback_data="adm:selfcheck", style="primary"),
     )
     kb.row(
+        btn("🎬 گوگل فلو (ویدیو)", callback_data="adm:flow", style="primary"),
+    )
+    kb.row(
         btn("◄ بستن", callback_data="adm:close", style="danger"),
     )
     return kb
+
+
+# ============================================================
+# گوگل فلو (غیررسمی) — کوکیِ لاگین + اندپوینت در settings ذخیره می‌شوند؛
+# ماژول flow_service.py هدرهای کامل و SAPISIDHASH را می‌سازد.
+# ⚠️ نقض شرایط گوگل؛ ریسکِ اکانت با خودِ ادمین.
+FLOW_COOKIE_KEY = "flow_cookies"
+FLOW_ENDPOINT_KEY = "flow_endpoint"
+FLOW_AUTHUSER_KEY = "flow_authuser"
+
+
+def _flow_cookies_raw() -> str:
+    return get_setting(FLOW_COOKIE_KEY, "") or ""
+
+
+def _flow_endpoint() -> str:
+    return (get_setting(FLOW_ENDPOINT_KEY, "") or "").strip()
+
+
+def _flow_authuser() -> str:
+    return (get_setting(FLOW_AUTHUSER_KEY, "0") or "0").strip() or "0"
+
+
+# ============================================================
+# 🖥 سرویس Flow (میکروسرویس main.py — FastAPI + Playwright، استخر چند اکانت)
+#   ربات به این سرویس وصل می‌شود: /generate و /edit عکس می‌سازند، /health وضعیت
+#   اکانت‌ها را می‌دهد و /cookies کوکی‌های تازه را برمی‌گرداند.
+#   آدرس سرویس از پنل ادمین (🎬 گوگل فلو ← 🖥 سرویس Flow) یا env FLOW_SERVICE_URL.
+# ============================================================
+FLOW_SERVICE_KEY = "flow_service_url"
+FLOW_SERVICE_URL_ENV = (os.environ.get("FLOW_SERVICE_URL", "") or "").strip()
+# توکن اختیاری میکروسرویس (env یکسان روی هر دو طرف): FLOW_API_TOKEN در main.py
+# ⚠️ main.py بدون توکن فقط درخواست‌های loopback را می‌پذیرد؛ اگر سرویس روی هاست دیگری است،
+#    توکن باید روی هر دو طرف ست باشد، وگرنه همیشه ۴۰۱ می‌گیری.
+FLOW_SERVICE_TOKEN = (os.environ.get("FLOW_API_TOKEN", "") or "").strip()
+
+
+def _flow_env_num(name: str, default, cast=float):
+    try:
+        return cast(os.environ.get(name, "") or default)
+    except (TypeError, ValueError):
+        return cast(default)
+
+
+# timeout سمت ربات باید از بدترین حالتِ failover روی چند اکانتِ سرویس بلندتر باشد
+FLOW_GEN_TIMEOUT = _flow_env_num("FLOW_GEN_TIMEOUT", 240.0)
+FLOW_EDIT_TIMEOUT = _flow_env_num("FLOW_EDIT_TIMEOUT", 300.0)
+# سقف درخواست‌های هم‌زمان به سرویس (جلوگیری از پر شدن thread poolِ ربات)
+FLOW_MAX_CONCURRENT = max(1, int(_flow_env_num("FLOW_MAX_CONCURRENT", 3, int)))
+FLOW_QUEUE_WAIT_S = _flow_env_num("FLOW_QUEUE_WAIT_S", 90.0)
+# سقف حجم عکس دانلودی
+FLOW_IMG_MAX_BYTES = int(_flow_env_num("FLOW_IMG_MAX_BYTES", 20 * 1024 * 1024, int))
+_FLOW_SEM = threading.BoundedSemaphore(FLOW_MAX_CONCURRENT)
+# دامنه‌های مجاز برای دانلود عکسِ نتیجه (FLOW_IMG_HOSTS=a.com,b.com برای تغییر)
+_FLOW_IMG_HOST_SUFFIXES = tuple(
+    h.strip().lower().lstrip(".")
+    for h in (
+        os.environ.get("FLOW_IMG_HOSTS", "")
+        or "flow-content.google,googleusercontent.com,googleapis.com,gstatic.com,ggpht.com,google.com"
+    ).split(",")
+    if h.strip()
+)
+
+
+def _flow_service_headers() -> dict:
+    return {"X-Flow-Token": FLOW_SERVICE_TOKEN} if FLOW_SERVICE_TOKEN else {}
+
+
+def _flow_service_url() -> str:
+    """آدرس سرویس فلو (بدون / انتها)؛ اول تنظیم دیتابیس، بعد env."""
+    u = (get_setting(FLOW_SERVICE_KEY, "") or "").strip()
+    if not u:
+        u = FLOW_SERVICE_URL_ENV
+    return u.rstrip("/")
+
+
+def _flow_service_enabled() -> bool:
+    return bool(_flow_service_url())
+
+
+def _flow_host_is_private(host: str) -> bool:
+    """localhost / IP خصوصی / نام داخلی بدون نقطه (مثل flow-service در docker-compose)."""
+    import ipaddress as _ipa
+    h = (host or "").strip().lower().strip("[]")
+    if not h:
+        return False
+    if h == "localhost":
+        return True
+    try:
+        ip = _ipa.ip_address(h)
+        return bool(ip.is_loopback or ip.is_private)
+    except ValueError:
+        return "." not in h
+
+
+def _flow_base_ok(base: str) -> tuple:
+    """(ok, why). https لازم است؛ http فقط برای loopback یا شبکهٔ خصوصی."""
+    from urllib.parse import urlsplit
+    try:
+        p = urlsplit(base or "")
+        host = p.hostname
+    except ValueError:
+        return False, "invalid service URL"
+    if not host:
+        return False, "invalid service URL"
+    if p.scheme == "https":
+        return True, ""
+    if p.scheme == "http" and _flow_host_is_private(host):
+        return True, ""
+    return False, "service URL must be https (http is only allowed for localhost / private network)"
+
+
+def _flow_ready() -> tuple:
+    """(base, err) — base خالی یعنی آماده نیست و err دلیلش است."""
+    base = _flow_service_url()
+    if not base:
+        return "", "service URL is not set"
+    ok, why = _flow_base_ok(base)
+    if not ok:
+        return "", why
+    return base, ""
+
+
+def _flow_classify(status: int, detail: str = "") -> str:
+    if status == 401:
+        return "auth_token"      # توکن ربات با توکن سرویس نمی‌خواند
+    if status == 429:
+        return "quota"           # همهٔ اکانت‌ها سهمیه‌شان تمام شده
+    if status in (502, 503, 504):
+        return "unavailable"     # اکانت فعالی نیست / سرویس بالا نیست
+    if status == 413:
+        return "too_large"
+    if status in (400, 422):
+        return "bad_request"
+    return "error"
+
+
+def _flow_is_connect_failure(e: Exception) -> bool:
+    """فقط وقتی اتصال اصلاً برقرار نشده (درخواست به سرویس نرسیده) retry امن است."""
+    if isinstance(e, requests.exceptions.ConnectTimeout):
+        return True
+    return isinstance(e, requests.exceptions.ConnectionError) and (
+        "NewConnectionError" in repr(e) or "Failed to establish" in str(e)
+    )
+
+
+def flow_service_health(timeout: float = 8.0) -> dict:
+    """GET /health → dict سرویس؛ خطا → {"ok": False, "detail": ...}"""
+    base, err = _flow_ready()
+    if not base:
+        return {"ok": False, "detail": err}
+    try:
+        r = requests.get(f"{base}/health", timeout=timeout, headers=_flow_service_headers())
+        if r.status_code == 200:
+            try:
+                d = r.json() if (r.content or b"")[:1] in (b"{", b"[") else {}
+            except ValueError:
+                d = {}
+            return {"ok": True, "data": d}
+        return {"ok": False, "detail": f"HTTP {r.status_code}"}
+    except Exception as e:
+        return {"ok": False, "detail": _fs_safe_err(e)}
+
+
+def _flow_post(path: str, payload: dict, timeout: float, accept_status_ok: bool = False) -> dict:
+    """
+    POST به سرویس با: اعتبارسنجی https، سقف هم‌زمانی (Semaphore)، retry فقط روی خطای اتصال
+    و دسته‌بندی خطا در کلید kind (quota / busy / timeout / auth_token / unavailable / ...).
+    موفق → {"ok": True, "image_url", "data"}؛ ناموفق → {"ok": False, "kind", "detail"}.
+    """
+    base, err = _flow_ready()
+    if not base:
+        return {"ok": False, "kind": "config", "detail": err}
+    if not _FLOW_SEM.acquire(timeout=FLOW_QUEUE_WAIT_S):
+        return {"ok": False, "kind": "busy", "detail": "Flow queue is full"}
+    try:
+        r = None
+        for attempt in (1, 2):
+            try:
+                r = requests.post(
+                    f"{base}{path}",
+                    json=payload,
+                    timeout=(10, timeout),
+                    headers=_flow_service_headers(),
+                )
+                break
+            except Exception as e:
+                if attempt == 1 and _flow_is_connect_failure(e):
+                    time.sleep(3)
+                    continue
+                raise
+        try:
+            d = r.json() if (r.content or b"")[:1] in (b"{", b"[") else {}
+        except ValueError:
+            d = {}
+        if not isinstance(d, dict):
+            d = {"data": d}
+        if r.status_code == 200 and (
+            d.get("image_url") or (accept_status_ok and d.get("status") in ("ok", "success"))
+        ):
+            return {"ok": True, "image_url": d.get("image_url"), "data": d}
+        detail = str(d.get("detail") or d or f"HTTP {r.status_code}")[:300]
+        return {"ok": False, "kind": _flow_classify(r.status_code, detail),
+                "detail": detail, "status": r.status_code}
+    except requests.exceptions.Timeout:
+        return {"ok": False, "kind": "timeout", "detail": f"timeout after {int(timeout)}s"}
+    except Exception as e:
+        return {"ok": False, "kind": "error", "detail": _fs_safe_err(e)}
+    finally:
+        _FLOW_SEM.release()
+
+
+def flow_service_generate(prompt: str, aspect_ratio: int = 1, timeout: float = None) -> dict:
+    """POST /generate → {"ok": True, "image_url": ...} یا {"ok": False, "kind", "detail"}"""
+    return _flow_post(
+        "/generate",
+        {"prompt": prompt, "aspect_ratio": int(aspect_ratio)},
+        timeout or FLOW_GEN_TIMEOUT,
+        accept_status_ok=True,
+    )
+
+
+def flow_service_edit(prompt: str, image_b64: str, mime: str = "image/jpeg",
+                      extra_b64: list = None, timeout: float = None) -> dict:
+    """POST /edit (ادیت عکس با مرجع) → {"ok": True, "image_url": ...} یا خطا."""
+    return _flow_post(
+        "/edit",
+        {
+            "prompt": prompt, "image_b64": image_b64, "mime": mime,
+            "extra_images_b64": list(extra_b64 or [])[:3],
+            "filename": "IMG_0001.jpeg", "aspect_ratio": 1,
+        },
+        timeout or FLOW_EDIT_TIMEOUT,
+    )
+
+
+def _flow_img_host_ok(url: str) -> bool:
+    """فقط https و دامنه‌های مجاز (یا خودِ هاستِ سرویس) — جلوگیری از SSRF."""
+    from urllib.parse import urlsplit
+    try:
+        p = urlsplit(url or "")
+        host = (p.hostname or "").lower()
+    except ValueError:
+        return False
+    if not host or p.scheme not in ("http", "https"):
+        return False
+    try:
+        svc_host = (urlsplit(_flow_service_url()).hostname or "").lower()
+    except ValueError:
+        svc_host = ""
+    if svc_host and host == svc_host:          # سرویس خودش عکس را proxy می‌کند
+        return _flow_base_ok(f"{p.scheme}://{p.netloc}")[0]
+    if p.scheme != "https":
+        return False
+    return any(host == s or host.endswith("." + s) for s in _FLOW_IMG_HOST_SUFFIXES)
+
+
+def flow_service_download_image(url: str, timeout: float = 60.0) -> tuple:
+    """دانلود عکسِ نتیجه → (bytes, mime) یا (b'', ''). allowlist دامنه، redirect دستی، سقف حجم."""
+    from urllib.parse import urljoin
+    try:
+        cur = str(url or "").strip()
+        for _hop in range(4):
+            if not _flow_img_host_ok(cur):
+                logger.warning("[FLOW-SVC] image host not allowed: %s", cur.split("?", 1)[0][:120])
+                return b"", ""
+            with requests.get(cur, timeout=timeout, stream=True, allow_redirects=False) as r:
+                if r.status_code in (301, 302, 303, 307, 308):
+                    cur = urljoin(cur, r.headers.get("Location") or "")
+                    continue
+                if r.status_code != 200:
+                    return b"", ""
+                cl = r.headers.get("Content-Length") or ""
+                if cl.isdigit() and int(cl) > FLOW_IMG_MAX_BYTES:
+                    logger.warning("[FLOW-SVC] image too large (Content-Length=%s)", cl)
+                    return b"", ""
+                ct = (r.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+                if ct and not ct.startswith("image/") and ct not in ("application/octet-stream", "binary/octet-stream"):
+                    logger.warning("[FLOW-SVC] unexpected content-type: %s", ct)
+                    return b"", ""
+                buf = bytearray()
+                for chunk in r.iter_content(65536):
+                    if not chunk:
+                        continue
+                    buf.extend(chunk)
+                    if len(buf) > FLOW_IMG_MAX_BYTES:
+                        logger.warning("[FLOW-SVC] image exceeded %d bytes; aborted", FLOW_IMG_MAX_BYTES)
+                        return b"", ""
+                if not buf:
+                    return b"", ""
+                return bytes(buf), (ct if ct.startswith("image/") else "image/jpeg")
+        logger.warning("[FLOW-SVC] too many redirects")
+    except Exception as e:
+        logger.warning(f"[FLOW-SVC] download failed: {_fs_safe_err(e)}")
+    return b"", ""
+
+
+def flow_service_status_text() -> str:
+    """خطوط وضعیت سرویس برای پنل (فارسی) — بدون تلاش اضافه اگر URL نبود."""
+    u = _flow_service_url()
+    if not u:
+        return "🖥 سرویس Flow: <i>تنظیم نشده</i> (دکمهٔ «🖥 سرویس Flow»)"
+    h = flow_service_health()
+    if not h.get("ok"):
+        return f"🖥 سرویس Flow: <code>{html.escape(u)}</code> — ❌ {html.escape(str(h.get('detail'))[:120])}"
+    d = h.get("data") or {}
+    total = d.get("accounts_total", "?")
+    usable = d.get("accounts_usable", "?")
+    overall = d.get("status", "?")
+    icon = {"ok": "✅", "degraded": "🟡", "down": "❌"}.get(overall, "⚠️")
+    return (f"🖥 سرویس Flow: <code>{html.escape(u)}</code> — {icon} {html.escape(str(overall))} "
+            f"({usable}/{total} اکانت فعال)")
+
+
+def build_flow_panel_text() -> str:
+    svc_line = flow_service_status_text()
+    if not _HAS_FLOW:
+        return ("⚠️ ماژول <code>flow_service.py</code> بارگذاری نشده.\n"
+                "مطمئن شو فایل کنار <code>bot.py</code> هست و ربات را ری‌استارت کن.\n\n"
+                + svc_line)
+    ck = _flow_cookies_raw()
+    n = 0
+    if ck:
+        try:
+            n = len(_flow.parse_cookies(ck))
+        except Exception:
+            n = 0
+    ep = _flow_endpoint()
+    lines = [
+        "🎬 <b>گوگل فلو (ویدیو)</b>",
+        "",
+        svc_line,
+        "",
+        f"🍪 کوکی: <b>{'ثبت شده' if ck else 'خالی'}</b>" + (f" ({n} کوکی)" if ck else ""),
+        f"🔗 اندپوینت: <code>{html.escape(ep)}</code>" if ep else "🔗 اندپوینت: <i>تنظیم نشده</i>",
+        f"👤 AuthUser: <code>{html.escape(_flow_authuser())}</code>",
+        "",
+        "🖥 «سرویس Flow» = میکروسرویس <code>main.py</code> (Playwright، استخر چند اکانت،",
+        "چرخش خودکار کوکی) — ساخت عکس/ادیت از طریق عامل با ابزار <code>flow_image</code>.",
+        "کوکیِ قدیمی: از DevTools بگیر و «گذاشتن/به‌روزرسانی کوکی» را بزن.",
+    ]
+    if ck:
+        try:
+            st = _flow.status(ck, authuser=_flow_authuser())
+            ok = "✅" if st.get("ok") else "❌"
+            lines.append("")
+            lines.append(f"{ok} وضعیت کوکی: {html.escape(str(st.get('detail') or ''))} (HTTP {st.get('http')})")
+        except Exception as e:
+            lines.append("")
+            lines.append(f"⚠️ تست کوکی خطا داد: {html.escape(_fs_safe_err(e))}")
+    return "\n".join(lines)
+
+
+def flow_admin_menu() -> InlineKeyboardMarkup:
+    kb = InlineKeyboardMarkup(row_width=1)
+    kb.add(btn("🖥 سرویس Flow (استخر اکانت)", callback_data="adm:flow:set_service", style="primary"))
+    kb.add(btn("🍪 گذاشتن/به‌روزرسانی کوکی", callback_data="adm:flow:set_cookie", style="primary"))
+    kb.add(btn("🔎 تست کوکی (وضعیت)", callback_data="adm:flow:test", style="primary"))
+    kb.add(btn("🩺 تست سرویس Flow", callback_data="adm:flow:test_service", style="primary"))
+    kb.add(btn("🔗 تنظیم اندپوینت", callback_data="adm:flow:set_endpoint", style="primary"))
+    kb.add(btn("🗑 پاک کردن کوکی", callback_data="adm:flow:clear", style="danger"))
+    kb.add(btn("◄ برگشت", callback_data="adm:main", style="danger"))
+    return kb
+
+
+def _flow_back_kb() -> InlineKeyboardMarkup:
+    kb = InlineKeyboardMarkup()
+    kb.add(btn("◄ بازگشت", callback_data="adm:flow", style="danger"))
+    return kb
+
+
+def _flow_read_doc_text(msg: types.Message) -> str:
+    """اگر پیام یک فایل (مثلاً flow.json) بود، محتوای متنی‌اش را می‌خواند؛ وگرنه رشتهٔ خالی."""
+    doc = getattr(msg, "document", None)
+    if not doc:
+        return ""
+    try:
+        fi = bot.get_file(doc.file_id)
+        data = bot.download_file(fi.file_path)
+        if isinstance(data, (bytes, bytearray)):
+            return data.decode("utf-8", "ignore")
+        return ""
+    except Exception as e:
+        logger.info(f"[FLOW] خواندن فایل کوکی ناموفق: {_fs_safe_err(e)}")
+        return ""
+
+
+def _handle_admin_flow_cookies(msg: types.Message):
+    """کوکیِ ارسال‌شده (متن یا فایل flow.json) را می‌گیرد، پیامِ حاوی کوکی را فوراً پاک
+    می‌کند (حساس)، ذخیره و تست می‌کند."""
+    state = get_admin_state()
+    mid = (state.get("data") or {}).get("mid")
+    raw = (msg.text or msg.caption or "").strip()
+    if not raw:
+        raw = (_flow_read_doc_text(msg) or "").strip()
+    # حذف فوری پیامِ حاوی کوکی از چت (محرمانه)
+    try:
+        bot.delete_message(msg.chat.id, msg.message_id)
+    except Exception:
+        pass
+    if raw in ("/cancel", "لغو", "بازگشت", "انصراف") or not raw:
+        clear_admin_state()
+        if mid:
+            try:
+                bot.edit_message_text(build_flow_panel_text(), ADMIN_ID, mid,
+                                      reply_markup=flow_admin_menu(), parse_mode="HTML")
+            except Exception:
+                pass
+        return
+    if not _HAS_FLOW:
+        bot.send_message(ADMIN_ID, "⚠️ ماژول <code>flow_service.py</code> نصب نیست.",
+                         reply_markup=_flow_back_kb(), parse_mode="HTML")
+        clear_admin_state()
+        return
+    # اعتبارسنجی
+    try:
+        parsed = _flow.parse_cookies(raw)
+    except Exception as e:
+        parsed = {}
+        set_admin_state("flow_cookies", {"mid": mid})
+        bot.send_message(ADMIN_ID, f"❌ کوکی پارس نشد: {_fs_safe_err(e)}\nدوباره بفرست.",
+                         reply_markup=_flow_back_kb(), parse_mode="HTML")
+        return
+    if not parsed:
+        set_admin_state("flow_cookies", {"mid": mid})
+        bot.send_message(ADMIN_ID, "❌ کوکی خالی/نامعتبر بود. دوباره بفرست.",
+                         reply_markup=_flow_back_kb(), parse_mode="HTML")
+        return
+    warn = "" if _flow.has_login_cookies(parsed) else "⚠️ کوکیِ لاگین (SID/SAPISID/__Secure-1PSID) دیده نشد — ممکن است کار نکند.\n\n"
+    set_setting(FLOW_COOKIE_KEY, raw)
+    clear_admin_state()
+    # تست زنده
+    try:
+        st = _flow.status(raw, authuser=_flow_authuser())
+        mark = "✅" if st.get("ok") else "❌"
+        res = f"{mark} وضعیت: {html.escape(str(st.get('detail') or ''))} (HTTP {st.get('http')}) — {st.get('count')} کوکی"
+    except Exception as e:
+        res = f"⚠️ ذخیره شد ولی تست خطا داد: {_fs_safe_err(e)}"
+    body = f"🍪 <b>کوکی ذخیره شد.</b>\n{warn}{res}"
+    if mid:
+        try:
+            bot.edit_message_text(build_flow_panel_text(), ADMIN_ID, mid,
+                                  reply_markup=flow_admin_menu(), parse_mode="HTML")
+        except Exception:
+            mid = None
+    if not mid:
+        bot.send_message(ADMIN_ID, build_flow_panel_text(), reply_markup=flow_admin_menu(), parse_mode="HTML")
+    else:
+        bot.send_message(ADMIN_ID, body, parse_mode="HTML")
+
+
+def _handle_admin_flow_endpoint(msg: types.Message):
+    state = get_admin_state()
+    mid = (state.get("data") or {}).get("mid")
+    raw = (msg.text or "").strip().splitlines()[0] if (msg.text or "").strip() else ""
+    try:
+        bot.delete_message(msg.chat.id, msg.message_id)
+    except Exception:
+        pass
+    if raw in ("/cancel", "لغو", "بازگشت", "انصراف") or not raw:
+        clear_admin_state()
+        if mid:
+            try:
+                bot.edit_message_text(build_flow_panel_text(), ADMIN_ID, mid,
+                                      reply_markup=flow_admin_menu(), parse_mode="HTML")
+            except Exception:
+                pass
+        return
+    if not raw.startswith("http"):
+        set_admin_state("flow_endpoint", {"mid": mid})
+        bot.send_message(ADMIN_ID, "❌ آدرس باید با http شروع شود. دوباره بفرست.",
+                         reply_markup=_flow_back_kb(), parse_mode="HTML")
+        return
+    set_setting(FLOW_ENDPOINT_KEY, raw)
+    clear_admin_state()
+    if mid:
+        try:
+            bot.edit_message_text(build_flow_panel_text(), ADMIN_ID, mid,
+                                  reply_markup=flow_admin_menu(), parse_mode="HTML")
+            return
+        except Exception:
+            pass
+    bot.send_message(ADMIN_ID, build_flow_panel_text(), reply_markup=flow_admin_menu(), parse_mode="HTML")
+
+
+def _handle_admin_flow_service(msg: types.Message):
+    """آدرس میکروسرویس Flow (main.py) را می‌گیرد: http://host:8000 — خالی = پاک‌کردن."""
+    state = get_admin_state()
+    mid = (state.get("data") or {}).get("mid")
+    raw = (msg.text or "").strip().splitlines()[0] if (msg.text or "").strip() else ""
+    try:
+        bot.delete_message(msg.chat.id, msg.message_id)
+    except Exception:
+        pass
+    if raw in ("/cancel", "لغو", "بازگشت", "انصراف", "-"):
+        set_setting(FLOW_SERVICE_KEY, "")
+        clear_admin_state()
+        text = build_flow_panel_text() + "\n\n🗑 آدرس سرویس پاک شد."
+    elif not raw:
+        clear_admin_state()
+        text = build_flow_panel_text()
+    elif not raw.startswith("http"):
+        set_admin_state("flow_service", {"mid": mid})
+        bot.send_message(ADMIN_ID, "❌ آدرس باید با https شروع شود (مثال: <code>https://flow.example.com</code>). دوباره بفرست.",
+                         reply_markup=_flow_back_kb(), parse_mode="HTML")
+        return
+    elif not _flow_base_ok(raw.rstrip("/"))[0]:
+        set_admin_state("flow_service", {"mid": mid})
+        bot.send_message(ADMIN_ID, "❌ برای امنیت توکن و عکس‌ها آدرس باید <b>https</b> باشد "
+                                   "(http فقط برای localhost یا شبکهٔ خصوصی مجاز است). دوباره بفرست.",
+                         reply_markup=_flow_back_kb(), parse_mode="HTML")
+        return
+    else:
+        set_setting(FLOW_SERVICE_KEY, raw.rstrip("/"))
+        clear_admin_state()
+        h = flow_service_health()
+        if h.get("ok"):
+            d = h.get("data") or {}
+            text = (build_flow_panel_text()
+                    + f"\n\n✅ سرویس در دسترس است — {d.get('accounts_usable', '?')}/{d.get('accounts_total', '?')} اکانت فعال.")
+        else:
+            text = (build_flow_panel_text()
+                    + f"\n\n⚠️ آدرس ذخیره شد ولی سرویس جواب نداد: {html.escape(str(h.get('detail'))[:160])}")
+    if mid:
+        try:
+            bot.edit_message_text(text, ADMIN_ID, mid, reply_markup=flow_admin_menu(), parse_mode="HTML")
+            return
+        except Exception:
+            pass
+    bot.send_message(ADMIN_ID, text, reply_markup=flow_admin_menu(), parse_mode="HTML")
 
 
 def _selfcheck_report() -> str:
@@ -37244,6 +37802,17 @@ def handle_pv_amount_price(msg: types.Message):
 
 @bot.message_handler(
     chat_types=["private"],
+    content_types=["document"],
+    func=lambda m: bool(m.from_user) and m.from_user.id == ADMIN_ID
+                   and (get_admin_state() or {}).get("state") == "flow_cookies",
+)
+def handle_flow_cookie_doc(msg: types.Message):
+    """ادمین در حالت «گذاشتن کوکی فلو» یک فایل (مثل flow.json) فرستاده است."""
+    _handle_admin_flow_cookies(msg)
+
+
+@bot.message_handler(
+    chat_types=["private"],
     func=lambda m: bool(m.from_user) and m.from_user.id == ADMIN_ID,
 )
 def handle_pv_message(msg: types.Message):
@@ -37282,6 +37851,15 @@ def handle_pv_message(msg: types.Message):
         return
     if st == "waiting_db_quota":
         _handle_admin_db_quota_input(msg)
+        return
+    if st == "flow_cookies":
+        _handle_admin_flow_cookies(msg)
+        return
+    if st == "flow_endpoint":
+        _handle_admin_flow_endpoint(msg)
+        return
+    if st == "flow_service":
+        _handle_admin_flow_service(msg)
         return
     if st == "fj_waiting_channel":
         _handle_admin_fj_channel_input(msg)
@@ -43734,6 +44312,94 @@ def _agent_force_edit_image(msg, reply_msg, question, hist, wait_msg, uid, urls,
     out = _agent_t_edit_image(st, {"prompt": q})
     logger.info(f"[AGENT] edit_image مستقیم (بدون تصمیم مدل): handled={st.handled} out={str(out)[:120]!r}")
     return bool(st.handled)
+
+
+# ---- ابزار فلو: ساخت/ادیت عکس با میکروسرویس Flow (main.py — Playwright + استخر اکانت گوگل) ----
+_FLOW_ASPECT = {"square": 1, "portrait": 5, "landscape": 3}
+
+
+def _agent_t_flow_image(st: "_AgentState", args: dict) -> str:
+    """
+    ساخت (یا ادیت، اگر عکسی در دسترس است) عکس با سرویس Google Flow؛ عکس را خودش
+    می‌فرستد و کار تمام می‌شود. مثل make_image/edit_image ولی موتورِ فلو.
+    """
+    if not _flow_service_enabled():
+        return "ERROR: the Flow service is not configured (set its URL in the Flow admin panel)."
+    if st.made_picture:
+        return "ERROR: a picture was already produced for this request."
+    if not _img_quota_take(st.uid):
+        _blk = _img_limit_block(st)
+        return _blk or "done: daily picture limit reached."
+    try:
+        draft = re.sub(r"\s+", " ", str(args.get("prompt") or "")).strip()[:1500]
+    except Exception:
+        draft = ""
+    if len(draft) < 3:
+        _img_quota_refund(st.uid)
+        return "ERROR: args.prompt must be a clear English image prompt (only what the user asked to see)."
+    aspect = _FLOW_ASPECT.get(str(args.get("size") or "").strip().lower(), 1)
+
+    # عکسِ مرجع (ریپلای/ضمیمه) ⇒ /edit؛ وگرنه /generate
+    ref_b64 = ""
+    try:
+        imgs = _agent_images(st)
+        if not imgs:
+            imgs, _n = _img_prepare(st.msg, st.reply_msg)
+        if imgs:
+            ref_b64 = str(imgs[0].get("b64") or "")
+    except Exception:
+        ref_b64 = ""
+    extras = []
+    if ref_b64:
+        try:
+            extras = [str(im.get("b64")) for im in imgs[1:4] if im.get("b64")]
+        except Exception:
+            extras = []
+
+    chat_id = st.msg.chat.id
+    if ref_b64:
+        res = flow_service_edit(draft, ref_b64, extra_b64=extras)
+    else:
+        res = flow_service_generate(draft, aspect_ratio=aspect)
+
+    if not res.get("ok"):
+        _img_quota_refund(st.uid)
+        det = str(res.get("detail"))[:200]
+        kind = str(res.get("kind") or "error")
+        logger.warning(f"[FLOW-SVC] generate/edit failed [{kind}]: {det}")
+        _hint = {
+            "quota": "The Flow image quota is used up for now. Tell the user (Persian, one short line) to try again later.",
+            "busy": "The image queue is full. Tell the user (Persian, one short line) to try again in a minute.",
+            "timeout": "The image took too long. Tell the user (Persian, one short line) to try again.",
+            "bad_request": "The prompt or image was rejected. Tell the user (Persian, one short line) to change the request.",
+            "too_large": "The image is too large. Tell the user (Persian, one short line) to send a smaller image.",
+        }.get(kind, "Tell the user (Persian, one short line) to try again in a minute.")
+        return f"ERROR: the Flow image service failed ({det}). {_hint}"
+
+    data, mime = flow_service_download_image(res.get("image_url"))
+    if not data:
+        _img_quota_refund(st.uid)
+        return "ERROR: the image URL from Flow could not be downloaded. Tell the user (Persian, one short line) to try again."
+
+    sent = None
+    for _kw in ({"reply_to_message_id": st.msg.message_id}, {}):
+        try:
+            bio = io.BytesIO(data)
+            bio.name = "flow_image.jpg"
+            sent = bot.send_photo(chat_id, bio, **_kw)
+            break
+        except Exception as e:
+            logger.warning(f"[FLOW-SVC] send failed: {_fs_safe_err(e)}")
+    if sent is None:
+        _img_quota_refund(st.uid)
+        return "ERROR: the picture was made but sending it to Telegram failed."
+    try:
+        _GEN_IMG_LAST[(chat_id, sent.message_id)] = {"prompt": draft[:900], "model": "google-flow"}
+    except Exception:
+        pass
+    _agent_drop_wait(st)
+    st.made_picture, st.done, st.handled = True, True, True
+    return "Picture made with Google Flow and sent to the chat."
 
 
 # ---- مسیر اسلش: «نخود /درخواست» = مستقیم ساخت/ادیت عکس، بدون عامل و بدون هیچ مدل زبانی ----
@@ -50750,6 +51416,14 @@ def _agent_tool_table() -> dict:
             'black-and-white / older / younger / smiling, fix or restyle it, merge two pictures (\"عکس اول رو بذار تو محیط عکس دوم\"), \"فلان کارش کن\", '
             '\"اینو ... کن\", \"ادیتش کن\". Works with up to 4 pictures. If the user only asks what is in the picture, that is answer, not edit_image. '
             'It sends the picture itself and ends the job.')
+    if _flow_service_enabled():
+        t["flow_image"] = (_agent_t_flow_image, True,
+            '{"prompt": "<English draft of EXACTLY what the user asked to see — subject plus only the details, style and text they mentioned>", '
+            '"size": "square|portrait|landscape"}  CREATE or EDIT a picture with the Google Flow image model (highest quality) and SEND it. '
+            'Automatically edits (uses /edit) when a picture is attached or replied to, otherwise generates (/generate). '
+            'Use it for the same situations as make_image / edit_image whenever it is available: creating, drawing, designing, and every '
+            'kind of picture change (colours, clothes, background, style, ...). Write the prompt in English even if the user wrote Persian. '
+            'It sends the picture itself and ends the job.')
     if IMG_AI_ENABLED:
         t["look_at_image"] = (_agent_t_look_at_image, True,
             '{"focus": "<optional: what to pay attention to, e.g. outfit, colors, pose, style>"}  Look at the pictures available '
@@ -51975,6 +52649,122 @@ def handle_admin_cb(call: types.CallbackQuery):
             call.message.chat.id, call.message.message_id,
             reply_markup=edit_kb, parse_mode="HTML",
         )
+
+    elif data == "adm:flow":
+        clear_admin_state()
+        bot.edit_message_text(
+            build_flow_panel_text(),
+            call.message.chat.id, call.message.message_id,
+            reply_markup=flow_admin_menu(), parse_mode="HTML",
+        )
+
+    elif data == "adm:flow:set_cookie":
+        set_admin_state("flow_cookies", {"mid": call.message.message_id})
+        kb = InlineKeyboardMarkup()
+        kb.add(btn("◄ بازگشت / لغو", callback_data="adm:flow", style="danger"))
+        bot.edit_message_text(
+            "🍪 <b>کوکی گوگل فلو</b>\n\n"
+            "در مرورگر وارد <code>flow.google.com</code> شو، DevTools را باز کن و کوکی‌ها را بگیر.\n"
+            "می‌توانی کوکی را به‌صورت <b>فایل JSON</b> (مثلاً <code>flow.json</code>) آپلود کنی "
+            "یا متنش را بفرستی — هر دو پذیرفته می‌شود:\n"
+            "• JSON آرایه‌ای <code>[{\"name\":..,\"value\":..,\"domain\":..}, ...]</code>\n"
+            "• JSON نقشهٔ ساده <code>{\"SID\":\"..\",\"SAPISID\":\"..\"}</code>\n"
+            "• رشتهٔ سرآیند <code>SID=..; SAPISID=..; __Secure-1PSID=..</code>\n\n"
+            "⚠️ کوکی = دسترسی کامل به اکانت گوگلت. فقط اینجا (پیوی ادمین) بفرست؛ پیام/فایل بعد از خواندن پاک می‌شود.",
+            call.message.chat.id, call.message.message_id,
+            reply_markup=kb, parse_mode="HTML",
+        )
+
+    elif data == "adm:flow:set_endpoint":
+        set_admin_state("flow_endpoint", {"mid": call.message.message_id})
+        kb = InlineKeyboardMarkup()
+        kb.add(btn("◄ بازگشت / لغو", callback_data="adm:flow", style="danger"))
+        bot.edit_message_text(
+            "🔗 <b>اندپوینت فلو</b>\n\n"
+            "آدرس کاملِ درخواستِ ساخت ویدیو را بفرست — همان URL که در تب Network هنگام ساخت "
+            "یک ویدیو در فلو دیده می‌شود (معمولاً یک POST).\n"
+            "مثال (ساختارش در فلو ممکن است فرق کند):\n"
+            "<code>https://flow.google.com/_/FlowUi/data/batchexecute</code>\n\n"
+            "برای لغو «بازگشت» را بزن.",
+            call.message.chat.id, call.message.message_id,
+            reply_markup=kb, parse_mode="HTML",
+        )
+
+    elif data == "adm:flow:test":
+        clear_admin_state()
+        if not _HAS_FLOW:
+            bot.answer_callback_query(call.id, "ماژول flow_service نصب نیست", show_alert=True)
+            return
+        ck = _flow_cookies_raw()
+        if not ck:
+            bot.answer_callback_query(call.id, "اول کوکی را ثبت کن", show_alert=True)
+            return
+        try:
+            st = _flow.status(ck, authuser=_flow_authuser())
+            ok = bool(st.get("ok"))
+            det = st.get("detail") or ""
+            bot.answer_callback_query(
+                call.id, ("✅ " if ok else "❌ ") + f"{det} (HTTP {st.get('http')}) — {st.get('count')} کوکی",
+                show_alert=True,
+            )
+        except Exception as e:
+            bot.answer_callback_query(call.id, f"❌ خطا: {_fs_safe_err(e)}", show_alert=True)
+        return
+
+    elif data == "adm:flow:clear":
+        clear_admin_state()
+        set_setting(FLOW_COOKIE_KEY, "")
+        bot.edit_message_text(
+            build_flow_panel_text(),
+            call.message.chat.id, call.message.message_id,
+            reply_markup=flow_admin_menu(), parse_mode="HTML",
+        )
+        bot.answer_callback_query(call.id, "کوکی پاک شد")
+        return
+
+    elif data == "adm:flow:set_service":
+        set_admin_state("flow_service", {"mid": call.message.message_id})
+        kb = InlineKeyboardMarkup()
+        kb.add(btn("◄ بازگشت / لغو", callback_data="adm:flow", style="danger"))
+        cur = _flow_service_url()
+        cur_disp = f"\nآدرس فعلی: <code>{html.escape(cur)}</code>" if cur else ""
+        bot.edit_message_text(
+            "🖥 <b>سرویس Flow (میکروسرویس main.py)</b>\n\n"
+            "آدرس سرویس را بفرست — سرویسی که <code>main.py</code> (FastAPI + Playwright) روی آن اجرا می‌شود:\n"
+            "<code>http://127.0.0.1:8000</code>\n\n"
+            "همین ربات از طریق <code>/generate</code> و <code>/edit</code> آن عکس می‌سازد و کوکی‌ها را خودِ سرویس"
+            " زنده نگه می‌دارد (چرخش خودکار).\n"
+            "برای پاک‌کردن «-» بفرست." + cur_disp,
+            call.message.chat.id, call.message.message_id,
+            reply_markup=kb, parse_mode="HTML",
+        )
+
+    elif data == "adm:flow:test_service":
+        clear_admin_state()
+        if not _flow_service_enabled():
+            bot.answer_callback_query(call.id, "اول آدرس سرویس را ثبت کن (🖥 سرویس Flow)", show_alert=True)
+            return
+        h = flow_service_health()
+        if not h.get("ok"):
+            bot.answer_callback_query(call.id, f"❌ سرویس جواب نداد: {str(h.get('detail'))[:160]}", show_alert=True)
+            return
+        d = h.get("data") or {}
+        accts = d.get("accounts") or []
+        lines = [f"{d.get('status', '?')} — {d.get('accounts_usable', '?')}/{d.get('accounts_total', '?')} اکانت فعال"]
+        for a in accts[:10]:
+            icon = "✅" if (a.get("enabled") and a.get("page_ready")) else "⛔"
+            reason = a.get("disabled_reason") or ""
+            lines.append(f"{icon} {a.get('id')}: {a.get('total_images', 0)} عکس"
+                         + (f" ({reason})" if reason else ""))
+        try:
+            bot.edit_message_text(
+                "🩺 <b>وضعیت سرویس Flow</b>\n\n" + html.escape("\n".join(lines)),
+                call.message.chat.id, call.message.message_id,
+                reply_markup=flow_admin_menu(), parse_mode="HTML",
+            )
+        except Exception:
+            pass
+        bot.answer_callback_query(call.id, f"✅ {lines[0]}")
 
     elif data == "adm:dbmem":
         clear_admin_state()
