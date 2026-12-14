@@ -51,6 +51,13 @@ NOKHOD BOT v1.5  (نخود)
   منابع و بدون دسترسی به اینترنت) + تحلیلِ اکسل و سی‌وی‌ای (پروفایل، روند، پرت، همبستگی، نمودار) + ممیزیِ امنیتِ کد
   (کلیدهای لو رفته، الگوهای خطرناک، آسیب‌پذیریِ وابستگی‌ها از پایگاهِ زندهٔ OSV، فهرستِ اجزای نرم‌افزار)
 — آب‌وهوا (/هوا؛ شهر از روی «تنظیم پرامپت شخصی» کاربر خوانده می‌شود)
+— هوش مصنوعی در پیوی: هر پیام متنی در پیوی هم مثل گروه («نخود ...») با هوش مصنوعی جواب می‌گیرد؛
+  با سقف روزانه برای هر کاربر (PV_AI_DAILY_LIMIT، پیش‌فرض ۴۰ درخواست در روز؛ مالک بدون سقف)
+— 📬 صندوق نامه‌ها: دکمهٔ کنار «پشتیبانی» در /start — برای کسایی که دوست ندارند بیایند پیوی:
+  کاربر درخواست/نظر/انتقادش را مثل نامه در صندوق می‌اندازد و همهٔ نامه‌ها عمومی است (همه می‌بینند)؛
+  هر نامه یک عکس با تم نامه‌های قدیمی (کاغذ کاهی + قاب) است با دکمه‌های آبی قبلی/بعدی و شمارندهٔ
+  «نامهٔ X از Y» وسطشان؛ فحش/بد و بیراه ثبت نمی‌شود ولی انتقاد و نظر منفی ثبت می‌شود؛ فقط مالک زیر
+  هر نامهٔ دیده‌نشده دکمهٔ «👁 دیدم» دارد → مهر تأیید روی نامه می‌خورد و به نویسنده‌اش خبر می‌رود
 — قالب‌بندی کد با افکت code تلگرام (بلوک <pre><code>)
 — امکان جانبی: قیمت لحظه‌ای ارز، رمزارز، طلا، سکه و نفت (داده از ارز.txt و APIهای قیمت)
   با نمودار، نوسان ۲۴س رنگی، پین قیمت گروه و وب‌سرویس قیمت (API clients)
@@ -2673,8 +2680,8 @@ def _err_cause(e, n: int = 110) -> str:
 
 
 from concurrent.futures import TimeoutError as _FutTimeout
-BOT_VERSION = "5.0.3"   # ورژن ربات؛ در پیام «ربات روشن شد» (خط دوم) نمایش داده می‌شود
-AI_BUILD = "2026-12-13-r32-fix-code-pipeline"   # برای اطمینان از اینکه نسخهٔ جدید روی سرور آمده؛ در لاگ [AI] start و [STARTUP] چاپ می‌شود
+BOT_VERSION = "5.0.5"   # ورژن ربات؛ در پیام «ربات روشن شد» (خط دوم) نمایش داده می‌شود
+AI_BUILD = "2026-12-14-r33-mailbox-pvai"   # برای اطمینان از اینکه نسخهٔ جدید روی سرور آمده؛ در لاگ [AI] start و [STARTUP] چاپ می‌شود
 _AI_CALL_POOL = ThreadPoolExecutor(max_workers=48, thread_name_prefix="ai-call")
 from concurrent.futures import wait as _fut_wait, FIRST_COMPLETED as _FUT_FIRST
 
@@ -4544,6 +4551,8 @@ _BOT_OWN_TABLES = frozenset({
     "gif_library", "gif_channels",                  # کتابخانهٔ گیف برای پاسخ با گیف
     "najva_msgs",                                   # نجوا (پیام مخفی گروه)
     "img_prompts", "bot_muted", "img_daily_usage",                                  # پرامپت انگلیسیِ عکس‌های ساخته‌شده (برای ادیت با ریپلای، حتی بعد از ری‌استارت)
+    "pv_ai_usage",                           # سهمیهٔ روزانهٔ هوش مصنوعی در پیوی
+    "mailbox_letters",                       # صندوق نامه‌ها (نامه/نظر/درخواست کاربران برای مالک)
 })
 _FIRST_CLEANUP_KEY = "first_db_cleanup_done"
 
@@ -4739,6 +4748,28 @@ def init_db():
                 usage_day DATE NOT NULL,
                 cnt INT NOT NULL DEFAULT 0,
                 PRIMARY KEY (user_id, usage_day)
+            )
+        """)
+        # سهمیهٔ روزانهٔ هوش مصنوعی در پیوی (هر کاربر، هر روز — پیش‌فرض ۴۰ درخواست؛ مالک معاف)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS pv_ai_usage (
+                user_id BIGINT NOT NULL,
+                usage_day DATE NOT NULL,
+                cnt INT NOT NULL DEFAULT 0,
+                PRIMARY KEY (user_id, usage_day)
+            )
+        """)
+        # صندوق نامه‌ها: نامه/درخواست/نظر کاربران برای مالک ربات (عمومی — همه می‌توانند ببینند)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS mailbox_letters (
+                id SERIAL PRIMARY KEY,
+                user_id BIGINT NOT NULL,
+                first_name VARCHAR(255),
+                username VARCHAR(255),
+                body TEXT NOT NULL,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                seen SMALLINT NOT NULL DEFAULT 0,
+                seen_at TIMESTAMP NULL
             )
         """)
         # حافظهٔ مشترک گروه‌ها برای هوش مصنوعی (آخرین ۱۰۰ پیام هر گروه، حداکثر ۲۴ ساعت)
@@ -26221,6 +26252,7 @@ DB_BACKUP_LAST_INFO_KEY = "db_backup_last_info"
 # جدول‌هایی که بکاپ نمی‌شوند (حافظهٔ موقت ۲۴ ساعتهٔ گروه‌ها، شمارندهٔ روزانه، منشن روزانه، ...)
 _DB_BACKUP_SKIP = frozenset({
     "group_messages", "img_daily_usage", "group_pp_nudge", "group_seen_users", "img_prompts",
+    "pv_ai_usage",
 })
 _DB_BACKUP_MAX_BYTES = 49 * 1024 * 1024     # سقف ارسال فایل توسط ربات در تلگرام ≈ ۵۰MB
 _db_backup_lock = threading.Lock()
@@ -31871,8 +31903,9 @@ def start_keyboard() -> InlineKeyboardMarkup:
     kb.row(btn(_lbl("btn_add_group"), url=_add_to_group_url(), style="primary"))
     kb.row(btn(_lbl("btn_help_group"), callback_data="hlp:menu", style="success"))
     kb.row(btn(PP_BTN_LABEL, callback_data="pp:menu", style="success"))
-    # دکمهٔ آبی پشتیبانی: با زدنش پروفایل اکانت پشتیبانی باز می‌شود
-    kb.row(btn(_lbl("btn_support"), url=f"tg://user?id={SUPPORT_USER_ID}", style="primary"))
+    # دکمهٔ آبی پشتیبانی: با زدنش پروفایل اکانت پشتیبانی باز می‌شود | کنارش 📬 صندوق نامه‌ها
+    kb.row(btn(_lbl("btn_support"), url=f"tg://user?id={SUPPORT_USER_ID}", style="primary"),
+           btn("📬 صندوق نامه‌ها", callback_data="mbx:main", style="primary"))
     return kb
 
 
@@ -32168,6 +32201,625 @@ def handle_pp_input(msg: types.Message):
         "✅ <b>ذخیره شد!</b> از این به بعد توی گروه‌ها جواب‌هام رو با این اطلاعات شخصی می‌کنم.\n\n" + text,
         kb,
     )
+
+
+# ============================================================
+# 📬 صندوق نامه‌ها (Mailbox) — دکمهٔ کنار «پشتیبانی» در منوی /start پیوی
+#   • «✉️ ارسال نامه»: کاربر درخواست/نظر/انتقادش را مثل یک نامه در صندوق می‌اندازد؛
+#     همه می‌توانند نامه‌های همه را ببینند. نامه‌ای که فحش/بد و بیراه داشته باشد ثبت
+#     نمی‌شود، ولی انتقاد و نظر منفی آزادانه ثبت می‌شود.
+#   • «📜 نامه‌ها»: هر نامه یک عکس با تم نامه‌های قدیمی (کاغذ کاهی) است که متن پیام کاربر
+#     داخلش نوشته شده؛ هر نظر = یک نامهٔ جدا. زیر عکس دو دکمهٔ آبی «قبلی/بعدی» با شمارندهٔ
+#     «نامهٔ X از Y» وسطشان است؛ نامهٔ اول «قبلی» ندارد و نامهٔ آخر «بعدی».
+#   • فقط مالک (ADMIN_ID) زیر هر نامهٔ دیده‌نشده دکمهٔ «👁 دیدم» دارد: با زدنش مهر تأیید
+#     (مهر قرمز) روی عکس نامه می‌خورد و به نویسنده در پیوی خبر می‌رود
+#     («نامه‌ات رو دیدم و اقدام می‌کنم / پاسخ می‌دم»).
+#   • جدول دیتابیس: mailbox_letters (در init_db ساخته می‌شود).
+# ============================================================
+MBX_MAX_CHARS = 1000
+MBX_MIN_CHARS = 4
+_MBX_WAIT = TTLCache(maxsize=5000, ttl=1200)        # user_id -> message_id پیامِ راهنما؛ منتظر متن نامه (۲۰ دقیقه)
+_MBX_IMG_CACHE = TTLCache(maxsize=128, ttl=3600)    # (id, seen, idx, total) -> بایت‌های JPEG عکس نامه (رندر تکراری نشود)
+
+# ── تشخیص فحش (فقط دشنام/بد و بیراه صریح؛ انتقاد و نظر منفی مجاز است و ثبت می‌شود) ──
+_MBX_INVIS_RE = re.compile(r"[\u200b\u200c\u200d\u200e\u200f\ufeff\u0640]")
+_MBX_PROFANE_SUBSTR = (
+    "کیر", "کییر", "کوس", "کصکش", "کسکش", "جنده", "قحبه", "خارکوسه", "خوارکوسه", "خورکوسه",
+    "مادرجنده", "حرومزاده", "حرامزاده", "قرمساق", "گوهی",
+)
+_MBX_PROFANE_WORD = ("کص", "کون", "کونی", "گوه", "عنتر", "لاشی")   # فقط به‌صورت کلمهٔ جدا (به متن عادی نخورد)
+_MBX_PROFANE_EN_RE = re.compile(
+    r"\b(?:kir|kiir|kiri|kos|koss|kose|kus|koon|kooni|jende|jendeh|ghahbe|kharkosde|"
+    r"madarjende|haramzade|ghormesagh|lashi|fuck|fucker|fucking|shit|bitch|asshole)\b", re.I)
+
+
+def _mbx_norm(t: str) -> str:
+    """نرمال‌سازی برای تشخیص فحش: حذف نویسه‌های نامرئی/کشیده، ي/ك عربی → فارسی، لاتین کوچک."""
+    s = _MBX_INVIS_RE.sub("", t or "").replace("ي", "ی").replace("ك", "ک").replace("ة", "ه")
+    return re.sub(r"\s+", " ", s).strip().lower()
+
+
+def _mbx_has_profanity(text: str) -> bool:
+    """True = متن فحش/دشنام صریح دارد (نامه ثبت نمی‌شود). انتقاد و نظر منفی اینجا نمی‌آید."""
+    s = _mbx_norm(text)
+    if not s:
+        return False
+    if _MBX_PROFANE_EN_RE.search(s):
+        return True
+    if any(w in s for w in _MBX_PROFANE_SUBSTR):
+        return True
+    for w in _MBX_PROFANE_WORD:
+        if re.search(r"(?:^|[\s!؟?.，,:;،«»\"'()])" + re.escape(w) + r"(?:$|[\s!؟?.،,:;،«»\"'()])", s):
+            return True
+    return False
+
+
+# ── دیتابیس ──
+def _mbx_letters() -> list:
+    """همهٔ نامه‌ها به ترتیب ثبت (نامهٔ ۱ = قدیمی‌ترین). خطای دیتابیس → لیست خالی."""
+    try:
+        with db_cursor() as c:
+            c.execute("SELECT id, user_id, first_name, username, body, created_at, seen, seen_at "
+                      "FROM mailbox_letters ORDER BY id ASC")
+            return [dict(r) for r in (c.fetchall() or [])]
+    except Exception as e:
+        logger.error(f"[MBX] خواندن نامه‌ها ناموفق: {_err_cause(e)}")
+        return []
+
+
+def _mbx_unseen_count() -> int:
+    try:
+        with db_cursor() as c:
+            c.execute("SELECT COUNT(*) AS n FROM mailbox_letters WHERE seen=0")
+            r = c.fetchone()
+        return int((r or {}).get("n") or 0)
+    except Exception:
+        return 0
+
+
+def _mbx_add_letter(user, body: str):
+    """نامه را ثبت می‌کند و آیدی‌اش را برمی‌گرداند؛ None = شکست."""
+    try:
+        with db_cursor() as c:
+            c.execute(
+                "INSERT INTO mailbox_letters (user_id, first_name, username, body) "
+                "VALUES (%s, %s, %s, %s) RETURNING id",
+                (int(user.id), (getattr(user, "first_name", "") or "")[:255] or None,
+                 (getattr(user, "username", "") or "")[:255] or None, body[:MBX_MAX_CHARS]))
+            r = c.fetchone()
+        return int(r["id"]) if r else None
+    except Exception as e:
+        logger.error(f"[MBX] ثبت نامه ناموفق: {_err_cause(e)}")
+        return None
+
+
+def _mbx_mark_seen(letter_id: int) -> bool:
+    """نامه را دیده/مهرشده می‌کند. True = ردیف واقعاً به‌روز شد (دیده‌نشده بود)."""
+    try:
+        with db_cursor() as c:
+            c.execute("UPDATE mailbox_letters SET seen=1, seen_at=NOW() WHERE id=%s AND seen=0", (letter_id,))
+            return (c.rowcount or 0) > 0
+    except Exception as e:
+        logger.error(f"[MBX] ثبت «دیدم» ناموفق: {_err_cause(e)}")
+        return False
+
+
+def _mbx_jalali_str(dt) -> str:
+    """تاریخ نامه به شمسی (با رقم فارسی). ساعتِ دیتابیس از قبل تهران است (SET TIME ZONE)."""
+    try:
+        d = dt.date() if hasattr(dt, "date") else dt
+        jy, jm, jd = gregorian_to_jalali(d)
+        s = f"{jy}/{jm:02d}/{jd:02d}"
+        if hasattr(dt, "strftime"):
+            s += f" — {dt.strftime('%H:%M')}"
+        return _fa_num(s)
+    except Exception:
+        return ""
+
+
+# ── عکس نامه با تم نامه‌های قدیمی (کاغذ کاهی + مهر تأیید) ──
+# اگر Pillow با libraqm ساخته شده باشد، خودش شکل‌دهی و راست‌به‌چپ را انجام می‌دهد؛ دادنِ متنِ از‌قبل‌شکل‌داده‌شده
+# (pro_fa = reshape + bidi) به آن باعث می‌شود ترتیب حروف دوباره وارونه شود (حروف وصل ولی کلمه‌ها برعکس).
+# پس: با raqm متن خام + direction=rtl؛ بدون raqm همان مسیر قبلی (pro_fa).
+def _mbx_has_raqm() -> bool:
+    try:
+        from PIL import features
+        return bool(features.check("raqm"))
+    except Exception:
+        return False
+
+
+_MBX_RAQM = _mbx_has_raqm()
+
+
+def _mbx_txt(text: str) -> str:
+    """متنِ آمادهٔ رسم: خام (raqm) یا شکل‌داده‌شده (basic)."""
+    return text if _MBX_RAQM else pro_fa(text)
+
+
+def _mbx_kw() -> dict:
+    return {"direction": "rtl"} if _MBX_RAQM else {}
+
+
+def _mbx_len(d, text: str, font) -> float:
+    """پهنای متن بر حسب پیکسل (با همان روشی که رسم می‌شود)."""
+    if not (text or "").strip():
+        return 0
+    return d.textlength(_mbx_txt(text), font=font, **_mbx_kw())
+
+
+def _mbx_draw(d, xy, text: str, font, fill):
+    d.text(xy, _mbx_txt(text), font=font, fill=fill, **_mbx_kw())
+
+
+def _mbx_wrap(text: str, font, max_w: float) -> list:
+    """شکستن متن به خط‌ها (حفظ پاراگراف‌ها)؛ پهنای هر خط بعد از شکل‌دهی فارسی (pro_fa) سنجیده می‌شود."""
+    from PIL import Image, ImageDraw
+    tmp_d = ImageDraw.Draw(Image.new("RGB", (8, 8)))
+    out = []
+    for para in (text or "").split("\n"):
+        if not para.strip():
+            if out:
+                out.append("")
+            continue
+        cur = ""
+        for word in para.split():
+            cand = word if not cur else cur + " " + word
+            if cur and _mbx_len(tmp_d, cand, font) > max_w:
+                out.append(cur)
+                cur = word
+            else:
+                cur = cand
+        if cur:
+            out.append(cur)
+    return out
+
+
+def _mbx_stamp(img, row):
+    """مهر تأییدِ قرمز (دیده‌شده توسط مالک ربات): کمی چرخانده و روی پایین-چپ نامه چسبانده می‌شود."""
+    from PIL import Image, ImageDraw
+    S = 340
+    st = Image.new("RGBA", (S, S), (0, 0, 0, 0))
+    sd = ImageDraw.Draw(st)
+    red = (176, 32, 28, 225)
+    sd.ellipse([6, 6, S - 6, S - 6], outline=red, width=9)
+    sd.ellipse([22, 22, S - 22, S - 22], outline=(176, 32, 28, 150), width=3)
+    f1 = _load_font(_FONT_BOLD_PATH, 58)
+    t1 = "تأیید شد"
+    w1 = _mbx_len(sd, t1, f1)
+    _mbx_draw(sd, ((S - w1) / 2, S / 2 - 86), t1, f1, red)
+    f2 = _load_font(_FONT_REGULAR_PATH, 30)
+    t2 = "دیده شد توسط مدیر ربات"
+    w2 = _mbx_len(sd, t2, f2)
+    _mbx_draw(sd, ((S - w2) / 2, S / 2 + 2), t2, f2, (176, 32, 28, 200))
+    ds = _mbx_jalali_str(row.get("seen_at"))
+    if ds:
+        f3 = _load_font(_FONT_REGULAR_PATH, 24)
+        t3 = ds
+        w3 = _mbx_len(sd, t3, f3)
+        _mbx_draw(sd, ((S - w3) / 2, S / 2 + 46), t3, f3, (176, 32, 28, 190))
+    st = st.rotate(-13, expand=True)
+    img.alpha_composite(st, (86, img.height - st.height - 150))
+    return img
+
+
+def _mbx_render_letter(row: dict, idx: int, total: int):
+    """بایت‌های JPEG عکسِ نامه (تم قدیمی)؛ None اگر PIL/فونت در دسترس نبود (متنِ جایگزین فرستاده می‌شود)."""
+    try:
+        lid, seen = int(row["id"]), int(row.get("seen") or 0)
+        cache_key = (lid, seen, idx, total)
+        cached = _MBX_IMG_CACHE.get(cache_key)
+        if cached:
+            return cached
+        from PIL import Image, ImageDraw, ImageFilter
+        rng = _random.Random(lid * 7919 + 13)
+        W, PAD = 1080, 96
+        f_title = _load_font(_FONT_BOLD_PATH, 54)
+        f_meta = _load_font(_FONT_REGULAR_PATH, 34)
+        f_foot = _load_font(_FONT_REGULAR_PATH, 30)
+        # فونت و شکستن متن بدنه: با نامهٔ بلندتر فونت کوچک‌تر می‌شود
+        body = (row.get("body") or "").strip()
+        size = 42
+        while True:
+            f_body = _load_font(_FONT_REGULAR_PATH, size)
+            lines = _mbx_wrap(body, f_body, W - 2 * PAD)
+            if len(lines) <= 20 or size <= 26:
+                break
+            size -= 4
+        if len(lines) > 20:
+            lines = lines[:20]
+            lines[-1] = (lines[-1] or "").rstrip() + "…"
+        line_h = int(size * 1.72)
+        H = max(1140, 330 + len(lines) * line_h + 250)
+
+        img = Image.new("RGB", (W, H), (244, 232, 206))
+        # لکه‌های کهنگی کاغذ
+        blot = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+        bd = ImageDraw.Draw(blot)
+        for _ in range(24):
+            x, y = rng.randrange(W), rng.randrange(H)
+            r = rng.randrange(40, 150)
+            bd.ellipse([x - r, y - r, x + r, y + r], fill=(152, 118, 64, rng.randrange(8, 22)))
+        img = Image.alpha_composite(img.convert("RGBA"), blot.filter(ImageFilter.GaussianBlur(14)))
+        # سوختگی لبه‌ها (ویگنت)
+        vig = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+        vd = ImageDraw.Draw(vig)
+        for i in range(70):
+            vd.rectangle([i, i, W - i, H - i], outline=(96, 62, 28, int(58 * (1.0 - i / 70.0))))
+        img = Image.alpha_composite(img, vig)
+        d = ImageDraw.Draw(img)
+        # قاب دو خطی + لوزی‌های گوشه
+        d.rectangle([40, 40, W - 40, H - 40], outline=(121, 86, 44), width=6)
+        d.rectangle([58, 58, W - 58, H - 58], outline=(157, 121, 68), width=2)
+        for cx, cy in ((49, 49), (W - 49, 49), (49, H - 49), (W - 49, H - 49)):
+            d.polygon([(cx, cy - 14), (cx + 14, cy), (cx, cy + 14), (cx - 14, cy)], fill=(121, 86, 44))
+        ink, ink_soft = (70, 48, 26), (112, 82, 44)
+        # سربرگ + جداکننده
+        title = "نامه‌ای به مدیر ربات نخود"
+        tw = _mbx_len(d, title, f_title)
+        _mbx_draw(d, ((W - tw) / 2, 96), title, f_title, (96, 60, 26))
+        d.line([(PAD + 40, 190), (W / 2 - 20, 190)], fill=ink_soft, width=3)
+        d.line([(W / 2 + 20, 190), (W - PAD - 40, 190)], fill=ink_soft, width=3)
+        d.polygon([(W / 2, 181), (W / 2 + 12, 190), (W / 2, 199), (W / 2 - 12, 190)], fill=ink_soft)
+        # فرستنده (راست) و تاریخ (چپ)
+        name = str(row.get("first_name") or row.get("username") or "کاربر ناشناس")[:48]
+        uname = ("@" + str(row["username"])) if row.get("username") else ""
+        meta = f"از: {name}" + (f" — {uname}" if uname else "")
+        mw = _mbx_len(d, meta, f_meta)
+        _mbx_draw(d, (W - PAD - mw, 214), meta, f_meta, ink_soft)
+        dstr = _mbx_jalali_str(row.get("created_at"))
+        if dstr:
+            _mbx_draw(d, (PAD, 214), dstr, f_meta, ink_soft)
+        d.line([(PAD, 280), (W - PAD, 280)], fill=(157, 121, 68), width=2)
+        # بدنهٔ نامه — راست‌چین
+        y = 330
+        for ln in lines:
+            wpx = _mbx_len(d, ln, f_body)
+            if ln.strip():
+                _mbx_draw(d, (W - PAD - wpx, y), ln, f_body, ink)
+            y += line_h
+        # پانوشت: شمارهٔ نامه
+        foot = f"نامهٔ {_fa_num(idx + 1)} از {_fa_num(total)}"
+        fw = _mbx_len(d, foot, f_foot)
+        _mbx_draw(d, ((W - fw) / 2, H - 116), foot, f_foot, ink_soft)
+        # مهر تأیید (فقط اگر مالک «دیدم» زده باشد)
+        if seen:
+            img = _mbx_stamp(img, row)
+        out = io.BytesIO()
+        img.convert("RGB").save(out, "JPEG", quality=87)
+        data = out.getvalue()
+        _MBX_IMG_CACHE[cache_key] = data
+        return data
+    except Exception as e:
+        logger.warning(f"[MBX] رندر عکس نامه ناموفق: {_err_cause(e)}")
+        return None
+
+
+# ── منو/کپشن/کیبورد ──
+def _mbx_main_text() -> str:
+    txt = ("📬 <b>صندوق نامه‌ها</b>\n\n"
+           "این بخش برای کساییه که دوست ندارن بیان پیوی و اینجوری راحت‌ترن.\n\n"
+           "✉️ <b>ارسال نامه</b>: درخواست، نظر یا انتقادت رو مثل یک نامه بنویس تا به دستم برسه.\n"
+           "📜 <b>نامه‌ها</b>: نامهٔ خودت و بقیه رو با تم نامه‌های قدیمی ورق بزن — همه می‌تونن نامه‌های همه رو ببینن.\n\n"
+           "🖋 وقتی نامه‌ات رو دیدم، روش مهر تأیید می‌خوره و بهت خبر می‌دم.\n"
+           "⚠️ فحش و بد و بیراه ثبت نمی‌شه؛ ولی انتقاد و نظر منفی آزاد است!")
+    total = len(_mbx_letters())
+    if total:
+        txt += f"\n\n📨 الان <b>{_fa_num(total)}</b> نامه در صندوق هست."
+    return txt
+
+
+def _mbx_main_kb(is_admin: bool = False) -> InlineKeyboardMarkup:
+    kb = InlineKeyboardMarkup()
+    kb.row(btn("✉️ ارسال نامه", callback_data="mbx:new", style="success"))
+    total = len(_mbx_letters())
+    kb.row(btn("📜 نامه‌ها" + (f" ({_fa_num(total)})" if total else ""), callback_data="mbx:v:0", style="primary"))
+    if is_admin:
+        n = _mbx_unseen_count()
+        if n:
+            kb.row(btn(f"👁 نامه‌های دیده‌نشده ({_fa_num(n)})", callback_data="mbx:unseen", style="danger"))
+    kb.row(btn("🔙 بازگشت", callback_data="hlp:back", style="danger"))
+    return kb
+
+
+def _mbx_caption(row: dict, idx: int, total: int, is_admin: bool) -> str:
+    seen = int(row.get("seen") or 0)
+    name = html.escape(str(row.get("first_name") or row.get("username") or "کاربر ناشناس"))[:60]
+    uname = ("@" + html.escape(str(row["username"]))) if row.get("username") else ""
+    parts = [f"✉️ <b>نامهٔ {_fa_num(idx + 1)} از {_fa_num(total)}</b>",
+             f"👤 از: {name}" + (f" ({uname})" if uname else "")]
+    date = _mbx_jalali_str(row.get("created_at"))
+    if date:
+        parts.append(f"📅 {date}")
+    if seen:
+        parts.append("🖋 <b>مهر تأیید خورده</b> ✔ — مدیر نامه رو دیده." if not is_admin
+                     else "🖋 مهر تأیید خودت خورده ✔")
+    elif is_admin:
+        parts.append("⏳ دیده نشده — با دکمهٔ «👁 دیدم» مهر تأیید بزن تا به نویسنده‌اش خبر بدم.")
+    else:
+        parts.append("⏳ هنوز توسط مدیر دیده نشده.")
+    return "\n".join(parts)
+
+
+def _mbx_nav_kb(row: dict, idx: int, total: int, is_admin: bool) -> InlineKeyboardMarkup:
+    """دکمه‌های ناوبری زیر عکس نامه: قبلی/بعدی آبی با شمارندهٔ وسط؛ برای مالک «👁 دیدم»."""
+    kb = InlineKeyboardMarkup()
+    nav = []
+    if idx > 0:
+        nav.append(btn("◀ قبلی", callback_data=f"mbx:v:{idx - 1}", style="primary"))
+    nav.append(btn(f"{_fa_num(idx + 1)} از {_fa_num(total)}", callback_data="noop", style="primary"))
+    if idx < total - 1:
+        nav.append(btn("بعدی ▶", callback_data=f"mbx:v:{idx + 1}", style="primary"))
+    kb.row(*nav)
+    if is_admin:
+        if int(row.get("seen") or 0):
+            kb.row(btn("✔ این نامه مهر تأیید خورده", callback_data="noop", style="success"))
+        else:
+            kb.row(btn("👁 دیدم — مهر تأیید + خبر به نویسنده", callback_data=f"mbx:seen:{int(row['id'])}", style="success"))
+    kb.row(btn("📬 صندوق نامه‌ها", callback_data="mbx:main", style="danger"))
+    return kb
+
+
+def _mbx_show_text(call, text: str, kb):
+    """منوی متنی صندوق: اگر پیام فعلی متنی است ویرایش می‌شود؛ اگر عکس است (یا ویرایش نشد) پاک و تازه فرستاده می‌شود."""
+    cid, mid = call.message.chat.id, call.message.message_id
+    if getattr(call.message, "content_type", "") == "text":
+        try:
+            _html_retry(lambda t: bot.edit_message_text(
+                t, cid, mid, parse_mode="HTML", reply_markup=kb, link_preview_options=_lp_off()), text)
+            return
+        except Exception as e:
+            if "message is not modified" in str(e).lower():
+                return
+            logger.warning(f"[MBX] ویرایش منو ناموفق: {_err_cause(e)}")
+    _fj_safe_delete(cid, mid)
+    try:
+        bot.send_message(cid, text, parse_mode="HTML", reply_markup=kb, link_preview_options=_lp_off())
+    except Exception as e:
+        logger.error(f"[MBX] ارسال منو ناموفق: {_err_cause(e)}")
+
+
+def _mbx_show_letter(call, idx: int, rows=None):
+    """نمایش نامهٔ شمارهٔ idx (۰-مبنی) به‌صورت عکس با دکمه‌های قبلی/بعدی.
+    اگر پیام فعلی عکس است همان ویرایش می‌شود (edit_message_media)؛ وگرنه پاک و عکس تازه فرستاده می‌شود."""
+    cid, mid = call.message.chat.id, call.message.message_id
+    is_admin = bool(call.from_user) and call.from_user.id == ADMIN_ID
+    letters = rows if rows is not None else _mbx_letters()
+    total = len(letters)
+    if not total:
+        _mbx_show_text(call, "📭 <b>هنوز نامه‌ای نوشته نشده!</b>\nاولین نامه رو تو بنویس ✍️", _mbx_main_kb(is_admin))
+        return
+    idx = max(0, min(int(idx), total - 1))
+    row = letters[idx]
+    cap = _mbx_caption(row, idx, total, is_admin)
+    kb = _mbx_nav_kb(row, idx, total, is_admin)
+    img = _mbx_render_letter(row, idx, total)
+    if img is None:
+        # PIL/فونت در دسترس نیست — نامه به‌صورت متنی فرستاده می‌شود
+        _mbx_show_text(call, cap + "\n\n📝 <blockquote expandable>"
+                       + html.escape((row.get("body") or "")[:3800]) + "</blockquote>", kb)
+        return
+    if getattr(call.message, "content_type", "") == "photo":
+        try:
+            bot.edit_message_media(
+                types.InputMediaPhoto(io.BytesIO(img), caption=cap, parse_mode="HTML"),
+                cid, mid, reply_markup=kb,
+            )
+            return
+        except Exception as e:
+            if "message is not modified" in str(e).lower():
+                return
+            logger.warning(f"[MBX] ویرایش عکس نامه ناموفق (تازه ارسال می‌شود): {_err_cause(e)}")
+    _fj_safe_delete(cid, mid)
+    try:
+        bot.send_photo(cid, io.BytesIO(img), caption=cap, parse_mode="HTML", reply_markup=kb)
+    except Exception as e:
+        logger.error(f"[MBX] ارسال عکس نامه ناموفق: {_err_cause(e)}")
+
+
+def _mbx_seen_action(call, letter_id: int) -> str:
+    """مالک «👁 دیدم» را زد: مهر تأیید + خبر به نویسنده + تازه‌سازی همان نامه. متنِ toast برمی‌گردد."""
+    letters = _mbx_letters()
+    idx = next((i for i, r in enumerate(letters) if int(r["id"]) == letter_id), -1)
+    if idx < 0:
+        return "ℹ️ این نامه پیدا نشد!"
+    row = letters[idx]
+    if int(row.get("seen") or 0) or not _mbx_mark_seen(letter_id):
+        _mbx_show_letter(call, idx, rows=_mbx_letters())
+        return "ℹ️ این نامه قبلاً مهر تأیید خورده."
+    uid = int(row.get("user_id") or 0)
+    if uid and uid != ADMIN_ID:
+        try:
+            safe_send_message(
+                uid,
+                "📬 <b>نامه‌ات دیده شد!</b> ✔\n\n"
+                "نامه‌ات رو دیدم و مهر تأیید خورد — به‌زودی اقدام می‌کنم یا پاسخ می‌دم بهت.\n"
+                "از این به بعد هر وقت از «📬 صندوق نامه‌ها» ببینیش، مهر تأیید روش هست 🖋",
+                parse_mode="HTML",
+            )
+        except Exception as e:
+            logger.warning(f"[MBX] خبر به نویسندهٔ نامه ناموفق: {_err_cause(e)}")
+    _mbx_show_letter(call, idx, rows=_mbx_letters())
+    return "✔ مهر تأیید خورد و به نویسنده خبر دادم"
+
+
+def _mbx_notify_admin(user, body: str, lid: int):
+    """اعلان نامهٔ جدید به مالک ربات (با دکمهٔ پرش به همان نامه)."""
+    try:
+        with db_cursor() as c:
+            c.execute("SELECT COUNT(*) AS n FROM mailbox_letters WHERE id <= %s", (lid,))
+            r = c.fetchone()
+        idx = max(0, int((r or {}).get("n") or 1) - 1)
+        name = html.escape(str(getattr(user, "first_name", "") or "بی‌نام"))[:64]
+        uname = getattr(user, "username", None)
+        kb = InlineKeyboardMarkup()
+        kb.row(btn("👁 دیدن نامه", callback_data=f"mbx:v:{idx}", style="primary"))
+        preview = html.escape(body[:600]) + ("…" if len(body) > 600 else "")
+        text = (f"📬 <b>نامهٔ جدید در صندوق نامه‌ها</b> (#{_fa_num(lid)})\n\n"
+                f'👤 <a href="tg://user?id={int(user.id)}">{name}</a>'
+                + (f" — @{html.escape(str(uname))}" if uname else "")
+                + f"\n🆔 <code>{int(user.id)}</code>\n"
+                f"📅 {_mbx_jalali_str(_now_tehran())}\n\n"
+                f"📝 متن:\n<blockquote expandable>{preview}</blockquote>\n\n"
+                "برای مهر تأیید و خبر به نویسنده «👁 دیدن نامه» را بزن "
+                "(یا /start ← 📬 صندوق نامه‌ها ← 📜 نامه‌ها ← 👁 دیدم).")
+        safe_send_message(ADMIN_ID, text, parse_mode="HTML", reply_markup=kb)
+    except Exception as e:
+        logger.warning(f"[MBX] اعلان نامه به مالک ناموفق: {_err_cause(e)}")
+
+
+_MBX_PROMPT = (
+    "✍️ <b>نامه‌ات رو بنویس و بفرست</b>\n\n"
+    "درخواست، نظر یا انتقاد — هر چی دوست داری به من بگی. نامه‌ات با تم یک نامهٔ قدیمی در صندوق ثبت می‌شه "
+    "و بقیه هم می‌تونن ببیننش.\n\n"
+    "⚠️ فحش و بد و بیراه ثبت نمی‌شه؛ ولی انتقاد و نظر منفی آزاد است.\n"
+    f"حداکثر {_fa_num(MBX_MAX_CHARS)} کاراکتر. لغو: دکمهٔ زیر یا <code>/cancel</code>"
+)
+
+
+@bot.callback_query_handler(func=lambda c: bool(c.data) and c.data.startswith("mbx:"))
+def handle_mbx_cb(call: types.CallbackQuery):
+    if call.message is None:
+        try:
+            bot.answer_callback_query(call.id)
+        except Exception:
+            pass
+        return
+    if fj_guard_callback(call):
+        return
+    uid = call.from_user.id if call.from_user else 0
+    is_admin = uid == ADMIN_ID
+    parts = (call.data or "").split(":")
+    action = parts[1] if len(parts) > 1 else "main"
+    toast = None
+    try:
+        if action in ("main", "cancel"):
+            _MBX_WAIT.pop(uid, None)
+            _mbx_show_text(call, _mbx_main_text(), _mbx_main_kb(is_admin))
+        elif action == "new":
+            _MBX_WAIT[uid] = call.message.message_id
+            kb = InlineKeyboardMarkup()
+            kb.row(btn("✖ انصراف", callback_data="mbx:cancel", style="danger"))
+            _mbx_show_text(call, _MBX_PROMPT, kb)
+        elif action == "v":
+            try:
+                idx = int(parts[2]) if len(parts) > 2 else 0
+            except ValueError:
+                idx = 0
+            _mbx_show_letter(call, idx)
+        elif action == "unseen":
+            if not is_admin:
+                toast = "⛔ این دکمه فقط برای صاحب رباته."
+            else:
+                letters = _mbx_letters()
+                i = next((k for k, r in enumerate(letters) if not int(r.get("seen") or 0)), -1)
+                if letters and i >= 0:
+                    _mbx_show_letter(call, i, rows=letters)
+                elif letters:
+                    toast = "✔ همهٔ نامه‌ها دیده شدن"
+                    _mbx_show_letter(call, len(letters) - 1, rows=letters)
+                else:
+                    _mbx_show_text(call, _mbx_main_text(), _mbx_main_kb(True))
+        elif action == "seen":
+            if not is_admin:
+                toast = "⛔ فقط صاحب ربات می‌تونه مهر تأیید بزنه."
+            else:
+                toast = _mbx_seen_action(call, int(parts[2]))
+        else:
+            return       # جوابِ callback در finally داده می‌شود
+    except Exception as e:
+        logger.error(f"[MBX] callback {call.data}: {e}", exc_info=True)
+        toast = toast or "⚠️ یک مشکلی پیش اومد؛ دوباره امتحان کن."
+    finally:
+        try:
+            bot.answer_callback_query(call.id, toast)
+        except Exception:
+            pass
+
+
+def _mbx_waiting_filter(m) -> bool:
+    if not m.from_user or m.from_user.id not in _MBX_WAIT:
+        return False
+    t = (m.text or "").strip()
+    return bool(t) and (not t.startswith("/") or t == "/cancel")
+
+
+# قبل از هندلرهای پین‌لینک/اینستاگرام/قیمت ثبت می‌شود: متنِ نامهٔ در انتظار (که ممکن است
+# لینک یا کلمه‌هایی مثل «دلار» داشته باشد) نباید توسط هندلرهای دیگر قاپیده شود.
+@bot.message_handler(func=_mbx_waiting_filter, content_types=["text"], chat_types=["private"])
+def handle_mbx_input(msg: types.Message):
+    cid, uid = msg.chat.id, msg.from_user.id
+    t = (msg.text or "").strip()
+    prompt_mid = _MBX_WAIT.get(uid)
+    if not t or t == "/cancel":
+        _MBX_WAIT.pop(uid, None)
+        _fj_safe_delete(cid, msg.message_id)
+        if prompt_mid:
+            _fj_safe_delete(cid, prompt_mid)
+        try:
+            bot.send_message(cid, _mbx_main_text(), parse_mode="HTML",
+                             reply_markup=_mbx_main_kb(uid == ADMIN_ID), link_preview_options=_lp_off())
+        except Exception:
+            pass
+        return
+    if len(t) < MBX_MIN_CHARS:
+        try:
+            bot.reply_to(msg, f"✍️ خیلی کوتاهه! حداقل {_fa_num(MBX_MIN_CHARS)} کاراکتر بنویس. (لغو: /cancel)")
+        except Exception:
+            pass
+        return
+    if len(t) > MBX_MAX_CHARS:
+        try:
+            bot.reply_to(msg, f"❌ نامه‌ات {_fa_num(len(t))} کاراکتره و سقف {_fa_num(MBX_MAX_CHARS)} کاراکتره. "
+                              "کوتاه‌ترش کن و دوباره بفرست. (لغو: /cancel)")
+        except Exception:
+            pass
+        return
+    if _mbx_has_profanity(t):
+        # فحش و بد و بیراه ثبت نمی‌شود (ولی انتقاد/نظر منفی ثبت می‌شود) — کاربر می‌تواند بازنویسی کند
+        try:
+            bot.reply_to(msg, "❌ <b>نامه‌ات ثبت نشد!</b>\n"
+                              "فحش و بد و بیراه در صندوق ثبت نمی‌شه؛ ولی انتقاد و نظر منفی آزاده.\n"
+                              "اگه خواستی مؤدبانه بازنویسی کن و بفرست. (لغو: /cancel)", parse_mode="HTML")
+        except Exception:
+            pass
+        return
+    _MBX_WAIT.pop(uid, None)
+    lid = _mbx_add_letter(msg.from_user, t)
+    if lid is None:
+        try:
+            bot.reply_to(msg, "⚠️ نامه‌ات به‌خاطر مشکل دیتابیس ثبت نشد؛ چند لحظهٔ دیگه دوباره امتحان کن.")
+        except Exception:
+            pass
+        return
+    _fj_safe_delete(cid, msg.message_id)       # خودِ متن نامه پاک می‌شود (در عکسِ نامه هست)
+    if prompt_mid:
+        _fj_safe_delete(cid, prompt_mid)
+    _mbx_notify_admin(msg.from_user, t, lid)    # اعلان به مالک ربات
+    letters = _mbx_letters()
+    total = len(letters)
+    idx = next((i for i, r in enumerate(letters) if int(r["id"]) == lid), total - 1)
+    is_admin = uid == ADMIN_ID
+    kb = InlineKeyboardMarkup()
+    kb.row(btn("📜 نامهٔ من", callback_data=f"mbx:v:{max(0, idx)}", style="primary"),
+           btn("📬 صندوق نامه‌ها", callback_data="mbx:main", style="danger"))
+    try:
+        bot.send_message(
+            cid,
+            f"✅ <b>نامه‌ات در صندوق ثبت شد!</b> ✉️ (نامهٔ {_fa_num(idx + 1)} از {_fa_num(total)})\n"
+            "به‌زودی می‌خونمش؛ وقتی دیدمش مهر تأیید می‌خوره و بهت خبر می‌دم.",
+            parse_mode="HTML", reply_markup=kb, link_preview_options=_lp_off())
+        if 0 <= idx < total:
+            row = letters[idx]
+            img = _mbx_render_letter(row, idx, total)
+            if img:
+                bot.send_photo(cid, io.BytesIO(img), caption=_mbx_caption(row, idx, total, is_admin),
+                               parse_mode="HTML", reply_markup=_mbx_nav_kb(row, idx, total, is_admin))
+            else:
+                bot.send_message(cid, "📝 <blockquote expandable>" + html.escape(t[:3800]) + "</blockquote>",
+                                 parse_mode="HTML")
+    except Exception as e:
+        logger.error(f"[MBX] ارسال تأییدیهٔ نامه ناموفق: {_err_cause(e)}")
 
 
 # ---------- پنل ادمین: مدیریت دکمه‌های راهنمای گروه (با پوشه/زیرمنو) ----------
@@ -36172,6 +36824,9 @@ def handle_pv_message(msg: types.Message):
     if st in ("hlp_add_title", "hlp_rename", "hlp_set_body"):
         _handle_admin_hlp_input(msg)
         return
+    # مالک هم در پیوی هوش مصنوعی دارد (وقتی در مرحلهٔ ورودیِ پنل نیست) — بدون سقف روزانه
+    if msg.content_type == "text" and tplain and not tplain.startswith("/"):
+        _pv_ai_process(msg, limited=False)
 
 
 @bot.callback_query_handler(func=lambda c: c.data == "noop")
@@ -36180,6 +36835,102 @@ def _noop_cb(call: types.CallbackQuery):
         bot.answer_callback_query(call.id)
     except Exception:
         pass
+
+
+# ============================================================
+# 🤖 هوش مصنوعی در پیوی — هر پیام متنی (بدون نیاز به «نخود») مثل هوش مصنوعی گروه جواب می‌گیرد
+#   • سقف روزانه: PV_AI_DAILY_LIMIT درخواست در روز برای هر کاربر (پیش‌فرض ۴۰؛ 0 = بدون سقف؛ مالک معاف)
+#     روز به وقت تهران عوض می‌شود (جدول pv_ai_usage در init_db).
+#   • این گیرنده عمداً بعد از همهٔ هندلرهای متنیِ پیوی (قیمت، هوا، پرامپت شخصی، صندوق نامه‌ها،
+#     پین‌لینک، اینستاگرام، /مدل و ...) ثبت می‌شود تا متن‌های خاصِ آن‌ها به هوش مصنوعی نیفتد.
+#   • پیام‌های «/»‌دار رد می‌شوند تا دستورهای بعداً ثبت‌شده (مثل /mkpack) کار کنند.
+# ============================================================
+PV_AI_DAILY_LIMIT = _env_int_simple("PV_AI_DAILY_LIMIT", 40, 0, 100000)
+
+
+def _pv_ai_quota_take(uid) -> bool:
+    """یک سهمیه از سقف روزانهٔ پیوی را اتمی رزرو می‌کند؛ False = سقف امروز پر است."""
+    if not PV_AI_DAILY_LIMIT or uid == ADMIN_ID:
+        return True
+    try:
+        with db_cursor() as c:
+            c.execute(
+                "INSERT INTO pv_ai_usage (user_id, usage_day, cnt) VALUES (%s, %s, 1) "
+                "ON CONFLICT (user_id, usage_day) DO UPDATE SET cnt = pv_ai_usage.cnt + 1 "
+                "WHERE pv_ai_usage.cnt < %s RETURNING cnt",
+                (uid, _now_tehran().date(), PV_AI_DAILY_LIMIT))
+            return c.fetchone() is not None
+    except Exception as e:
+        logger.warning(f"[PV-AI] quota take failed: {_err_cause(e)}")
+        return True        # خطای دیتابیس → اجازه می‌دهیم (کاربر بی‌خود بلاک نشود)
+
+
+def _pv_ai_quota_refund(uid) -> None:
+    if not PV_AI_DAILY_LIMIT or uid == ADMIN_ID:
+        return
+    try:
+        with db_cursor() as c:
+            c.execute("UPDATE pv_ai_usage SET cnt = GREATEST(cnt - 1, 0) "
+                      "WHERE user_id=%s AND usage_day=%s", (uid, _now_tehran().date()))
+    except Exception as e:
+        logger.warning(f"[PV-AI] quota refund failed: {_err_cause(e)}")
+
+
+def _pv_ai_process(msg, limited: bool = True):
+    """همان خط‌لولهٔ هوش مصنوعی گروه: متن با پیشوند «نخود » به handle_group_ai داده می‌شود
+    (همان روش /read و ویس). محدودیت روزانه فقط وقتی limited=True بررسی/خرج می‌شود."""
+    uid = msg.from_user.id if msg.from_user else 0
+    if limited and not _pv_ai_quota_take(uid):
+        try:
+            bot.reply_to(
+                msg,
+                f"⛔ سهمیهٔ امروزت برای هوش مصنوعی در پیوی ({_fa_num(PV_AI_DAILY_LIMIT)} درخواست در روز) تموم شد؛ "
+                "فردا دوباره بیا! 🌱\n(در گروه‌ها با «نخود ...» بدون این سقف در خدمتم.)")
+        except Exception:
+            pass
+        return
+    try:
+        m2 = _copy.copy(msg)
+        m2.entities = None                 # متن عوض می‌شود؛ offsetهای قدیمی معتبر نیستند
+        m2.text = "نخود " + (msg.text or "").strip()
+        handle_group_ai(m2)
+    except Exception as e:
+        logger.error(f"[PV-AI] پردازش ناموفق: {_err_cause(e)}")
+        if limited:
+            _pv_ai_quota_refund(uid)
+        try:
+            bot.reply_to(msg, "⚠️ شرمنده، الان نتونستم جواب بدم؛ یه کم دیگه دوباره بفرست.")
+        except Exception:
+            pass
+
+
+def _pv_ai_filter(m) -> bool:
+    try:
+        u = getattr(m, "from_user", None)
+        if not u or u.id == ADMIN_ID:
+            return False                   # مالک از مسیر handle_pv_message می‌رسد (بدون سقف)
+        t = (m.text or "").strip()
+        if not t or t.startswith("/"):
+            return False                   # دستورهای ثبت‌شدهٔ بعدی (مثل /mkpack) کار کنند
+        if u.id in _MBX_WAIT or u.id in _PP_WAIT:
+            return False                   # انتظار صندوق نامه/پرامپت شخصی (هندلرهای قبلی هم می‌گیرند)
+        return True
+    except Exception:
+        return False
+
+
+@bot.message_handler(func=_pv_ai_filter, content_types=["text"], chat_types=["private"])
+def handle_pv_ai(msg: types.Message):
+    """هر پیام متنیِ پیویِ کاربران عادی (که هندلر اختصاصی‌تری برنداشته باشد) → هوش مصنوعی
+    با سقف ۴۰ درخواست در روز (PV_AI_DAILY_LIMIT)."""
+    if is_spam(msg.chat.id):
+        return
+    try:
+        if _pv_fj_blocked(msg.from_user):
+            return                         # عضو کانال(های) جوین اجباری نیست → گیت نشان داده شد
+    except Exception as e:
+        logger.warning(f"[PV-AI] fj check failed: {_err_cause(e)}")
+    _pv_ai_process(msg)
 
 
 # ============================================================
