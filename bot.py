@@ -27333,6 +27333,41 @@ def _flow_admin_log(text: str) -> None:
     threading.Thread(target=_send, daemon=True, name="flow-admin-log").start()
 
 
+def _flow_fetch_screenshot() -> tuple:
+    """GET /debug/screenshot از سرویس Flow → (bytes, خطا). فقط روی آدرس‌های مجاز و با توکن."""
+    base, err = _flow_ready()
+    if not base:
+        return None, err
+    try:
+        r = requests.get(f"{base}/debug/screenshot", timeout=30, headers=_flow_service_headers())
+        ct = (r.headers.get("Content-Type") or "").lower()
+        if r.status_code == 200 and ct.startswith("image/") and r.content:
+            return r.content, ""
+        return None, f"HTTP {r.status_code} (احتمالاً main.py نسخهٔ جدید نیست یا صفحه بسته است)"
+    except Exception as e:
+        return None, _fs_safe_err(e)
+
+
+def _flow_admin_screenshot(caption: str) -> None:
+    """بعد از شکست: عکس لحظه‌ای صفحهٔ Flow را به پیوی ادمین می‌فرستد (ترد جدا، بی‌خطا)."""
+    if not _flow_admin_log_on():
+        return
+
+    def _go():
+        try:
+            import io as _io
+            data, why = _flow_fetch_screenshot()
+            if not data:
+                logger.info(f"[FLOW-LOG] اسکرین‌شات نشد: {why}")
+                return
+            bio = _io.BytesIO(data)
+            bio.name = "flow.jpg"
+            bot.send_photo(ADMIN_ID, bio, caption=caption[:900])
+        except Exception as e:
+            logger.warning(f"[FLOW-LOG] ارسال اسکرین‌شات ناموفق: {_fs_safe_err(e)}")
+    threading.Thread(target=_go, daemon=True, name="flow-admin-shot").start()
+
+
 FLOW_KEEPALIVE_SEC = _flow_env_num("FLOW_KEEPALIVE_SEC", 300.0)
 _FLOW_KA = {"ts": 0.0, "ok": None, "status": "", "usable": "?", "total": "?", "detail": ""}
 
@@ -27468,6 +27503,7 @@ def flow_admin_menu() -> InlineKeyboardMarkup:
     kb.add(btn("🍪 گذاشتن/به‌روزرسانی کوکی", callback_data="adm:flow:set_cookie", style="primary"))
     kb.add(btn("🔎 تست کوکی (وضعیت)", callback_data="adm:flow:test", style="primary"))
     kb.add(btn("🩺 تست سرویس Flow", callback_data="adm:flow:test_service", style="primary"))
+    kb.add(btn("📸 اسکرین‌شات صفحهٔ Flow", callback_data="adm:flow:shot", style="primary"))
     kb.add(btn(f"📣 لاگ در پیوی: {'روشن ✅' if _flow_admin_log_on() else 'خاموش ⛔'}",
                callback_data="adm:flow:toggle_log", style="primary"))
     kb.add(btn("🔗 تنظیم اندپوینت", callback_data="adm:flow:set_endpoint", style="primary"))
@@ -29035,6 +29071,8 @@ def flow_generate_image(prompt: str, size=None, refs=None, progress=None):
         logger.warning(f"[FLOW-IMG] failed [{kind}]: {str(res.get('detail'))[:300]}")
         _flow_admin_log(f"🎨 <b>Flow ← {_mode}</b> ❌ ناموفق [{html.escape(kind)}] "
                         f"({time.time() - _t0:.0f}s)\n<code>{html.escape(str(res.get('detail'))[:600])}</code>")
+        if kind in ("unavailable", "error", "timeout"):
+            _flow_admin_screenshot(f"📸 نمای صفحهٔ Flow بعد از خطای [{kind}]")
         return None, None, {
             "config": "nokey", "quota": "quota", "busy": "busy", "timeout": "timeout",
             "bad_request": "blocked", "too_large": "toolarge",
@@ -51691,6 +51729,18 @@ def handle_admin_cb(call: types.CallbackQuery):
             call.message.chat.id, call.message.message_id,
             reply_markup=flow_admin_menu(), parse_mode="HTML",
         )
+
+    elif data == "adm:flow:shot":
+        clear_admin_state()
+        _img, _why = _flow_fetch_screenshot()
+        if not _img:
+            bot.answer_callback_query(call.id, f"❌ اسکرین‌شات نشد: {_why[:150]}", show_alert=True)
+            return
+        import io as _io
+        _bio = _io.BytesIO(_img)
+        _bio.name = "flow.jpg"
+        bot.send_photo(call.message.chat.id, _bio, caption="📸 نمای لحظه‌ای صفحهٔ Flow")
+        bot.answer_callback_query(call.id, "📸 ارسال شد")
 
     elif data == "adm:flow:toggle_log":
         clear_admin_state()
