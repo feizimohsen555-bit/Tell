@@ -27333,7 +27333,7 @@ def build_flow_panel_text() -> str:
         f"👤 AuthUser: <code>{html.escape(_flow_authuser())}</code>",
         "",
         "🖥 «سرویس Flow» = میکروسرویس <code>main.py</code> (Playwright، استخر چند اکانت،",
-        "چرخش خودکار کوکی) — ساخت عکس/ادیت از طریق عامل با ابزار <code>flow_image</code>.",
+        "چرخش خودکار کوکی) — تنها موتورِ ساخت و ادیت عکسِ ربات (ابزارهای make_image / edit_image).",
         "کوکیِ قدیمی: از DevTools بگیر و «گذاشتن/به‌روزرسانی کوکی» را بزن.",
     ]
     if ck:
@@ -28549,14 +28549,9 @@ except Exception as _nsh_err:
 
 
 # ============================================================
-# ساخت عکس با Cloudflare Workers AI (کلیدهای CLOUDFLARE_API_KEYS؛ هر کلید = ACCOUNT_ID:TOKEN)
-#   • کلودفلر در چت نیست؛ فقط همین‌جا (ساخت عکس) و منوی /مدل ← «مدل‌های ساخت عکس» استفاده می‌شود.
-#   • مدل‌ها و ترتیب پیش‌فرض (بهترین اول) از CLOUDFLARE_IMAGE_MODELS؛ انتخاب هر کاربر در users.img_choice و سایز در users.img_size.
-#   • شکل درخواست هر مدل فرق دارد: خانوادهٔ flux-2 فرم multipart می‌خواهد، بقیه JSON؛ جواب یا JSON(base64) است یا خودِ بایت‌های عکس.
-#   • مدلی که در پلن/اکانتِ یک کلید نباشد (402/403/404) برای همان کلید کنار می‌رود و مدل/کلید بعدی امتحان می‌شود.
+# Cloudflare Workers AI — دیگر برای ساخت/ادیت عکس استفاده نمی‌شود (فقط Google Flow).
+#   فقط برای «تست کلید» در پنل ادمین نگه داشته شده؛ هیچ مدل عکسی از آن به کاربر داده نمی‌شود.
 # ============================================================
-#   فقط دو مدل: Klein 4B (پیش‌فرضِ همه، ساخت + ادیت، خیلی کم‌مصرف ≈ ۲۶ نورون برای هر ۵۱۲×۵۱۲ خروجی) و FLUX.2 Dev (کیفیت بالا ولی پرمصرف؛ فقط وقتی مالک دستی انتخابش کند).
-#   هر مدلی در CLOUDFLARE_IMAGE_MODELS که در این کاتالوگ نباشد نادیده گرفته می‌شود.
 _CF_IMG_CATALOG = {
     # مدل id: (کلید کوتاه برای دکمه/دیتابیس، اسم نمایشی، توضیح کوتاه)
     "@cf/black-forest-labs/flux-2-klein-4b":   ("f2k4",    "FLUX.2 Klein 4B", "سریع و کم‌مصرف؛ ساخت و ادیت"),
@@ -28564,35 +28559,9 @@ _CF_IMG_CATALOG = {
 }
 
 
-def _cf_img_base_px() -> int:
-    """ضلع پایهٔ عکس (پیکسل). هزینهٔ کلودفلر به تعداد تایل‌های ۵۱۲×۵۱۲ خروجی بستگی دارد، پس کوچک‌تر = ارزان‌تر
-    (۱۰۲۴² = ۴ تایل ≈ ۱۰۴ نورون، ۷۶۸² = ۲٫۲۵ تایل ≈ ۵۹ نورون روی Klein 4B). env: CLOUDFLARE_IMAGE_BASE_PX (۵۱۲ تا ۱۰۲۴، پیش‌فرض ۷۶۸)."""
-    try:
-        v = int(float((os.environ.get("CLOUDFLARE_IMAGE_BASE_PX") or "768").strip()))
-    except Exception:
-        v = 768
-    return max(512, min(1024, int(round(v / 64.0)) * 64))
-
-
-def _cf_img_sizes_build() -> dict:
-    b = _cf_img_base_px()
-    short = int(round(b * 5 / 6 / 64.0)) * 64      # نسبت ≈ ۹:۱۶ (۷۶۸ → ۶۴۰×۱۱۵۲)
-    long_ = int(round(b * 1.5 / 64.0)) * 64
-    return {                # کلید → (عرض، ارتفاع، اسم)
-        "sq": (b, b, "مربع"),
-        "pt": (short, long_, "عمودی"),
-        "ls": (long_, short, "افقی"),
-    }
-
-
-_CF_IMG_SIZES = _cf_img_sizes_build()
 _CF_IMG_NO_SIZE = ()                       # هر دو مدل width/height را قبول می‌کنند
-_CF_IMG_MAX_ATTEMPTS = 6                   # سقف تماس برای هر درخواست (هر تماسِ ناموفق هم ممکن است نورون بسوزاند)
 _CF_IMG_COOLDOWN: dict = {}
 _CF_IMG_KEY_COOLDOWN: dict = {}            # key -> تا چه زمانی کل کلید (روی هر مدلی) کنار برود — سهمیهٔ نورون مشترکِ همهٔ مدل‌هاست، نه مخصوصِ یک مدل
-_IMG_PREF_CACHE: dict = {}                 # uid -> ((model_key|None، size_key|None)، زمان)
-_IMG_PREF_TTL = 300
-_CF_IMG_NSFW_MARKERS = ("nsfw", "flagged", "inappropriate", "not allowed", "content policy", "3030")
 _CF_QUOTA_MARKERS = ("daily free allocation", "free allocation of", "upgrade to cloudflare's workers paid plan")
 
 
@@ -28610,753 +28579,15 @@ def _cf_seconds_to_utc_reset() -> float:
     return max(60.0, (nxt - now).total_seconds())
 
 
-# ============================================================
-# AI Horde (aihorde.net) — مدل اضافهٔ «ساخت عکس» در منوی /مدل ← مدل‌های ساخت عکس
-#   • رایگان و بدون سانسور (nsfw=True, censor_nsfw=False)؛ ولی صف‌دار و کندتر از کلودفلر است، پس تایم‌اوت = ۶۰ ثانیه.
-#   • پیش‌فرض: مدل‌های SDXL (AlbedoBase XL / Juggernaut XL / DreamShaper XL / ICBINP XL) در ۱۰۲۴ پیکسل، ۳۰ مرحله.
-#     (قبلاً SD 1.5 در ۵۱۲ بود که کیفیتش خیلی پایین است.) فقط مدل‌هایی که همین الان کارگر آنلاین دارند فرستاده می‌شوند.
-#   • برای مدل‌های SD1.5 (Deliberate, stable_diffusion) حتماً HORDE_IMG_PX=512 بگذار؛ SDXL را روی ۵۱۲ نساز.
-#   • تگ‌های کیفیت + نگاتیو پرامپت فقط روی مسیر Horde اضافه می‌شوند (کلودفلر/FLUX دست‌نخورده)؛ پرامپت فارسی قبلش ترجمه می‌شود.
-#   • فقط ساخت عکس (ادیت با Klein 4B می‌ماند). پیش‌فرض فقط برای مالک و فقط با انتخاب دستی؛ فالبک ندارد
-#     (اگر کاربر مدل بدون‌سانسور را انتخاب کرده، نباید بی‌صدا به مدل سانسورشدهٔ کلودفلر برگردد).
-#   • برای کاربرهای عادی: «horde:aihorde» را به اول CLOUDFLARE_USER_IMAGE_MODELS اضافه کن.
-#   • env (همه اختیاری): HORDE_API_KEY (پیش‌فرض ناشناس 0000000000؛ کلید شخصی = صف خیلی سریع‌تر)، HORDE_ENABLED=0،
-#     HORDE_MODELS (با ویرگول؛ اسم‌ها فاصله دارند)، HORDE_IMG_PX (۱۰۲۴)، HORDE_STEPS (۳۰)،
-#     HORDE_CFG (۷)، HORDE_SAMPLER (k_euler_a)، HORDE_POST (مثلاً GFPGAN برای بهتر شدن چهره؛ کودوس بیشتر)،
-#     HORDE_QUALITY / HORDE_NEGATIVE (متن؛ «-» = خاموش)، HORDE_NSFW=0 (فیلتر محتوا را دوباره روشن می‌کند).
-#   • فیلتر ضد-سوءاستفادهٔ خودِ AI Horde (مثلاً محتوای کودکان) سمت سرور آن‌ها اعمال می‌شود و خاموش نمی‌شود.
-# ============================================================
-_HORDE_MODEL_ID = "horde:aihorde"
-_HORDE_ENTRY = ("horde", _HORDE_MODEL_ID, "AI Horde (بدون سانسور)",
-                "رایگان و بدون سانسور؛ چند مدل از قوی به ضعیف (زیرمنو)؛ هر مدل فقط با خودش و بدون فالبک")
-_HORDE_API = "https://aihorde.net/api/v2"
-_HORDE_DEF_MODELS = "AlbedoBase XL (SDXL),Juggernaut XL"
-_HORDE_DEF_QUALITY = "masterpiece, best quality, highly detailed, sharp focus"
-_HORDE_DEF_NEG = ("worst quality, low quality, lowres, blurry, jpeg artifacts, bad anatomy, bad hands, extra fingers, "
-                  "missing fingers, deformed, disfigured, watermark, signature")
-_HORDE_DEF_LITE_MODELS = ("Realistic Vision,epiCRealism,AbsoluteReality,ICBINP - I Can't Believe It's Not Photography,"
-                          "Deliberate,DreamShaper")
-_HORDE_DEF_LITE_QUALITY = "(masterpiece, best quality, ultra detailed:1.2), sharp focus, intricate details"
-_HORDE_DEF_LITE_NEG = ("(worst quality, low quality:1.4), lowres, blurry, bad anatomy, bad hands, extra fingers, missing fingers, "
-                       "deformed, disfigured, watermark, signature")
-_HORDE_ONLINE: dict = {"t": 0.0, "names": None}
-_HORDE_FA_RE = re.compile(r"[\u0600-\u06FF]")
-
-
-def _horde_flag(name: str, default: bool = True) -> bool:
-    raw = (_env_get(name) or "").strip().lower()
-    if not raw:
-        return default
-    return raw not in ("0", "false", "off", "no")
-
-
-def _horde_enabled() -> bool:
-    return _horde_flag("HORDE_ENABLED", True)
-
-
-def _horde_num(name: str, default: float, lo: float, hi: float) -> float:
+def _img_ready() -> bool:
+    """ساخت/ادیت عکس فقط با میکروسرویس Google Flow (main.py)؛ آماده = آدرس سرویس در پنل «🎬 گوگل فلو» (یا env FLOW_SERVICE_URL) ثبت شده."""
     try:
-        v = float((_env_get(name) or "").strip() or default)
-    except Exception:
-        v = float(default)
-    return max(lo, min(hi, v))
-
-
-def _horde_text(name: str, default: str) -> str:
-    """متن env؛ خالی = پیش‌فرض، «-»/off/none = خاموش (رشتهٔ خالی)."""
-    raw = (_env_get(name) or "").strip()
-    if not raw:
-        return default
-    return "" if raw.lower() in ("-", "off", "none", "0", "no") else raw
-
-
-def _horde_timeout() -> float:
-    """AI Horde دیگه تایم‌اوت نداره: تا وقتی عکس نیاد (یا کاربر با دکمهٔ «لغو» بیخیالش بشه) منتظر می‌مونه.
-    عدد خیلی بزرگ فقط برای این است که بقیهٔ کد که با «زمان پایان» حساب می‌کند بدون تغییر کار کند."""
-    return 10.0 ** 8
-
-
-def _horde_size(w: int, h: int, base=None) -> tuple:
-    """همان نسبتِ سایزِ انتخابی، با مساحتِ حدود HORDE_IMG_PX² (پیش‌فرض ۱۰۲۴ برای SDXL) و مضرب ۶۴."""
-    base = int(base or _horde_num("HORDE_IMG_PX", 1024, 256, 1536))
-    k = (float(base * base) / float(max(1, int(w) * int(h)))) ** 0.5
-    def _r(v):
-        return int(min(1536, max(256, round(v * k / 64.0) * 64)))
-    return _r(w), _r(h)
-
-
-def _horde_models_list() -> list:
-    """اسم مدل‌ها با ویرگول/نقطه‌ویرگول/خط جدید جدا می‌شوند (خودِ اسم‌ها فاصله دارند، مثل «AlbedoBase XL (SDXL)»)."""
-    raw = (_env_get("HORDE_MODELS") or "").strip() or _HORDE_DEF_MODELS
-    ms = [m.strip().strip('"').strip("'") for m in re.split(r"[,;\n]+", raw) if m.strip()]
-    return ms or [m.strip() for m in _HORDE_DEF_MODELS.split(",")]
-
-
-def _horde_online_models():
-    """مجموعهٔ اسم مدل‌هایی که همین الان حداقل یک کارگر دارند (کش ۵ دقیقه‌ای) یا None اگر لیست گرفته نشد."""
-    now = time.time()
-    if _HORDE_ONLINE["names"] is not None and now - _HORDE_ONLINE["t"] < 300:
-        return _HORDE_ONLINE["names"]
-    try:
-        r = _ai_session.get(f"{_HORDE_API}/status/models", params={"type": "image"},
-                            headers={"Client-Agent": _HORDE_CLIENT_AGENT}, timeout=10)
-        if r.status_code == 200:
-            rows = [m for m in (r.json() or []) if isinstance(m, dict) and int(m.get("count") or 0) > 0]
-            names = {str(m.get("name") or "").strip().lower() for m in rows}
-            rows.sort(key=lambda m: -int(m.get("count") or 0))
-            _HORDE_ONLINE.update(t=now, names=names, top=[str(m.get("name")) for m in rows[:15]],
-                                 info={str(m.get("name") or "").strip().lower(): m for m in rows})
-            return names
-    except Exception as e:
-        logger.info(f"[HORDE] لیست مدل‌های آنلاین گرفته نشد: {type(e).__name__}")
-    return _HORDE_ONLINE["names"]          # لیست قدیمیِ کش (اگر بود) بهتر از None است؛ با خطای لحظه‌ای مدل‌ها «ناپدید» نمی‌شوند
-
-
-def _horde_pick_models(pref=None) -> list:
-    """مدل‌های HORDE_MODELS که الان کارگر آنلاین دارند؛ اگر هیچ‌کدام نبود/لیست نیامد همان لیست خام (Horde خودش خطا می‌دهد)."""
-    pref = list(pref or _horde_models_list())
-    online = _horde_online_models()
-    if online:
-        ok = [m for m in pref if m.lower() in online]
-        if ok:
-            return ok
-        logger.warning(f"[HORDE] هیچ‌کدام از مدل‌های درخواستی آنلاین نیست {pref}؛ نمونهٔ مدل‌های آنلاین: {_HORDE_ONLINE.get('top')}")
-    return pref
-
-
-# ---- مدل‌های Horde در /مدل ← ساخت عکس ← AI Horde: از قوی‌ترین به ضعیف‌ترین؛ هر مدل فقط با خودش (بدون هیچ فالبکی) ----
-# رتبه‌بندی خودکار است: لیست زندهٔ Horde (فقط مدل‌هایی که همین الان کارگر دارند) با جدول زیر مرتب می‌شود.
-# جدول به ترتیب قدرت است (بالاتر = قوی‌تر)؛ اولین regex که به اسم مدل بخورد رتبه را تعیین می‌کند. مدل‌های نامشخص نشان داده نمی‌شوند.
-# اگر ترتیب/لیست دستی خواستی: HORDE_MODELS="اسم1,اسم2,..." (همان ترتیبی که نوشتی = از قوی به ضعیف). سقف دکمه‌ها: HORDE_MENU_MAX (۱۰).
-_HORDE_KEY_RE = re.compile(r"^h[0-9a-f]{8}$")
-_HORDE_TIERS = (
-    (r"qwen", "qwen"),
-    (r"z[-_ ]?image", "zit"),
-    (r"flux.*(dev|krea)|(dev|krea).*flux", "fdev"),
-    (r"chroma", "chroma"),
-    (r"flux", "fschnell"),
-    (r"albedo", "sdxl"),
-    (r"juggernaut", "sdxl"),
-    (r"illustrious|noob", "sdxl"),
-    (r"pony", "sdxl"),
-    (r"realvis|icbinp.*xl|dreamshaper.*xl|sdxl|\bxl\b", "sdxl"),
-    (r"realistic vision|epicrealism|absolutereality|deliberate|dreamshaper", "sd15"),
-)
-_HORDE_SKIP_RE = re.compile(r"inpaint|controlnet|lora|upscal|turbo xl|\bti\b", re.I)
-# پارامترهای مناسب هر خانواده (Flux/Chroma/Z-Image/Qwen نگاتیو و تگ‌های کیفیت SD نمی‌خواهند و cfg پایین دارند)
-_HORDE_PROFILES = {
-    "qwen":     {"steps": 25, "cfg": 4.0, "sampler": "k_euler", "px": 1024},
-    "zit":      {"steps": 8,  "cfg": 1.0, "sampler": "k_euler", "px": 1024},
-    "fdev":     {"steps": 25, "cfg": 3.5, "sampler": "k_euler", "px": 1024},
-    "chroma":   {"steps": 24, "cfg": 4.0, "sampler": "k_euler", "px": 1024},
-    "fschnell": {"steps": 8,  "cfg": 1.0, "sampler": "k_euler", "px": 1024},
-}
-_HORDE_RANK_MAP: dict = {}        # کلید دکمه → (اسم مدل، خانواده)؛ تجمعی تا انتخاب ذخیره‌شده بعد از ریستارت هم پیدا شود
-
-
-def _horde_key(name: str) -> str:
-    return "h" + hashlib.sha1((name or "").strip().lower().encode("utf-8")).hexdigest()[:8]
-
-
-def _horde_classify(name: str):
-    """(اندیس رتبه، خانواده) یا (None, None) اگر مدل شناخته‌شده/مجاز نیست."""
-    low = (name or "").strip().lower()
-    if not low or _HORDE_SKIP_RE.search(low):
-        return None, None
-    for i, (rx, fam) in enumerate(_HORDE_TIERS):
-        if re.search(rx, low):
-            return i, fam
-    return None, None
-
-
-def _horde_ranked() -> list:
-    """[(کلید، اسم، خانواده، تعداد کارگر، ETA ثانیه)] از قوی‌ترین به ضعیف‌ترین؛ فقط مدل‌های آنلاین. خالی = لیست Horde گرفته نشد."""
-    online = _horde_online_models()
-    info = _HORDE_ONLINE.get("info") or {}
-    rows = []
-    explicit = (_env_get("HORDE_MODELS") or "").strip()
-    if explicit:                                              # ترتیب دستیِ مالک (از قوی به ضعیف)
-        for pos, nm in enumerate(_horde_models_list()):
-            if online is not None and nm.lower() not in online:
-                continue
-            _i, fam = _horde_classify(nm)
-            m = info.get(nm.lower()) or {}
-            rows.append((pos, nm, fam or "sdxl", int(m.get("count") or 0), m.get("eta")))
-    else:
-        if online is None and not info:
-            return []
-        for low, m in info.items():
-            nm = str(m.get("name") or "").strip()
-            idx, fam = _horde_classify(nm)
-            if idx is None:
-                continue
-            rows.append((idx, nm, fam, int(m.get("count") or 0), m.get("eta")))
-        rows.sort(key=lambda r: (r[0], -r[3], r[1].lower()))
-    cap = int(_horde_num("HORDE_MENU_MAX", 10, 3, 20))
-    out = [(_horde_key(nm), nm, fam, cnt, eta) for _i, nm, fam, cnt, eta in rows[:cap]]
-    for k, nm, fam, _c, _e in out:
-        _HORDE_RANK_MAP[k] = (nm, fam)
-    return out
-
-
-def _horde_resolve(key):
-    """(اسم مدل، خانواده) برای کلید ذخیره‌شده، یا None."""
-    hit = _HORDE_RANK_MAP.get(key)
-    if hit:
-        return hit
-    try:
-        _horde_ranked()
-    except Exception as e:
-        logger.info(f"[HORDE] resolve failed: {type(e).__name__}")
-    return _HORDE_RANK_MAP.get(key)
-
-
-def _horde_lookup(key):
-    hit = _HORDE_RANK_MAP.get(key)
-    return ("%s" % key, _HORDE_MODEL_ID, f"{hit[0]} (Horde)", "") if hit else None
-
-
-def _horde_model_payload(prompt: str, w: int, h: int, model: str, family, nsfw: bool) -> dict:
-    """بدنهٔ درخواست برای «فقط همین یک مدل»: models=[model] و هیچ مدل دیگری/حالت سبکی جایگزین نمی‌شود."""
-    prof = _HORDE_PROFILES.get(family)
-    if prof:
-        pw, ph = _horde_size(w, h, prof["px"])
-        params = {"sampler_name": prof["sampler"], "karras": False, "steps": prof["steps"], "cfg_scale": prof["cfg"],
-                  "width": pw, "height": ph, "n": 1, "post_processing": []}
-        text = _horde_build_prompt(prompt, plain=True)
-    elif family == "sd15":
-        pw, ph = _horde_size(w, h, 512)
-        params = {"sampler_name": "k_euler_a", "karras": True, "steps": 30, "cfg_scale": 7,
-                  "width": pw, "height": ph, "n": 1, "post_processing": []}
-        text = _horde_build_prompt(prompt, lite=True)
-    else:                                                      # SDXL
-        pw, ph = _horde_size(w, h)
-        post = [x.strip() for x in re.split(r"[,;\s]+", _env_get("HORDE_POST") or "") if x.strip()]
-        params = {"sampler_name": (_env_get("HORDE_SAMPLER") or "").strip() or "k_euler_a", "karras": True,
-                  "steps": int(_horde_num("HORDE_STEPS", 30, 10, 50)), "cfg_scale": _horde_num("HORDE_CFG", 7, 1, 15),
-                  "width": pw, "height": ph, "n": 1, "post_processing": post}
-        text = _horde_build_prompt(prompt)
-    return {"prompt": text, "params": params, "nsfw": nsfw, "censor_nsfw": not nsfw, "models": [model]}
-
-
-def _horde_en_prompt(prompt: str) -> str:
-    """مدل‌های Stable Diffusion فارسی نمی‌فهمند؛ اگر پرامپت حروف فارسی/عربی دارد با هوش مصنوعیِ ربات (حداکثر ۱۵ ثانیه) انگلیسی می‌شود.
-    اگر نشد/جواب رد یا خراب بود همان متن اصلی می‌ماند."""
-    if not _HORDE_FA_RE.search(prompt or ""):
-        return prompt
-    box: dict = {}
-
-    def _run():
-        try:
-            box["r"] = ask_ai_raw(
-                [{"role": "system", "content": (
-                    "Translate the user's image request (Persian) into ONE short English text-to-image prompt. Keep every detail, "
-                    "name and number exactly as asked, do not censor, soften or add anything. Output ONLY the English prompt.")},
-                 {"role": "user", "content": prompt[:900]}],
-                max_tokens=300, temperature=0.1)
-        except Exception:
-            box["r"] = None
-    t = threading.Thread(target=_run, daemon=True)
-    t.start()
-    t.join(15)
-    out = (box.get("r") or "").strip().strip("\"'`").strip()
-    low = out.lower()
-    if (not out or _HORDE_FA_RE.search(out) or len(out) > max(300, len(prompt) * 4)
-            or low.startswith(("i can't", "i cannot", "i can not", "i'm sorry", "i am sorry", "sorry", "i won't", "i'm unable"))):
-        return prompt
-    return out
-
-
-def _horde_build_prompt(prompt: str, lite: bool = False, plain: bool = False) -> str:
-    """«پرامپت، تگ‌های کیفیت ### نگاتیو» — فرمت Horde برای نگاتیو. سقف ۱۰۰۰ کاراکتر. lite = SD1.5 (با وزن‌دهی پرانتزی)."""
-    if plain:                                   # Flux/Chroma/Z-Image/Qwen: فقط خودِ پرامپت
-        return re.sub(r"\s+", " ", prompt or "").strip().replace("###", " ")[:1000]
-    q = _horde_text("HORDE_QUALITY", _HORDE_DEF_LITE_QUALITY if lite else _HORDE_DEF_QUALITY)
-    neg = _horde_text("HORDE_NEGATIVE", _HORDE_DEF_LITE_NEG if lite else _HORDE_DEF_NEG)
-    pos = re.sub(r"\s+", " ", prompt or "").strip().replace("###", " ")
-    room = max(200, 1000 - len(q) - len(neg) - 12)
-    pos = pos[:room]
-    full = f"{pos}, {q}" if q else pos
-    if neg:
-        full += f" ### {neg}"
-    return full[:1000]
-
-
-def _horde_to_png(b: bytes) -> bytes:
-    """Horde معمولاً webp می‌دهد؛ برای ارسال مطمئن به تلگرام به PNG تبدیل می‌شود (اگر نشد همان بایت‌ها)."""
-    try:
-        if _cf_img_sniff(b) != "image/webp":
-            return b
-        from PIL import Image
-        im = Image.open(io.BytesIO(b))
-        im.load()
-        if im.mode not in ("RGB", "RGBA"):
-            im = im.convert("RGB")
-        buf = io.BytesIO()
-        im.save(buf, "PNG")
-        return buf.getvalue()
-    except Exception:
-        return b
-
-
-def _horde_lite_models() -> list:
-    """مدل‌های سبک SD1.5 برای حالتی که Horde برای درخواست سنگین (SDXL/۱۰۲۴) کودوسِ پیش‌پرداخت می‌خواهد (کلید ناشناس = ۰ کودوس).
-    env: HORDE_LITE_MODELS؛ خاموش کردن: «-»."""
-    raw = _horde_text("HORDE_LITE_MODELS", _HORDE_DEF_LITE_MODELS)
-    return [m.strip() for m in re.split(r"[,;\n]+", raw) if m.strip()]
-
-
-def _horde_kudos_upfront(resp) -> bool:
-    """۴۰۳ی که یعنی «برای این درخواست باید از قبل کودوس داشته باشی» (KudosUpfront)."""
-    try:
-        txt = (resp.text or "").lower()
-    except Exception:
-        txt = ""
-    return resp.status_code == 403 and ("kudos" in txt or "this request require" in txt)
-
-
-def _horde_lite_post() -> list:
-    """پس‌پردازش حالت سبک: GFPGAN (ترمیم چهره) + RealESRGAN_x2plus (شارپ/دوبرابر). env: HORDE_LITE_POST؛ «-» = خاموش."""
-    raw = _horde_text("HORDE_LITE_POST", "GFPGAN,RealESRGAN_x2plus")
-    return [x.strip() for x in re.split(r"[,;\s]+", raw) if x.strip()]
-
-
-def _horde_payload(prompt: str, w: int, h: int, lite: bool = False, post=None, model=None, family=None) -> dict:
-    nsfw = _horde_flag("HORDE_NSFW", True)
-    if model:
-        return _horde_model_payload(prompt, w, h, model, family, nsfw)
-    if lite:
-        pw, ph = _horde_size(w, h, 512)
-        params = {"sampler_name": "k_euler_a", "karras": True, "steps": 30, "cfg_scale": 7,
-                  "width": pw, "height": ph, "n": 1,
-                  "post_processing": list(_horde_lite_post() if post is None else post)}
-        models = _horde_pick_models(_horde_lite_models())
-    else:
-        pw, ph = _horde_size(w, h)
-        post = [x.strip() for x in re.split(r"[,;\s]+", _env_get("HORDE_POST") or "") if x.strip()]
-        params = {"sampler_name": (_env_get("HORDE_SAMPLER") or "").strip() or "k_euler_a", "karras": True,
-                  "steps": int(_horde_num("HORDE_STEPS", 30, 10, 50)), "cfg_scale": _horde_num("HORDE_CFG", 7, 1, 15),
-                  "width": pw, "height": ph, "n": 1, "post_processing": post}
-        models = _horde_pick_models()
-    return {"prompt": _horde_build_prompt(prompt, lite), "params": params, "nsfw": nsfw, "censor_nsfw": not nsfw, "models": models}
-
-
-_HORDE_CLIENT_AGENT = "NokhodBot:1.6:admin"
-
-
-def _horde_conc() -> int:
-    try:
-        return max(1, min(8, int((os.environ.get("HORDE_CONCURRENCY") or "2").strip())))
-    except Exception:
-        return 2
-
-
-# سقف درخواست‌های هم‌زمان به Horde (کلید ناشناس/IP مشترکِ کلاستر زود ۴۲۹ می‌گیرد). env: HORDE_CONCURRENCY (پیش‌فرض ۲)
-_HORDE_SEM = threading.Semaphore(_horde_conc())
-
-
-def _horde_retry_after(r, default: float) -> float:
-    try:
-        v = float(r.headers.get("Retry-After") or 0)
-    except Exception:
-        v = 0.0
-    return max(1.0, min(30.0, v or default))
-
-
-def _horde_http(method: str, url: str, hdrs: dict, t_end: float, tries: int = 3, timeout: float = 15.0, **kw):
-    """تماس با Horde با تلاش مجدد روی خطای شبکه/تایم‌اوت و ۴۲۹/۵xx (فاصلهٔ فزاینده، رعایت Retry-After).
-    آخرین Response را برمی‌گرداند؛ اگر هیچ جوابی نیامد آخرین استثنا را بالا می‌اندازد. ۵۰۳ «maintenance» تکرار نمی‌شود."""
-    last_r, last_exc = None, None
-    for i in range(max(1, tries)):
-        left = t_end - time.time()
-        if left < 3:
-            break
-        r = None
-        try:
-            r = _ai_session.request(method, url, headers=hdrs, timeout=max(4.0, min(timeout, left)), **kw)
-        except requests.exceptions.RequestException as e:
-            last_exc = e
-        if r is not None:
-            last_r = r
-            if r.status_code not in (429, 500, 502, 503, 504) or i == tries - 1:
-                return r
-            if r.status_code == 503 and "maintenance" in (r.text or "").lower():
-                return r
-            wait = _horde_retry_after(r, 3.0 * (i + 1))
-        else:
-            wait = 2.0 * (i + 1)
-        if time.time() + wait >= t_end - 3:
-            break
-        time.sleep(wait)
-    if last_r is not None:
-        return last_r
-    if last_exc is not None:
-        raise last_exc
-    raise requests.exceptions.Timeout("horde: مهلت تمام شد")
-
-
-def _horde_cancel(req_id, hdrs) -> None:
-    """درخواستِ نیامده از صف پاک شود تا کارگر الکی کار نکند."""
-    if not req_id:
-        return
-    try:
-        _ai_session.delete(f"{_HORDE_API}/generate/status/{req_id}", headers=hdrs, timeout=8)
-    except Exception:
-        pass
-
-
-def _horde_degrade(payload: dict, level: int) -> dict:
-    """نسخهٔ سبک‌ترِ همان درخواست با همان مدل: رزولوشن و گام کمتر، بدون پس‌پردازش (برای ۴۰۳ کودوس-پیش‌پرداخت / «is_possible=false»)."""
-    if level <= 0:
-        return payload
-    import copy
-    p = copy.deepcopy(payload)
-    prm = p.get("params") or {}
-    w, h = int(prm.get("width") or 1024), int(prm.get("height") or 1024)
-    target = {1: 768, 2: 640}.get(level, 576)
-    k = (float(target * target) / float(max(1, w * h))) ** 0.5
-    if k < 0.98:
-        prm["width"] = int(max(384, round(w * k / 64.0) * 64))
-        prm["height"] = int(max(384, round(h * k / 64.0) * 64))
-    prm["steps"] = int(min(int(prm.get("steps") or 20), {1: 20, 2: 14}.get(level, 12)))
-    prm["post_processing"] = []
-    p["params"] = prm
-    return p
-
-
-def _horde_wait(req_id, hdrs, t_end: float, progress, cancel=None):
-    """صبر تا آماده‌شدن عکس. خطای شبکه/۴۲۹ در حین پولینگ درخواست را نمی‌کشد (قبلاً یک استثنا کل کار را لغو می‌کرد).
-    برمی‌گرداند (نتیجه، آخرین JSON): done | faulted | impossible | neterr | timeout | cancelled"""
-    j, bad, imp, t0 = {}, 0, 0, time.time()
-    while time.time() < t_end:
-        if cancel is not None and cancel.is_set():
-            return "cancelled", j
-        el = time.time() - t0
-        _nap = max(0.0, min(3.0 if el < 60 else (4.0 if el < 180 else 5.0), t_end - time.time()))
-        if cancel is not None:
-            if cancel.wait(_nap):                    # با زدن «لغو» همین لحظه از خواب بیدار می‌شود
-                return "cancelled", j
-        else:
-            time.sleep(_nap)
-        try:
-            c = _ai_session.get(f"{_HORDE_API}/generate/check/{req_id}", headers=hdrs, timeout=10)
-        except requests.exceptions.RequestException:
-            bad += 1
-            if bad >= 10:
-                return "neterr", j
-            continue
-        if c.status_code == 429:
-            time.sleep(min(_horde_retry_after(c, 5.0), max(0.0, t_end - time.time())))
-            continue
-        if c.status_code == 404:                    # درخواست از سمت Horde پاک شده (منقضی/لغو)
-            return "faulted", j
-        if c.status_code != 200:
-            bad += 1
-            if bad >= 10:
-                return "neterr", j
-            continue
-        bad = 0
-        try:
-            j = c.json() or {}
-        except ValueError:
-            continue
-        if progress is not None:
-            try:
-                progress.horde_update(j)          # جایگاه صف / تخمین زمان واقعیِ Horde ← نوار پیشرفت
-            except Exception:
-                pass
-        if j.get("faulted"):
-            return "faulted", j
-        if j.get("done"):
-            return "done", j
-        if j.get("is_possible") is False:           # هیچ کارگری این پارامترها/مدل را نمی‌تواند بگیرد
-            imp += 1
-            if imp >= 3:
-                return "impossible", j
-        else:
-            imp = 0
-    return "timeout", j
-
-
-def _horde_generate(prompt: str, w: int, h: int, timeout: float = 180.0, progress=None, model=None, family=None, cancel=None):
-    """ساخت عکس با AI Horde. برمی‌گرداند (status، بایت عکس یا None، متن خطا) — مثل _cf_img_call.
-    status: 200 موفق | 408 تایم‌اوت (درخواست در صف لغو می‌شود) | 400 رد/فیلتر | 429/503 شلوغ/تعمیر | 502 جواب نامعتبر | بقیه = کد HTTP.
-    تلاش مجدد: خطای شبکه و ۴۲۹/۵xx روی هر تماس؛ faulted/۴۰۴/پولینگِ خراب = ارسال دوبارهٔ همان مدل (تا ۳ بار)؛
-    ۴۰۳ کودوس یا is_possible=false = همان مدل ولی سبک‌تر (رزولوشن/گام کمتر). فالبک به مدل دیگر وجود ندارد."""
-    t_end = time.time() + float(timeout)
-    key = (_env_get("HORDE_API_KEY") or "").strip() or "0000000000"
-    hdrs = {"apikey": key, "Client-Agent": _HORDE_CLIENT_AGENT, "Content-Type": "application/json"}
-    # بدون سقف: منتظر نوبت می‌ماند تا یکی از اسلات‌ها آزاد شود؛ فقط «لغو» این انتظار را قطع می‌کند
-    while not _HORDE_SEM.acquire(timeout=1.0):
-        if cancel is not None and cancel.is_set():
-            return 499, None, "cancelled"
-    try:
-        if cancel is not None and cancel.is_set():
-            return 499, None, "cancelled"
-        return _horde_generate_run(prompt, w, h, t_end, hdrs, progress, model, family, cancel)
-    finally:
-        _HORDE_SEM.release()
-
-
-def _horde_generate_run(prompt, w, h, t_end, hdrs, progress, model, family, cancel=None):
-    base = _horde_payload(prompt, w, h, model=model, family=family)
-    payload, level, attempt, lite_done = base, 0, 0, False
-    last = (408, None, "timeout")
-    while time.time() < t_end - 5 and attempt < 4:
-        if cancel is not None and cancel.is_set():
-            return 499, None, "cancelled"
-        attempt += 1
-        if attempt > 1 and progress is not None:
-            try:
-                progress.begin_model("", attempt)
-            except Exception:
-                pass
-        req_id, done = None, False
-        try:
-            r = _horde_http("POST", f"{_HORDE_API}/generate/async", hdrs, t_end, tries=4, timeout=35.0, json=payload)
-            if _horde_kudos_upfront(r):
-                if not model and not lite_done and _horde_lite_models():
-                    # کلید ناشناس (۰ کودوس) برای SDXL/۱۰۲۴ رد می‌شود → یک‌بار با مدل‌های سبک SD1.5 در ۵۱۲ (کیفیت کمتر ولی جواب می‌دهد)
-                    lite_done = True
-                    logger.warning(f"[HORDE] کودوس پیش‌پرداخت لازم است؛ حالت سبک (SD1.5/512). پیام Horde: {(r.text or '')[:300]}")
-                    for _lp in ([None, []] if _horde_lite_post() else [[]]):       # اول با GFPGAN/Upscale؛ اگر کودوس خواست بدونش
-                        payload = _horde_payload(prompt, w, h, lite=True, post=_lp)
-                        r = _horde_http("POST", f"{_HORDE_API}/generate/async", hdrs, t_end, tries=4, timeout=35.0, json=payload)
-                        if not _horde_kudos_upfront(r):
-                            break
-                        logger.warning(f"[HORDE] حالت سبک هم کودوس خواست (post={payload['params']['post_processing']}) :: {(r.text or '')[:200]}")
-                elif level < 2:
-                    level += 1                                    # همان مدل، سبک‌تر
-                    payload = _horde_degrade(base, level)
-                    last = (r.status_code, None, (r.text or "")[:500])
-                    logger.warning(f"[HORDE] کودوس پیش‌پرداخت لازم است؛ همان مدل با پارامتر سبک‌تر (سطح {level}) "
-                                   f"{payload['params']['width']}x{payload['params']['height']} steps={payload['params']['steps']}")
-                    continue
-            if r.status_code != 202:
-                logger.warning(f"[HORDE] ثبت درخواست ناموفق (مدل={model!r}) status={r.status_code} :: {(r.text or '')[:300]}")
-                return r.status_code, None, (r.text or "")[:500]
-            req_id = (r.json() or {}).get("id")
-            if not req_id:
-                return 502, None, "Horde: id برنگشت"
-            pw, ph = payload["params"]["width"], payload["params"]["height"]
-            outcome, j = _horde_wait(req_id, hdrs, t_end, progress, cancel)
-            if outcome == "cancelled":
-                logger.info(f"[HORDE] کاربر لغو کرد؛ درخواست از صف Horde پاک می‌شود (req={req_id})")
-                return 499, None, "cancelled"                         # finally پایین درخواست را از صف حذف می‌کند
-            if outcome == "timeout":
-                logger.info(f"[HORDE] timeout (صف={j.get('queue_position')} wait={j.get('wait_time')} possible={j.get('is_possible')})")
-                return 408, None, "timeout"
-            if outcome == "impossible":
-                last = (503, None, "Horde: هیچ کارگری این درخواست را نمی‌تواند بگیرد (is_possible=false)")
-                logger.warning(f"[HORDE] is_possible=false مدل={model!r} {pw}x{ph}")
-                if level < 2:
-                    level += 1
-                    payload = _horde_degrade(base, level)
-                    continue                                          # finally درخواست قبلی را لغو می‌کند
-                return last
-            if outcome in ("faulted", "neterr"):
-                last = (502, None, f"Horde: {outcome}")
-                logger.warning(f"[HORDE] {outcome}؛ ارسال دوبارهٔ همان درخواست (تلاش {attempt})")
-                continue
-            done = True
-            # عکس ساخته شده؛ حتی اگر مهلت تمام شده، چند ثانیه برای گرفتنش وقت می‌گذاریم
-            fin_end = max(t_end, time.time() + 60)
-            s_ = _horde_http("GET", f"{_HORDE_API}/generate/status/{req_id}", hdrs, fin_end, tries=4, timeout=20.0)
-            if s_.status_code != 200:
-                return s_.status_code, None, (s_.text or "")[:400]
-            gens = (s_.json() or {}).get("generations") or []
-            if not gens:
-                return 502, None, "Horde: خروجی خالی"
-            g0 = gens[0] or {}
-            if g0.get("censored"):
-                return 400, None, "censored: خروجی توسط Horde سانسور شد"
-            logger.info(f"[HORDE] مدل={g0.get('model')!r} {pw}x{ph} steps={payload['params']['steps']} "
-                        f"post={payload['params']['post_processing']} تلاش={attempt}")
-            img = g0.get("img") or ""
-            if img.startswith("https://"):
-                d = _horde_http("GET", img, {}, fin_end, tries=3, timeout=30.0)
-                if d.status_code != 200:
-                    return d.status_code, None, "دانلود عکس Horde ناموفق"
-                data = d.content
-            else:
-                try:
-                    data = _b64.b64decode(img)
-                except Exception:
-                    data = None
-            data = _horde_to_png(data) if data else None
-            if not data or len(data) < 1000 or not _cf_img_sniff(data):
-                return 502, None, "جواب خالی/نامعتبر"
-            return 200, data, ""
-        except requests.exceptions.Timeout:
-            last = (408, None, "timeout")
-            if time.time() >= t_end - 5:
-                return last
-            continue
-        except requests.exceptions.RequestException as e:
-            last = (502, None, f"Horde network: {type(e).__name__}")
-            logger.warning(f"[HORDE] خطای شبکه (تلاش {attempt}): {_err_cause(e)}")
-            time.sleep(min(3.0, max(0.0, t_end - time.time() - 5)))
-            continue
-        except ValueError as e:                                       # JSON خراب
-            last = (502, None, "Horde: JSON نامعتبر")
-            logger.warning(f"[HORDE] JSON نامعتبر (تلاش {attempt}): {type(e).__name__}")
-            continue
-        finally:
-            if req_id and not done:                                   # عکس نیامده (تایم‌اوت/خطا/تلاش دوباره): از صف پاک شود
-                _horde_cancel(req_id, hdrs)
-    return last
-
-
-def _cf_img_models() -> list:
-    """[(کلید کوتاه، model id، اسم نمایشی، توضیح)] به ترتیب CLOUDFLARE_IMAGE_MODELS (اولی = پیش‌فرض خودکار)."""
-    try:
-        reload_ai_keys()
-    except Exception:
-        pass
-    out, seen = [], set()
-    for mid in list(CLOUDFLARE_MODELS) or list(_CF_IMG_CATALOG):
-        info = _CF_IMG_CATALOG.get(mid)
-        if not info:                          # فقط Klein 4B و FLUX.2 Dev مجازند؛ بقیه (مثلاً env قدیمی) نادیده
-            continue
-        k, nm, desc = info
-        if k in seen:
-            continue
-        seen.add(k)
-        out.append((k, mid, nm, desc))
-    if not out:
-        out = [(v[0], mid, v[1], v[2]) for mid, v in _CF_IMG_CATALOG.items()]
-    if _horde_enabled() and not any(t[0] == "horde" for t in out):
-        out.append(_HORDE_ENTRY)            # آخرِ لیست: هیچ‌وقت پیش‌فرضِ «خودکار» نمی‌شود، فقط با انتخابِ دستی
-    return out
-
-
-def _cf_img_user_models() -> list:
-    """مدل عکسِ «کاربران عادی» (غیرمالک): فقط FLUX.2 Klein 4B (کم‌مصرف؛ هم ساخت هم ادیت).
-    env: CLOUDFLARE_USER_IMAGE_MODELS (یک مدل؛ اگر چند تا بدهی به ترتیب فالبک می‌شوند)؛ باید در CLOUDFLARE_IMAGE_MODELS هم باشد."""
-    allm = _cf_img_models()
-    raw = (os.environ.get("CLOUDFLARE_USER_IMAGE_MODELS")
-           or "@cf/black-forest-labs/flux-2-klein-4b")
-    want = [x.strip() for x in raw.split(",") if x.strip()]
-    by_id = {t[1]: t for t in allm}
-    out = [by_id[m] for m in want if m in by_id]
-    return out or [t for t in allm if "flux-2-klein-4b" in t[1]] or allm[:1]
-
-
-def _img_is_admin(uid) -> bool:
-    try:
-        return int(uid) == ADMIN_ID
-    except (TypeError, ValueError):
-        return False
-
-
-def _cf_img_ready() -> bool:
-    try:
-        reload_ai_keys()
-        return bool(CLOUDFLARE_API_KEYS) and bool(_cf_img_models())
+        return _flow_service_enabled()
     except Exception:
         return False
-
-
-def _cf_img_lookup(key):
-    if key and _HORDE_KEY_RE.match(str(key)):
-        return _horde_lookup(str(key))
-    for t in _cf_img_models():
-        if t[0] == key:
-            return t
-    return None
-
-
-def get_user_img_prefs(uid) -> tuple:
-    """(کلید مدل عکس یا None=خودکار، کلید سایز یا None=مربع) از users.img_choice / img_size (کش ۵ دقیقه‌ای)."""
-    try:
-        uid = int(uid)
-    except (TypeError, ValueError):
-        return (None, None)
-    now = time.time()
-    hit = _IMG_PREF_CACHE.get(uid)
-    if hit and now - hit[1] < _IMG_PREF_TTL:
-        return hit[0]
-    val = (None, None)
-    try:
-        with db_cursor() as c:
-            c.execute("SELECT img_choice, img_size FROM users WHERE user_id=%s", (uid,))
-            row = c.fetchone() or {}
-        m, z = row.get("img_choice"), row.get("img_size")
-        val = (m if (m and (_HORDE_KEY_RE.match(m) or _cf_img_lookup(m))) else None, z if z in _CF_IMG_SIZES else None)
-    except Exception as e:
-        logger.warning(f"[IMG-CHOICE] get failed: {type(e).__name__}")
-        return (None, None)
-    _IMG_PREF_CACHE[uid] = (val, now)
-    return val
-
-
-def set_user_img_pref(uid, field: str, value) -> bool:
-    """field: 'img_choice' (کلید مدل) یا 'img_size' (کلید سایز)؛ value=None/'auto' → برگشت به پیش‌فرض."""
-    if field not in ("img_choice", "img_size"):
-        return False
-    try:
-        uid = int(uid)
-    except (TypeError, ValueError):
-        return False
-    val = None if value in (None, "", "auto") else str(value)
-    if val is not None:
-        if field == "img_choice" and not _cf_img_lookup(val):
-            return False
-        if field == "img_size" and val not in _CF_IMG_SIZES:
-            return False
-    try:
-        with db_cursor() as c:
-            c.execute(
-                f"""INSERT INTO users (user_id, {field}) VALUES (%s, %s)
-                    ON CONFLICT (user_id) DO UPDATE SET {field}=%s""",
-                (uid, val, val),
-            )
-    except Exception as e:
-        logger.warning(f"[IMG-CHOICE] set failed: {type(e).__name__}")
-        return False
-    _IMG_PREF_CACHE.pop(uid, None)
-    return True
 
 
 _GEN_IMG_LAST = TTLCache(maxsize=800, ttl=24 * 3600)    # (chat_id, message_id عکسِ ساخته‌شده) → {"prompt","model"} تا ریپلای/ادیتِ بعدی بفهمد
-
-
-def _cf_prepare_ref(data: bytes):
-    """عکسِ مرجع برای ادیت: (PNG حداکثر 512×512 — سقفِ ورودی FLUX.2 روی Workers AI، اندازهٔ اصلی) یا None اگر عکس خوانده نشد."""
-    try:
-        from PIL import Image, ImageOps
-        im = Image.open(io.BytesIO(data))
-        im.load()
-        try:
-            im = ImageOps.exif_transpose(im)
-        except Exception:
-            pass
-        orig = im.size
-        if im.mode != "RGB":
-            rgba = im.convert("RGBA")
-            bg = Image.new("RGB", rgba.size, (255, 255, 255))
-            bg.paste(rgba, mask=rgba.split()[-1])
-            im = bg
-        im.thumbnail((512, 512), Image.LANCZOS)
-        buf = io.BytesIO()
-        im.save(buf, "PNG", optimize=True)
-        return buf.getvalue(), orig
-    except Exception as e:
-        logger.info(f"[CF-IMG] ref prepare failed: {type(e).__name__}")
-        return None
-
-
-def _cf_edit_out_size(w: int, h: int) -> tuple:
-    """اندازهٔ خروجیِ ادیت: همان نسبتِ عکسِ اصلی، ضلع بلند = _cf_img_base_px() (پیش‌فرض ۷۶۸ برای مصرف کمتر)، مضرب ۱۶ (بازهٔ مجاز ۲۵۶ تا ۱۹۲۰)."""
-    _b = _cf_img_base_px()
-    try:
-        w, h = max(1, int(w)), max(1, int(h))
-    except Exception:
-        return _b, _b
-    k = float(_b) / max(w, h)
-    def _r(v):
-        return int(min(1920, max(256, round(v * k / 16.0) * 16)))
-    return _r(w), _r(h)
 
 
 def _cf_img_sniff(b: bytes):
@@ -29413,16 +28644,12 @@ def _cf_img_call(key: str, model: str, prompt: str, w: int, h: int, timeout: flo
 
 # ============================================================
 # مهلت ساخت/ادیت عکس + نوار پیشرفت
-#   • کل مهلتِ یک درخواست عکس (ساخت یا ادیت) = ۱۰ دقیقه؛ env: IMG_GEN_TIMEOUT_SEC (پیش‌فرض ۶۰۰)
+#   • مهلتِ هر درخواست عکس با FLOW_GEN_TIMEOUT / FLOW_EDIT_TIMEOUT (سرویس Flow) تعیین می‌شود.
 #   • حین کار، پیام انتظار به یک نوار پیشرفت با درصد + مراحل کار تبدیل می‌شود و هر چند ثانیه به‌روز می‌شود.
-#     کلودفلر پیشرفت واقعی نمی‌دهد (جواب یک‌باره برمی‌گردد)؛ پس درصدِ مرحلهٔ «مدل» تخمینیِ زمان‌محور است و
+#     سرویس Flow پیشرفت واقعی نمی‌دهد (جواب یک‌باره برمی‌گردد)؛ پس درصدِ مرحلهٔ «مدل» تخمینیِ زمان‌محور است و
 #     هیچ‌وقت قبل از آماده‌شدنِ واقعیِ عکس از ۹۲٪ بالاتر نمی‌رود. مراحلِ شروع و پایان واقعی‌اند.
 #   • وقتی عکس ساخته شد: پیام پیشرفت پاک می‌شود و عکس فرستاده می‌شود. اگر شکست بخورد همان پیام به متن خطا ویرایش می‌شود.
 # ============================================================
-try:
-    _IMG_GEN_TIMEOUT_SEC = max(30.0, float((os.environ.get("IMG_GEN_TIMEOUT_SEC") or "600").strip()))
-except ValueError:
-    _IMG_GEN_TIMEOUT_SEC = 600.0
 _IMG_PROGRESS_ACTIVE: dict = {}            # (chat_id, message_id) -> زمان شروع؛ واچ‌داگِ جاب تا وقتی عکس در حال ساخت است پیام را آزاد نمی‌کند
 _IMG_PROGRESS_LOCK = threading.Lock()
 _IMG_CANCEL_CB = "imgx:"                   # callback_data = imgx:<uid صاحب درخواست>؛ پیام (chat, message_id) از خودِ callback می‌آید
@@ -29447,8 +28674,6 @@ class _ImgProgress:
         self.tau = 14.0 if self.edit else 10.0   # ثابت زمانیِ تخمینِ درصد (ثانیه)
         self.model = ""
         self.note = ""
-        self._h_wait = None                 # تخمین زمانِ باقی‌ماندهٔ AI Horde (ثانیه) و لحظهٔ دریافتش
-        self._h_t = 0.0
         self._pct_last = 0
         self._stop = threading.Event()
         self._lock = threading.Lock()
@@ -29456,7 +28681,7 @@ class _ImgProgress:
         self._interval = 4.0 if self.chat_id < 0 else 2.5   # گروه‌ها محدودیت ویرایشِ سخت‌گیرانه‌تری دارند
         self._key = None
         self._thread = None
-        self.cancel_ev = threading.Event()  # با دکمهٔ «لغو» ست می‌شود؛ ساخت عکس (مخصوصاً AI Horde) همان لحظه رها می‌شود
+        self.cancel_ev = threading.Event()  # با دکمهٔ «لغو» ست می‌شود؛ ساخت عکس همان لحظه رها می‌شود
         self.owner_uid = getattr(st, "uid", None)
 
     @property
@@ -29475,7 +28700,7 @@ class _ImgProgress:
             return None
 
     def cancel(self) -> bool:
-        """درخواست را لغو می‌کند: پیام به «لغو شد» ویرایش می‌شود و دکمه برمی‌دارد؛ کارِ پس‌زمینه (Horde) از صف پاک می‌شود.
+        """درخواست را لغو می‌کند: پیام به «لغو شد» ویرایش می‌شود و دکمه برمی‌دارد؛ نتیجهٔ دیررسیده دور ریخته می‌شود.
         برمی‌گرداند False اگر از قبل لغو شده بود."""
         if self.cancel_ev.is_set():
             return False
@@ -29525,12 +28750,7 @@ class _ImgProgress:
             p = 3.0
         elif self.stage == 1:
             now = time.time()
-            if self._h_wait and self._h_wait > 0:         # AI Horde تخمینِ واقعیِ زمانِ باقی‌مانده می‌دهد
-                left = max(0.0, self._h_wait - (now - self._h_t))
-                el_m = now - self.t_stage
-                p = 8.0 + 84.0 * el_m / (el_m + left + 1.0)
-            else:
-                p = 8.0 + 82.0 * (1.0 - math.exp(-(now - self.t_stage) / self.tau))
+            p = 8.0 + 82.0 * (1.0 - math.exp(-(now - self.t_stage) / self.tau))
             p = min(p, 92.0)
         else:
             p = 100.0
@@ -29600,21 +28820,6 @@ class _ImgProgress:
         except Exception:
             pass
 
-    def horde_update(self, j: dict):
-        """نتیجهٔ generate/check از AI Horde (جایگاه صف، تخمین زمان، در حال ساخت)."""
-        try:
-            wt, qp = j.get("wait_time"), j.get("queue_position")
-            self._h_wait = float(wt) if wt else None
-            self._h_t = time.time()
-            if j.get("processing") or j.get("finished"):
-                self.note = "یه کارگر AI Horde داره عکس رو می‌سازه…"
-            elif qp:
-                self.note = f"تو صف AI Horde هستی؛ جایگاه {qp}" + (f" (حدود {int(wt)} ثانیه)" if wt else "")
-            else:
-                self.note = ""
-        except Exception:
-            pass
-
     def finish(self):
         """عکس آماده است: ۱۰۰٪ و «ارسال عکس»؛ بعد نخ به‌روزرسانی می‌ایستد (پاک‌کردن پیام کار فراخواننده است)."""
         try:
@@ -29673,127 +28878,51 @@ def handle_img_cancel_cb(call: types.CallbackQuery):
         _ans()
 
 
-def cf_generate_image(prompt: str, uid=None, size=None, budget: float = None, refs=None, out_wh=None, progress=None):
-    """ساخت عکس با کلودفلر. برمی‌گرداند (بایت عکس، mime، اسم مدل) یا (None, None, دلیل) که دلیل یکی از nokey / blocked / fail است.
-    ترتیب: مدل انتخابیِ کاربر (/مدل ← تصویر) اول، بعد بقیه به ترتیب کیفیت؛ برای هر مدل کلیدها می‌چرخند."""
-    prompt = re.sub(r"\s+", " ", prompt or "").strip()[:1900]
+_FLOW_ASPECT_BY_KEY = {"sq": 1, "pt": 5, "ls": 3}      # کلید سایز عامل ← aspect_ratio سرویس Flow (در حالت ui سرویس نادیده گرفته می‌شود)
+
+
+def flow_generate_image(prompt: str, size=None, refs=None, progress=None):
+    """ساخت/ادیت عکس فقط با Google Flow (میکروسرویس main.py).
+    refs = [{"b64", "mime"}, ...] (خالی = ساخت با /generate؛ پر = ادیت با /edit، حداکثر ۴ عکس).
+    برمی‌گرداند (بایت عکس، mime، \"google-flow\") یا (None, None, دلیل)؛ دلیل یکی از:
+    nokey / blocked / quota / busy / timeout / toolarge / cancelled / fail."""
+    prompt = re.sub(r"\s+", " ", prompt or "").strip()[:1500]
     if not prompt:
         return None, None, "fail"
-    models = _cf_img_models() if _img_is_admin(uid) else _cf_img_user_models()
-    keys = list(CLOUDFLARE_API_KEYS)
-    if not models or not keys:
+    if not _flow_service_enabled():
         return None, None, "nokey"
-    refs = [r for r in (refs or []) if r][:4]
-    pref_model, pref_size = get_user_img_prefs(uid) if uid else (None, None)
-    _hmodel = None
-    if refs:
-        # ادیت = همیشه فقط FLUX.2 Klein 4B (کم‌مصرف)، حتی اگر مالک مدل دیگری انتخاب کرده باشد
-        models = [t for t in models if "klein-4b" in t[1]] or [t for t in models if "flux-2" in t[1]][:1]
-    elif pref_model and _img_is_admin(uid):                  # انتخاب مدل فقط برای مالک؛ بقیه همیشه پیش‌فرض
-        if _HORDE_KEY_RE.match(str(pref_model)):             # مدل مشخصِ Horde: فقط همان؛ نه مدل دیگرِ Horde، نه کلودفلر
-            _hmodel = _horde_resolve(pref_model)
-            if not _hmodel:
-                logger.warning(f"[HORDE] مدل انتخاب‌شده الان در Horde پیدا نشد ({pref_model}) — بدون فالبک")
-            if not _hmodel:
-                return None, None, "fail"
-            models = [("horde", _HORDE_MODEL_ID, f"{_hmodel[0]} (Horde)", "")]
-        models.sort(key=lambda t: t[0] != pref_model)       # sort پایدار است؛ بقیه ترتیب خودشان را نگه می‌دارند
-        if "klein-4b" in models[0][1]:
-            models = models[:1]                              # 4B انتخاب شده: فالبک به Dev (پرمصرف) نداریم
-        elif models[0][1] == _HORDE_MODEL_ID:
-            models = models[:1]                              # بدون‌سانسور انتخاب شده: فالبک به مدل‌های سانسورشدهٔ کلودفلر نداریم
-    else:
-        models = models[:1]                                  # حالت خودکار: فقط مدل اول (Klein 4B)؛ Dev پرمصرف است و بی‌دلیل فالبک نمی‌شود
-    sk = size if size in _CF_IMG_SIZES else (pref_size if pref_size in _CF_IMG_SIZES else "sq")
-    w, h, _ = _CF_IMG_SIZES[sk]
-    if refs and out_wh and size not in _CF_IMG_SIZES:
-        w, h = out_wh                                        # ادیت: همان نسبتِ عکسِ اصلی
-    deadline = time.time() + (float(budget) if budget else _IMG_GEN_TIMEOUT_SEC)      # مهلتِ کلِ کلودفلر (IMG_GEN_TIMEOUT_SEC)؛ AI Horde مهلت ندارد
-    attempts = 0
     _cancel_ev = getattr(progress, "cancel_ev", None) if progress is not None else None      # دکمهٔ «لغو» زیر پیام پیشرفت
-    for _k, mid, nm, _d in models:
-        if _cancel_ev is not None and _cancel_ev.is_set():
-            return None, None, "cancelled"
-        if mid == _HORDE_MODEL_ID:                           # AI Horde: کلید کلودفلر لازم ندارد؛ تایم‌اوت ۶۰ ثانیه
-            _hprompt = _horde_en_prompt(prompt)              # SD فارسی نمی‌فهمد؛ ترجمه (≤۱۵ث) قبل از شروع ساعت Horde
-            if _cancel_ev is not None and _cancel_ev.is_set():
-                return None, None, "cancelled"
-            _hb = _horde_timeout()                           # بدون تایم‌اوت؛ فقط دکمهٔ «لغو» می‌تواند قطعش کند
-            _t0 = time.time()
-            if progress is not None:
-                progress.begin_model(nm, 1, tau=45.0)
-            try:
-                st_, data, err = _horde_generate(_hprompt, w, h, _hb, progress=progress,
-                                                 model=(_hmodel[0] if _hmodel else None),
-                                                 family=(_hmodel[1] if _hmodel else None),
-                                                 cancel=_cancel_ev)
-            except Exception as e:
-                logger.warning(f"[HORDE] خطا: {_err_cause(e)}")
-                return None, None, "fail"
-            logger.info(f"[HORDE] status={st_} wall={time.time() - _t0:.1f}s")
-            if st_ == 499 or (_cancel_ev is not None and _cancel_ev.is_set()):
-                return None, None, "cancelled"
-            if st_ == 200 and data:
-                return data, _cf_img_sniff(data), nm
-            _low = (err or "").lower()
-            if st_ == 400 and any(m in _low for m in ("corruptprompt", "censor", "filter", "rejected", "unsafe")):
-                logger.warning(f"[HORDE] پرامپت/خروجی رد شد :: {_err_brief(err, 300)}")
-                return None, None, "blocked"
-            logger.warning(f"[HORDE] {st_} :: {(err or '')[:500]}")
-            # دلیلِ شکست به کاربر/ادمین دقیق‌تر گفته شود: timeout = صف طولانی، busy = ۴۲۹/۵۰۳ (محدودیت/تعمیر/بی‌کارگر)
-            return None, None, ("timeout" if st_ == 408 else "busy" if st_ in (429, 503) else "fail")
-        start = _next_ai_slot("cloudflare")
-        order = keys
-        if start and start[1] in keys:
-            i = keys.index(start[1])
-            order = keys[i:] + keys[:i]
-        for key in order:
-            if _cancel_ev is not None and _cancel_ev.is_set():
-                return None, None, "cancelled"
-            remaining = deadline - time.time()
-            if remaining < 5 or attempts >= _CF_IMG_MAX_ATTEMPTS:
-                return None, None, "fail"
-            if _AI_DEAD_KEYS.get(key, 0) > time.time():
-                continue
-            if _CF_IMG_KEY_COOLDOWN.get(key, 0) > time.time():
-                continue
-            if _CF_IMG_COOLDOWN.get((mid, key), 0) > time.time():
-                continue
-            attempts += 1
-            _t0 = time.time()
-            if progress is not None:
-                progress.begin_model(nm, attempts)
-            try:
-                st_, data, err = _cf_img_call(key, mid, prompt, w, h, remaining, refs=refs)      # هر تماس تا آخرِ مهلتِ ۳ دقیقه‌ای صبر می‌کند (قبلاً سقف ۷۰ ثانیه)
-            except requests.exceptions.Timeout:
-                _CF_IMG_COOLDOWN[(mid, key)] = time.time() + _AI_BUSY_SEC
-                logger.warning(f"[CF-IMG] {nm} timeout")
-                continue
-            except Exception as e:
-                logger.warning(f"[CF-IMG] {nm} خطا: {_err_cause(e)}")
-                continue
-            logger.info(f"[CF-IMG] {nm} status={st_} wall={time.time() - _t0:.1f}s")
-            if st_ == 200 and data:
-                return data, _cf_img_sniff(data), nm
-            low = (err or "").lower()
-            if _body_says_bad_key(err) or st_ == 401:
-                _AI_DEAD_KEYS[key] = time.time() + _AI_DEADKEY_SEC
-            elif st_ == 429:
-                if _cf_daily_quota_exhausted(err):
-                    _CF_IMG_KEY_COOLDOWN[key] = time.time() + _cf_seconds_to_utc_reset()      # سهمیهٔ کل اکانت تمام شده؛ کلید روی همهٔ مدل‌ها تا فردا کنار برود
-                    logger.warning(f"[CF-IMG] کلید {key[:10]}… سهمیهٔ امروز تمام شد؛ تا ۰۰:۰۰ UTC کنار گذاشته شد")
-                else:
-                    _CF_IMG_COOLDOWN[(mid, key)] = time.time() + _AI_RATELIMIT_SEC            # ۴۲۹ موقتِ نرخ، نه سهمیهٔ روزانه
-            elif st_ in (402, 403, 404):
-                _CF_IMG_COOLDOWN[(mid, key)] = time.time() + _AI_MODELGONE_SEC       # مدل در پلن این اکانت نیست
-            elif st_ == 400 and any(m in low for m in _CF_IMG_NSFW_MARKERS):
-                logger.warning(f"[CF-IMG] {nm} پرامپت رد شد (فیلتر محتوا) :: {_err_brief(err, 300)}")
-                logger.warning(f"[CF-IMG] پرامپتِ ردشده ({'ادیت با %d عکس' % len(refs) if refs else 'ساخت'}): {prompt[:300]!r}")
-                return None, None, "blocked"
-            elif st_ >= 500:
-                _CF_IMG_COOLDOWN[(mid, key)] = time.time() + _AI_BUSY_SEC
-            logger.warning(f"[CF-IMG] {nm} {st_} :: {_err_brief(err, 200)}")
-    return None, None, "fail"
+    if _cancel_ev is not None and _cancel_ev.is_set():
+        return None, None, "cancelled"
+    refs = [r for r in (refs or []) if isinstance(r, dict) and r.get("b64")][:4]
+    if progress is not None:
+        progress.begin_model("Google Flow", 1, tau=(45.0 if refs else 30.0))
+    _t0 = time.time()
+    try:
+        if refs:
+            res = flow_service_edit(prompt, refs[0]["b64"], mime=str(refs[0].get("mime") or "image/jpeg"),
+                                    extra_b64=[r["b64"] for r in refs[1:4]])
+        else:
+            res = flow_service_generate(prompt, aspect_ratio=_FLOW_ASPECT_BY_KEY.get(size, 1))
+    except Exception as e:
+        logger.warning(f"[FLOW-IMG] خطا: {_err_cause(e)}")
+        return None, None, "fail"
+    logger.info(f"[FLOW-IMG] {'edit' if refs else 'generate'} ok={res.get('ok')} wall={time.time() - _t0:.1f}s")
+    if _cancel_ev is not None and _cancel_ev.is_set():
+        return None, None, "cancelled"
+    if not res.get("ok"):
+        kind = str(res.get("kind") or "error")
+        logger.warning(f"[FLOW-IMG] failed [{kind}]: {str(res.get('detail'))[:300]}")
+        return None, None, {
+            "config": "nokey", "quota": "quota", "busy": "busy", "timeout": "timeout",
+            "bad_request": "blocked", "too_large": "toolarge",
+        }.get(kind, "fail")
+    data, mime = flow_service_download_image(res.get("image_url"))
+    if not data:
+        return None, None, "fail"
+    if _cancel_ev is not None and _cancel_ev.is_set():
+        return None, None, "cancelled"
+    return data, (mime or "image/jpeg"), "google-flow"
 
 
 # ============================================================
@@ -29904,112 +29033,8 @@ def set_user_ai_choice(uid, choice) -> bool:
     return True
 
 
-def _ai_img_view_user(uid: int):
-    """صفحهٔ «ساخت عکس» برای کاربر عادی: فقط حالت پیش‌فرض (بدون انتخاب مدل) + سایز."""
-    _m, cur_s = get_user_img_prefs(uid)
-    sz_name = _CF_IMG_SIZES[cur_s][2] if cur_s in _CF_IMG_SIZES else "مربع"
-    txt = (
-        "🎨 <b>ساخت عکس</b>\n\n"
-        f"مدل: <b>پیش‌فرض</b> | سایز: <b>{html.escape(sz_name)}</b>\n\n"
-        "ساخت عکس و ادیت عکس (ریپلای روی عکس + «اینو فلان کن») با FLUX.2 Klein 4B انجام می‌شه."
-    )
-    kb = InlineKeyboardMarkup(row_width=1)
-    kb.row(btn("✅ پیش‌فرض", callback_data=f"{_AI_CHOICE_CB}{uid}:img:auto", style="success"))
-    kb.row(*[btn(("✅ " if (cur_s == k or (cur_s is None and k == "sq")) else "") + v[2],
-                 callback_data=f"{_AI_CHOICE_CB}{uid}:isz:{k}")
-             for k, v in _CF_IMG_SIZES.items()])
-    kb.row(btn("💬 مدل‌های چت", callback_data=f"{_AI_CHOICE_CB}{uid}:chat"))
-    return txt, kb
-
-
-def _ai_img_view(uid: int):
-    """(متن HTML، کیبورد) صفحهٔ «مدل‌های ساخت عکس» (کلودفلر): مدل + سایز پیش‌فرض."""
-    if not _img_is_admin(uid):
-        return _ai_img_view_user(uid)
-    models = _cf_img_models()
-    cur_m, cur_s = get_user_img_prefs(uid)
-    if cur_m and not _HORDE_KEY_RE.match(str(cur_m)) and not any(t[0] == cur_m for t in models):
-        cur_m = None
-    _cur_h = bool(cur_m and _HORDE_KEY_RE.match(str(cur_m)))
-    if cur_m is None:
-        cur_name = "خودکار"
-    elif _cur_h:
-        cur_name = (_horde_lookup(cur_m) or ("", "", "Horde (مدل نامشخص)"))[2]
-    else:
-        cur_name = next((t[2] for t in models if t[0] == cur_m), "خودکار")
-    first = models[0][2] if models else "—"
-    sz_name = _CF_IMG_SIZES[cur_s][2] if cur_s in _CF_IMG_SIZES else "مربع"
-    lines = [f"• <b>{html.escape(t[2])}</b>" + (f" — {html.escape(t[3])}" if t[3] else "") for t in models]
-    txt = (
-        "🎨 <b>مدل‌های ساخت عکس</b>\n\n"
-        f"الان: <b>{html.escape(cur_name)}</b> | سایز: <b>{html.escape(sz_name)}</b>\n\n"
-        + "\n".join(lines) + "\n\n"
-        f"🔄 <b>خودکار (پیش‌فرض)</b>: فقط <b>{html.escape(first)}</b> (کم‌مصرف).\n"
-        "FLUX.2 Dev کیفیتش بالاتره ولی چند ده برابر نورون مصرف می‌کنه؛ فقط وقتی دستی انتخابش کنی استفاده می‌شه (و اگه جواب نداد Klein 4B جایگزین می‌شه).\n\n"
-        "ℹ️ سایز برای همهٔ مدل‌ها اعمال می‌شه (سایزهای کوچیک‌تر = مصرف کمتر؛ در AI Horde اندازه حدود ۱۰۲۴ پیکسل برای SDXL نگه داشته می‌شه).\n"
-        "✏️ ادیت عکس (ریپلای روی عکس + «اینو فلان کن») همیشه با FLUX.2 Klein 4B انجام می‌شه."
-    )
-    kb = InlineKeyboardMarkup(row_width=1)
-    kb.row(btn(("✅ " if cur_m is None else "") + "خودکار (پیش‌فرض)",
-               callback_data=f"{_AI_CHOICE_CB}{uid}:img:auto",
-               style="success" if cur_m is None else None))
-    for k, _mid, nm, _d in models:
-        if _mid == _HORDE_MODEL_ID:                          # AI Horde: زیرمنوی مدل‌ها (قوی ← ضعیف)
-            kb.row(btn(("✅ " if _cur_h else "") + nm + " ◂ مدل‌ها",
-                       callback_data=f"{_AI_CHOICE_CB}{uid}:hordem",
-                       style="success" if _cur_h else None))
-            continue
-        kb.row(btn(("✅ " if cur_m == k else "") + nm,
-                   callback_data=f"{_AI_CHOICE_CB}{uid}:img:{k}",
-                   style="success" if cur_m == k else None))
-    kb.row(*[btn(("✅ " if (cur_s == k or (cur_s is None and k == "sq")) else "") + v[2],
-                 callback_data=f"{_AI_CHOICE_CB}{uid}:isz:{k}")
-             for k, v in _CF_IMG_SIZES.items()])
-    kb.row(btn("💬 مدل‌های چت", callback_data=f"{_AI_CHOICE_CB}{uid}:chat"))
-    return txt, kb
-
-
-def _ai_horde_view(uid: int):
-    """(متن HTML، کیبورد) زیرمنوی AI Horde: مدل‌ها از قوی‌ترین (بالا) به ضعیف‌ترین (پایین)؛ هر مدل فقط با خودش."""
-    cur_m, _s = get_user_img_prefs(uid)
-    ranked = _horde_ranked()
-    cur_name = "خودکار"
-    if cur_m and _HORDE_KEY_RE.match(str(cur_m)):
-        cur_name = (_horde_lookup(cur_m) or ("", "", "Horde (مدل نامشخص)"))[2]
-    kb = InlineKeyboardMarkup(row_width=1)
-    if not ranked:
-        txt = ("🌐 <b>AI Horde</b>\n\nالان لیست مدل‌های Horde گرفته نشد (سرور Horde جواب نداد). چند لحظه بعد دوباره باز کن.")
-        kb.row(btn("🔄 تلاش دوباره", callback_data=f"{_AI_CHOICE_CB}{uid}:hordem"))
-        kb.row(btn("◄ برگشت", callback_data=f"{_AI_CHOICE_CB}{uid}:img", style="danger"))
-        return txt, kb
-    lines = []
-    for i, (k, nm, _fam, cnt, eta) in enumerate(ranked, 1):
-        extra = f"{_fa_num(cnt)} کارگر" + (f" · حدود {_fa_num(int(eta))} ثانیه" if eta else "")
-        lines.append(f"{_fa_num(i)}. <b>{html.escape(nm)}</b> — {extra}")
-    txt = (
-        "🌐 <b>AI Horde (بدون سانسور)</b>\n\n"
-        f"الان: <b>{html.escape(cur_name)}</b>\n\n"
-        "مدل‌ها از <b>قوی‌ترین (بالا)</b> به <b>ضعیف‌ترین (پایین)</b> مرتب شده‌ان و فقط مدل‌هایی که همین الان کارگر دارن نشون داده می‌شن:\n\n"
-        + "\n".join(lines) + "\n\n"
-        "⛔️ هر مدل فقط با <b>خودش</b> عکس می‌سازه؛ اگه جواب نداد یا صفش پر بود، هیچ مدل دیگه‌ای (نه از Horde، نه کلودفلر) جایگزین نمی‌شه.\n"
-        "⏳ مدل‌های قوی‌تر معمولاً صف طولانی‌تری دارن."
-    )
-    for i, (k, nm, _fam, _c, _e) in enumerate(ranked, 1):
-        on = (cur_m == k)
-        kb.row(btn(("✅ " if on else "") + f"{_fa_num(i)}. {nm}",
-                   callback_data=f"{_AI_CHOICE_CB}{uid}:img:{k}",
-                   style="success" if on else None))
-    kb.row(btn("🔄 خودکار (کلودفلر)", callback_data=f"{_AI_CHOICE_CB}{uid}:img:auto"))
-    kb.row(btn("◄ برگشت", callback_data=f"{_AI_CHOICE_CB}{uid}:img", style="danger"))
-    return txt, kb
-
-
 def _ai_choice_view(uid: int, page: str = "chat"):
-    """(متن HTML، کیبورد) منوی /مدل. page='chat': مدل‌های چت (هر مدل با اسم خودش)؛ page='img': مدل‌های ساخت عکس."""
-    if page == "horde" and _cf_img_ready() and _img_is_admin(uid):
-        return _ai_horde_view(uid)
-    if page in ("img", "horde") and _cf_img_ready():
-        return _ai_img_view(uid)
+    """(متن HTML، کیبورد) منوی /مدل: فقط مدل‌های چت (هر مدل با اسم خودش). ساخت/ادیت عکس مدلِ قابل‌انتخاب ندارد؛ فقط Google Flow."""
     named = _ai_named_models()
     valid = {t[0] for t in named} | set(_ai_choice_options())
     cur = get_user_ai_choice(uid)
@@ -30039,8 +29064,6 @@ def _ai_choice_view(uid: int, page: str = "chat"):
         kb.row(btn(("✅ " if cur == k else "") + d,
                    callback_data=f"{_AI_CHOICE_CB}{uid}:{k}",
                    style="success" if cur == k else None))
-    if _cf_img_ready():
-        kb.row(btn("🎨 مدل‌های ساخت عکس", callback_data=f"{_AI_CHOICE_CB}{uid}:img"))
     return txt, kb
 
 
@@ -30078,7 +29101,7 @@ def handle_ai_choice_cmd(msg: types.Message):
     _grp = msg.chat.type != "private"      # منوی تنظیمات در پیوی پاک نمی‌شود؛ در گروه مثل بقیهٔ دستورها خودکار پاک می‌شود
     if _grp:
         _pv_autodel(msg)
-    if not _ai_choice_options() and not _cf_img_ready():
+    if not _ai_choice_options():
         _no = bot.reply_to(msg, "الان هیچ هوش مصنوعی‌ای فعال نیست.")
         if _grp:
             _pv_autodel(msg, _no)
@@ -30112,29 +29135,8 @@ def handle_ai_choice_cb(call: types.CallbackQuery):
         page = "chat"
         if choice in ("menu", "chat"):
             pass
-        elif choice == "img":
-            page = "img"
-        elif choice == "hordem":
-            page = "horde" if _img_is_admin(owner) else "img"
-        elif choice.startswith("img:") or choice.startswith("isz:"):
-            page = "img"
-            _fld = "img_choice" if choice.startswith("img:") else "img_size"
-            _val = choice.split(":", 1)[1]
-            if _fld == "img_choice" and _HORDE_KEY_RE.match(_val):
-                page = "horde"
-            if _fld == "img_choice" and _val != "auto" and not _img_is_admin(owner):
-                toast = "این گزینه الان در دسترس نیست."
-            elif set_user_img_pref(owner, _fld, _val):
-                if _fld == "img_size":
-                    toast = f"✅ سایز عکس: {_CF_IMG_SIZES[_val][2]}"
-                elif _val == "auto":
-                    toast = "✅ ساخت عکس روی حالت خودکار."
-                else:
-                    _tn = (_cf_img_lookup(_val) or ('', '', 'این مدل'))[2]
-                    toast = (f"✅ از الان فقط با {_tn} عکس می‌سازم (بدون فالبک)." if _HORDE_KEY_RE.match(_val)
-                             else f"✅ از الان اول با {_tn} عکس می‌سازم.")
-            else:
-                toast = "این گزینه الان در دسترس نیست."
+        elif choice in ("img", "hordem") or choice.startswith(("img:", "isz:")):      # دکمه‌های قدیمیِ پیام‌های باز
+            toast = "مدل‌های ساخت عکس حذف شدن؛ ساخت و ادیت عکس فقط با گوگل فلو انجام می‌شه."
         elif choice != "auto" and choice not in opts and not _ai_named_lookup(choice):
             toast = "این گزینه الان در دسترس نیست."
         elif set_user_ai_choice(owner, choice):
@@ -37544,7 +36546,7 @@ _IMG_CREATE_RE = re.compile(
 def _wants_image_creation(text: str) -> bool:
     """درخواستِ «ساختِ» عکس (نه پیدا کردن)؛ فقط وقتی ساخت عکس فعال است."""
     try:
-        return bool(_IMG_CREATE_RE.search(_pin_norm(text or ""))) and _cf_img_ready()
+        return bool(_IMG_CREATE_RE.search(_pin_norm(text or ""))) and _img_ready()
     except Exception:
         return False
 
@@ -43778,7 +42780,7 @@ def _agent_t_find_pictures(st: "_AgentState", args: dict) -> str:
     if st.made_picture:
         return "ERROR: a picture was already produced for this request."
     try:
-        if st.reply_msg is not None and _GEN_IMG_LAST.get((st.msg.chat.id, st.reply_msg.message_id)) and _cf_img_ready():
+        if st.reply_msg is not None and _GEN_IMG_LAST.get((st.msg.chat.id, st.reply_msg.message_id)) and _img_ready():
             return "ERROR: the replied-to picture is one you created. Changes to it are done with edit_image, not find_pictures."
     except Exception:
         pass
@@ -43890,8 +42892,9 @@ def _img_limit_block(st: "_AgentState"):
     return "done: the user hit the daily picture limit and was told; nothing more to do."
 
 
-def _agent_gen_and_send(st: "_AgentState", prompt: str, size, refs=None, out_wh=None, edit: bool = False) -> str:
-    """مشترکِ ساخت و ادیت: عکس را با کلودفلر می‌سازد، می‌فرستد، در حافظه ثبت می‌کند و کار را تمام می‌کند."""
+def _agent_gen_and_send(st: "_AgentState", prompt: str, size, refs=None, edit: bool = False) -> str:
+    """مشترکِ ساخت و ادیت: عکس را با Google Flow (میکروسرویس main.py) می‌سازد، می‌فرستد، در حافظه ثبت می‌کند و کار را تمام می‌کند.
+    refs = [{"b64", "mime"}, ...] عکس‌های ادیت (خالی = ساخت)."""
     chat_id = st.msg.chat.id
     if not _img_quota_take(st.uid):
         _blk = _img_limit_block(st)
@@ -43899,7 +42902,7 @@ def _agent_gen_and_send(st: "_AgentState", prompt: str, size, refs=None, out_wh=
     prog = _ImgProgress(st, edit)
     prog.start()                       # پیام انتظار ← نوار پیشرفت + درصد + مراحل (زنده تا آماده‌شدن عکس)
     try:
-        data, mime, info = cf_generate_image(prompt, uid=st.uid, size=size, refs=refs, out_wh=out_wh, progress=prog)
+        data, mime, info = flow_generate_image(prompt, size=size, refs=refs, progress=prog)
     except BaseException:
         prog.stop()
         raise
@@ -43916,11 +42919,17 @@ def _agent_gen_and_send(st: "_AgentState", prompt: str, size, refs=None, out_wh=
         _img_quota_refund(st.uid)      # شکست خوردن سهمیه نمی‌سوزاند
         # خطا را خودِ پایتون قطعی و کوتاه به کاربر می‌گوید؛ دیگر به جوابِ چت برنمی‌گردد (که پرامپت را متن می‌داد)
         if info == "blocked":
-            _msg = "سرویس ساخت عکس این درخواست رو قبول نکرد (فیلتر محتوای خودِ مدل). یه تغییر دیگه بگو."
+            _msg = "سرویس ساخت عکس این درخواست رو قبول نکرد (فیلتر محتوا یا درخواست نامعتبر). یه تغییر دیگه بگو."
+        elif info == "quota":
+            _msg = "سهمیهٔ سرویس ساخت عکس فعلاً تموم شده. یه کم بعد دوباره امتحان کن."
         elif info == "timeout":
-            _msg = "صف AI Horde الان خیلی شلوغه و تا مهلت، عکس آماده نشد. چند دقیقه دیگه دوباره بگو."
+            _msg = "ساخت عکس بیشتر از حد معمول طول کشید و آماده نشد. یه دقیقه دیگه دوباره بگو."
         elif info == "busy":
-            _msg = "AI Horde الان درخواست‌ها رو محدود کرده یا کارگر آزاد نداره. یه دقیقه دیگه دوباره بگو."
+            _msg = "صف ساخت عکس الان پره. یه دقیقه دیگه دوباره بگو."
+        elif info == "toolarge":
+            _msg = "عکس خیلی بزرگه. یه نسخهٔ کوچیک‌تر بفرست."
+        elif info == "nokey":
+            _msg = "سرویس ساخت عکس الان در دسترس نیست."
         else:
             _msg = "الان سرویس عکس جواب نداد. یه دقیقه دیگه دوباره بگو."
         _agent_t_finish(st, {"text": _msg})
@@ -43985,7 +42994,7 @@ _AGENT_PW_SYS_MAKE = (
 )
 
 _AGENT_PW_SYS_EDIT = (
-    "You write the instruction for an AI image-EDITING model (FLUX.2) that receives the user's picture(s) and your text. "
+    "You write the instruction for an AI image-EDITING model that receives the user's picture(s) and your text. "
     "You are given the pictures themselves, in order: image 0, image 1, ...\n" + _AGENT_PW_COMMON +
     "Steps: (1) Work out exactly which change(s) the user wants, e.g. «اینو فلان کن», «بکنش ...», «... رو بردار», «لباسشو عوض کن», «قرمزش کن», "
     "«پس‌زمینه رو بذار ...», «انیمه‌ایش کن», «جوون‌ترش کن». (2) LOOK at the pictures to resolve what 'this / it / her / him / the left one / "
@@ -44140,8 +43149,8 @@ def _agent_write_img_prompt(st: "_AgentState", mode: str, draft: str, imgs=None)
 
 
 def _agent_t_make_image(st: "_AgentState", args: dict) -> str:
-    """ساخت عکسِ جدید با کلودفلر (مدل/سایز انتخابیِ کاربر در /مدل ← تصویر)؛ عکس را خودش می‌فرستد و کار تمام می‌شود."""
-    if not _cf_img_ready():
+    """ساخت عکسِ جدید با Google Flow؛ عکس را خودش می‌فرستد و کار تمام می‌شود."""
+    if not _img_ready():
         return "ERROR: image generation is not available right now."
     if st.made_picture:
         return "ERROR: a picture was already produced for this request."
@@ -44151,7 +43160,7 @@ def _agent_t_make_image(st: "_AgentState", args: dict) -> str:
     _raw = bool(args.get("raw"))      # مسیر اسلش: متن خام، بدون نویسندهٔ پرامپت و بدون هدایت به ادیت
     draft = re.sub(r"\s+", " ", str(args.get("prompt") or "")).strip()[:1500]
     try:
-        if not _raw and st.reply_msg is not None and _GEN_IMG_LAST.get((st.msg.chat.id, st.reply_msg.message_id)) and _cf_img_ready() \
+        if not _raw and st.reply_msg is not None and _GEN_IMG_LAST.get((st.msg.chat.id, st.reply_msg.message_id)) and _img_ready() \
                 and not _IMG_CREATE_RE.search(_pin_norm(st.question or "")):
             return ("ERROR: the user replied to a picture you created and asks for a change. Use edit_image (keeps the same picture) "
                     "instead of make_image (would draw a different one).")
@@ -44184,7 +43193,7 @@ def _wants_image_creation_strict(text: str) -> bool:
     """فعل ساخت (بساز/بکش/...) + اسم تصویر (عکس/لوگو/...) هر دو لازم‌اند تا «create» در سؤال کدنویسی اشتباهاً عکس نسازد."""
     try:
         t = _pin_norm(text or "")
-        return bool(_IMG_CREATE_RE.search(t) and _IMG_NOUN_RE.search(t)) and _cf_img_ready()
+        return bool(_IMG_CREATE_RE.search(t) and _IMG_NOUN_RE.search(t)) and _img_ready()
     except Exception:
         return False
 
@@ -44224,8 +43233,8 @@ def _edit_direct_prompt(st: "_AgentState", draft: str, n_imgs: int) -> str:
 
 
 def _agent_t_edit_image(st: "_AgentState", args: dict) -> str:
-    """ادیتِ عکس (FLUX.2 با عکسِ مرجع): عکسِ ریپلای‌شده/ضمیمه + دستورِ تغییر → عکسِ جدید. عکس را خودش می‌فرستد."""
-    if not _cf_img_ready():
+    """ادیتِ عکس (Google Flow با عکسِ مرجع): عکسِ ریپلای‌شده/ضمیمه + دستورِ تغییر → عکسِ جدید. عکس را خودش می‌فرستد."""
+    if not _img_ready():
         return "ERROR: image editing is not available right now."
     if st.made_picture:
         return "ERROR: a picture was already produced for this request."
@@ -44240,16 +43249,12 @@ def _agent_t_edit_image(st: "_AgentState", args: dict) -> str:
         except Exception as e:
             logger.warning(f"[AGENT] edit: img prepare failed: {_err_cause(e)}")
             imgs = []
-    refs, first_wh, ok_imgs = [], None, []
+    refs, ok_imgs = [], []
     for im in list(imgs or [])[:4]:
-        try:
-            pr = _cf_prepare_ref(_b64.b64decode(im["b64"]))
-        except Exception:
-            pr = None
-        if pr:
-            refs.append(pr[0])
+        _b = str(im.get("b64") or "")
+        if _b:
+            refs.append({"b64": _b, "mime": str(im.get("mime") or "image/jpeg")})
             ok_imgs.append(im)          # ترتیبِ همین لیست = شمارهٔ image 0, 1, ... در پرامپت
-            first_wh = first_wh or pr[1]
     if not refs:
         return ("ERROR: there is no usable picture to edit. Tell the user (Persian, one short line) to reply to the picture "
                 "or attach it together with the change they want.")
@@ -44267,7 +43272,7 @@ def _agent_t_edit_image(st: "_AgentState", args: dict) -> str:
     if len(prompt) < 3:
         return "ERROR: args.prompt must be a clear English edit instruction (only what to change, what to keep)."
     sz = _AGENT_IMG_SIZE_MAP.get(str(args.get("size") or "").strip().lower())
-    return _agent_gen_and_send(st, prompt, sz, refs=refs, out_wh=_cf_edit_out_size(*first_wh), edit=True)
+    return _agent_gen_and_send(st, prompt, sz, refs=refs, edit=True)
 
 
 # ---- ادیتِ مستقیم (بدون عامل): مثل ساخت عکس، وقتی دستورِ ادیت روی یک عکس صریح است مستقیم می‌رود سراغ ادیت ----
@@ -44295,7 +43300,7 @@ _IMG_EDIT_NOT_RE = re.compile(
 def _wants_image_edit_strict(text: str, has_img: bool) -> bool:
     """عکس در دسترس است + فعل/عبارتِ صریحِ ادیت + هیچ نشانهٔ تحلیل/سؤال. وگرنه False (مسیرِ عادیِ عامل)."""
     try:
-        if not (has_img and _IMG_EDIT_DIRECT_ON and _cf_img_ready()):
+        if not (has_img and _IMG_EDIT_DIRECT_ON and _img_ready()):
             return False
         t = _pin_norm(text or "")
         if not t or len(t) > 400:
@@ -44314,98 +43319,10 @@ def _agent_force_edit_image(msg, reply_msg, question, hist, wait_msg, uid, urls,
     return bool(st.handled)
 
 
-# ---- ابزار فلو: ساخت/ادیت عکس با میکروسرویس Flow (main.py — Playwright + استخر اکانت گوگل) ----
-_FLOW_ASPECT = {"square": 1, "portrait": 5, "landscape": 3}
-
-
-def _agent_t_flow_image(st: "_AgentState", args: dict) -> str:
-    """
-    ساخت (یا ادیت، اگر عکسی در دسترس است) عکس با سرویس Google Flow؛ عکس را خودش
-    می‌فرستد و کار تمام می‌شود. مثل make_image/edit_image ولی موتورِ فلو.
-    """
-    if not _flow_service_enabled():
-        return "ERROR: the Flow service is not configured (set its URL in the Flow admin panel)."
-    if st.made_picture:
-        return "ERROR: a picture was already produced for this request."
-    if not _img_quota_take(st.uid):
-        _blk = _img_limit_block(st)
-        return _blk or "done: daily picture limit reached."
-    try:
-        draft = re.sub(r"\s+", " ", str(args.get("prompt") or "")).strip()[:1500]
-    except Exception:
-        draft = ""
-    if len(draft) < 3:
-        _img_quota_refund(st.uid)
-        return "ERROR: args.prompt must be a clear English image prompt (only what the user asked to see)."
-    aspect = _FLOW_ASPECT.get(str(args.get("size") or "").strip().lower(), 1)
-
-    # عکسِ مرجع (ریپلای/ضمیمه) ⇒ /edit؛ وگرنه /generate
-    ref_b64 = ""
-    try:
-        imgs = _agent_images(st)
-        if not imgs:
-            imgs, _n = _img_prepare(st.msg, st.reply_msg)
-        if imgs:
-            ref_b64 = str(imgs[0].get("b64") or "")
-    except Exception:
-        ref_b64 = ""
-    extras = []
-    if ref_b64:
-        try:
-            extras = [str(im.get("b64")) for im in imgs[1:4] if im.get("b64")]
-        except Exception:
-            extras = []
-
-    chat_id = st.msg.chat.id
-    if ref_b64:
-        res = flow_service_edit(draft, ref_b64, extra_b64=extras)
-    else:
-        res = flow_service_generate(draft, aspect_ratio=aspect)
-
-    if not res.get("ok"):
-        _img_quota_refund(st.uid)
-        det = str(res.get("detail"))[:200]
-        kind = str(res.get("kind") or "error")
-        logger.warning(f"[FLOW-SVC] generate/edit failed [{kind}]: {det}")
-        _hint = {
-            "quota": "The Flow image quota is used up for now. Tell the user (Persian, one short line) to try again later.",
-            "busy": "The image queue is full. Tell the user (Persian, one short line) to try again in a minute.",
-            "timeout": "The image took too long. Tell the user (Persian, one short line) to try again.",
-            "bad_request": "The prompt or image was rejected. Tell the user (Persian, one short line) to change the request.",
-            "too_large": "The image is too large. Tell the user (Persian, one short line) to send a smaller image.",
-        }.get(kind, "Tell the user (Persian, one short line) to try again in a minute.")
-        return f"ERROR: the Flow image service failed ({det}). {_hint}"
-
-    data, mime = flow_service_download_image(res.get("image_url"))
-    if not data:
-        _img_quota_refund(st.uid)
-        return "ERROR: the image URL from Flow could not be downloaded. Tell the user (Persian, one short line) to try again."
-
-    sent = None
-    for _kw in ({"reply_to_message_id": st.msg.message_id}, {}):
-        try:
-            bio = io.BytesIO(data)
-            bio.name = "flow_image.jpg"
-            sent = bot.send_photo(chat_id, bio, **_kw)
-            break
-        except Exception as e:
-            logger.warning(f"[FLOW-SVC] send failed: {_fs_safe_err(e)}")
-    if sent is None:
-        _img_quota_refund(st.uid)
-        return "ERROR: the picture was made but sending it to Telegram failed."
-    try:
-        _GEN_IMG_LAST[(chat_id, sent.message_id)] = {"prompt": draft[:900], "model": "google-flow"}
-    except Exception:
-        pass
-    _agent_drop_wait(st)
-    st.made_picture, st.done, st.handled = True, True, True
-    return "Picture made with Google Flow and sent to the chat."
-
-
 # ---- مسیر اسلش: «نخود /درخواست» = مستقیم ساخت/ادیت عکس، بدون عامل و بدون هیچ مدل زبانی ----
 #   • اگر بعد از صدا زدن ربات (یا در ریپلای روی پیام ربات) اولِ درخواست یک «/» باشد، متن بعد از اسلش عیناً به مدل عکس می‌رود
 #     (نه عامل، نه نویسندهٔ پرامپت، نه فهم نیت).
-#   • عکسی ضمیمه/ریپلای شده → ادیت (FLUX.2)؛ وگرنه → ساخت عکس جدید. سهمیهٔ روزانه و فیلترها مثل مسیر عادی اعمال می‌شود.
+#   • عکسی ضمیمه/ریپلای شده → ادیت (Google Flow)؛ وگرنه → ساخت عکس جدید. سهمیهٔ روزانه و فیلترها مثل مسیر عادی اعمال می‌شود.
 #   • SLASH_IMG_DIRECT=0 → خاموش (همه چیز مثل قبل به عامل می‌رسد)
 _SLASH_IMG_ON = (os.environ.get("SLASH_IMG_DIRECT", "") or "1").strip().lower() not in ("0", "false", "off", "no")
 _SLASH_IMG_RE = re.compile(r"^/(?!/)\s*(\S.*)$", re.S)
@@ -44444,7 +43361,7 @@ def _slash_img_direct(msg, reply_msg, req: str, wait_msg, uid, has_img: bool) ->
         out = "ERROR: crashed"
     logger.info(f"[SLASH-IMG] {'edit' if edit else 'make'} مستقیم (بدون عامل/مدل زبانی): handled={st.handled} out={str(out)[:120]!r}")
     if not st.handled:
-        if not _cf_img_ready():
+        if not _img_ready():
             txt = "سرویس ساخت عکس الان در دسترس نیست."
         elif edit:
             txt = "عکسی برای ادیت پیدا نکردم. روی عکس ریپلای کن یا عکس رو همراه دستورت بفرست."
@@ -51396,7 +50313,7 @@ def _agent_tool_table() -> dict:
             '{"query": "<2-5 English words, subject first>", "count": 1}  Find and send REAL existing pictures from Pinterest '
             '(wallpapers, profile pictures, outfit/decor ideas, photos of things). Also for "another one / different / darker / '
             'black-and-white" after the bot sent a picture (leave query empty then; the picture module remembers the topic).')
-    if _cf_img_ready():
+    if _img_ready():
         t["make_image"] = (_agent_t_make_image, True,
             '{"prompt": "<English draft of EXACTLY what the user asked to see: the subject plus only the details, style and text they mentioned. Nothing invented, no quality/camera/lighting words; a short request gives a short prompt. A dedicated prompt writer re-reads the user message and polishes it>", '
             '"size": "square|portrait|landscape"}  CREATE a brand-new picture with an AI image model and SEND it. Use it when the user wants an image '
@@ -51406,7 +50323,7 @@ def _agent_tool_table() -> dict:
             'EXISTING real photo, wallpaper or ideas from Pinterest (that is find_pictures). Write the prompt in English even if the user wrote Persian. '
             'size: portrait for phone wallpapers / stories / full-body people, landscape for scenery / banners, otherwise square. '
             'It sends the picture itself and ends the job.')
-    if _cf_img_ready():
+    if _img_ready():
         t["edit_image"] = (_agent_t_edit_image, True,
             '{"prompt": "<English draft of ONLY the change(s) the user asked for, e.g. \"change the dress to red; replace the background with a beach\"; do not describe the rest of the picture and do not add changes. '
             'Refer to pictures by index: image 0 = the first (normally the replied-to one), image 1 = the next. A dedicated prompt writer looks at the pictures and the exact user message and finalizes the instruction>", '
@@ -51415,14 +50332,6 @@ def _agent_tool_table() -> dict:
             'change colours / clothes / hair / background / weather / time of day, add or remove an object or person, make it cartoon / anime / painting / '
             'black-and-white / older / younger / smiling, fix or restyle it, merge two pictures (\"عکس اول رو بذار تو محیط عکس دوم\"), \"فلان کارش کن\", '
             '\"اینو ... کن\", \"ادیتش کن\". Works with up to 4 pictures. If the user only asks what is in the picture, that is answer, not edit_image. '
-            'It sends the picture itself and ends the job.')
-    if _flow_service_enabled():
-        t["flow_image"] = (_agent_t_flow_image, True,
-            '{"prompt": "<English draft of EXACTLY what the user asked to see — subject plus only the details, style and text they mentioned>", '
-            '"size": "square|portrait|landscape"}  CREATE or EDIT a picture with the Google Flow image model (highest quality) and SEND it. '
-            'Automatically edits (uses /edit) when a picture is attached or replied to, otherwise generates (/generate). '
-            'Use it for the same situations as make_image / edit_image whenever it is available: creating, drawing, designing, and every '
-            'kind of picture change (colours, clothes, background, style, ...). Write the prompt in English even if the user wrote Persian. '
             'It sends the picture itself and ends the job.')
     if IMG_AI_ENABLED:
         t["look_at_image"] = (_agent_t_look_at_image, True,
@@ -52484,7 +51393,7 @@ def handle_group_ai(msg: types.Message):
                 _pk = (msg.chat.id, wait_msg.message_id) if wait_msg else None
                 with _IMG_PROGRESS_LOCK:
                     _pt0 = _IMG_PROGRESS_ACTIVE.get(_pk) if _pk else None
-                if _pt0 is not None and not _job_done.is_set():      # AI Horde تایم‌اوت ندارد؛ تا وقتی عکس در حال ساخت است پیام آزاد نمی‌شود
+                if _pt0 is not None and not _job_done.is_set():      # تا وقتی عکس در حال ساخت است پیام آزاد نمی‌شود
                     _wd2 = threading.Timer(15, _watchdog)
                     _wd2.daemon = True
                     _wd2.start()
