@@ -27045,6 +27045,8 @@ FLOW_EDIT_TIMEOUT = _flow_env_num("FLOW_EDIT_TIMEOUT", 300.0)
 # سقف درخواست‌های هم‌زمان به سرویس (جلوگیری از پر شدن thread poolِ ربات)
 FLOW_MAX_CONCURRENT = max(1, int(_flow_env_num("FLOW_MAX_CONCURRENT", 3, int)))
 FLOW_QUEUE_WAIT_S = _flow_env_num("FLOW_QUEUE_WAIT_S", 90.0)
+FLOW_504_RETRIES = int(_flow_env_num("FLOW_504_RETRIES", 5))        # ۵۰۴ پروکسی (Cloudflare) روی /generate: همان پرامپت دوباره
+FLOW_504_RETRY_DELAY_S = _flow_env_num("FLOW_504_RETRY_DELAY_S", 8.0)
 # سقف حجم عکس دانلودی
 FLOW_IMG_MAX_BYTES = int(_flow_env_num("FLOW_IMG_MAX_BYTES", 20 * 1024 * 1024, int))
 _FLOW_SEM = threading.BoundedSemaphore(FLOW_MAX_CONCURRENT)
@@ -27186,6 +27188,20 @@ def _flow_post(path: str, payload: dict, timeout: float, accept_status_ok: bool 
                     time.sleep(3)
                     continue
                 raise
+        # ۵۰۴/۵۲۴ از پروکسی وسطِ راه: سرویس ممکن است هنوز مشغول ساخت باشد یا ساخته باشد.
+        # همان پرامپت را دوباره می‌فرستیم؛ سرویس نتیجهٔ در جریان/کش‌شده را برمی‌گرداند (تولید تکراری نمی‌شود).
+        _n504 = 0
+        while (r is not None and path == "/generate" and r.status_code in (504, 524)
+               and _n504 < FLOW_504_RETRIES):
+            _n504 += 1
+            logger.warning(f"[FLOW-SVC] HTTP {r.status_code} روی /generate — تلاش مجدد {_n504}/{FLOW_504_RETRIES}")
+            time.sleep(FLOW_504_RETRY_DELAY_S)
+            r = requests.post(
+                f"{base}{path}",
+                json=payload,
+                timeout=(10, timeout),
+                headers=_flow_service_headers(),
+            )
         try:
             d = r.json() if (r.content or b"")[:1] in (b"{", b"[") else {}
         except ValueError:
@@ -27212,14 +27228,84 @@ def _flow_post(path: str, payload: dict, timeout: float, accept_status_ok: bool 
         _FLOW_SEM.release()
 
 
+def _flow_generate_polled(payload: dict, timeout: float):
+    """شروع job روی /generate_async و polling هر ۲ثانیه (بدون وابستگی به حد زمانیِ پروکسی).
+    None = سرویس قدیمی است (endpoint ندارد) → caller به /generate قدیمی برمی‌گردد."""
+    base, err = _flow_ready()
+    if not base:
+        return {"ok": False, "kind": "config", "detail": err}
+    if not _FLOW_SEM.acquire(timeout=FLOW_QUEUE_WAIT_S):
+        return {"ok": False, "kind": "busy", "detail": "Flow queue is full"}
+    try:
+        hdr = _flow_service_headers()
+        r = None
+        for attempt in (1, 2):
+            try:
+                r = requests.post(f"{base}/generate_async", json=payload, timeout=(10, 40), headers=hdr)
+                break
+            except Exception as e:
+                if attempt == 1 and _flow_is_connect_failure(e):
+                    time.sleep(3)
+                    continue
+                return {"ok": False, "kind": "unavailable" if _flow_is_connect_failure(e) else "error",
+                        "detail": _fs_safe_err(e)}
+        if r.status_code in (404, 405):
+            return None
+        try:
+            d = r.json() if (r.content or b"")[:1] == b"{" else {}
+        except ValueError:
+            d = {}
+        job_id = d.get("job_id") if isinstance(d, dict) else None
+        if r.status_code != 200 or not job_id:
+            detail = str((d or {}).get("detail") or "")[:300] or f"HTTP {r.status_code} (start)"
+            return {"ok": False, "kind": _flow_classify(r.status_code, detail), "detail": detail,
+                    "status": r.status_code}
+        deadline = time.monotonic() + timeout
+        fails = 0
+        while time.monotonic() < deadline:
+            time.sleep(2.0)
+            try:
+                g = requests.get(f"{base}/generate_async/{job_id}", timeout=(10, 25), headers=hdr)
+            except Exception as e:
+                fails += 1
+                if fails >= 8:
+                    return {"ok": False, "kind": "unavailable", "detail": _fs_safe_err(e)}
+                continue
+            if g.status_code == 404:
+                return {"ok": False, "kind": "unavailable", "detail": "job lost (service restarted)"}
+            if g.status_code >= 500:     # ۵۰۲/۵۰۳/۵۰۴ گذرا از پروکسی
+                fails += 1
+                if fails >= 8:
+                    return {"ok": False, "kind": _flow_classify(g.status_code), "detail": f"HTTP {g.status_code} (poll)"}
+                continue
+            fails = 0
+            try:
+                gd = g.json()
+            except ValueError:
+                continue
+            st = gd.get("status") if isinstance(gd, dict) else None
+            if st == "pending":
+                continue
+            if st == "success" and gd.get("image_url"):
+                return {"ok": True, "image_url": gd.get("image_url"), "data": gd}
+            if st == "error":
+                http = int(gd.get("http_status") or 500)
+                detail = str(gd.get("detail") or "")[:300]
+                return {"ok": False, "kind": _flow_classify(http, detail), "detail": detail, "status": http}
+            return {"ok": False, "kind": "error", "detail": f"unexpected poll reply: {str(gd)[:200]}"}
+        return {"ok": False, "kind": "timeout", "detail": f"timeout after {int(timeout)}s"}
+    finally:
+        _FLOW_SEM.release()
+
+
 def flow_service_generate(prompt: str, aspect_ratio: int = 1, timeout: float = None) -> dict:
-    """POST /generate → {"ok": True, "image_url": ...} یا {"ok": False, "kind", "detail"}"""
-    return _flow_post(
-        "/generate",
-        {"prompt": prompt, "aspect_ratio": int(aspect_ratio)},
-        timeout or FLOW_GEN_TIMEOUT,
-        accept_status_ok=True,
-    )
+    """ساخت عکس → {"ok": True, "image_url": ...} یا {"ok": False, "kind", "detail"}.
+    اول مسیر async/polling؛ اگر سرویس قدیمی بود، /generate معمولی."""
+    payload = {"prompt": prompt, "aspect_ratio": int(aspect_ratio)}
+    res = _flow_generate_polled(payload, timeout or FLOW_GEN_TIMEOUT)
+    if res is not None:
+        return res
+    return _flow_post("/generate", payload, timeout or FLOW_GEN_TIMEOUT, accept_status_ok=True)
 
 
 def flow_service_edit(prompt: str, image_b64: str, mime: str = "image/jpeg",
@@ -27348,6 +27434,21 @@ def _flow_fetch_screenshot() -> tuple:
         return None, _fs_safe_err(e)
 
 
+def _flow_info_text() -> str:
+    """GET /debug/info → متن HTML کوتاه (url/عنوان/DOM/خطاهای JS صفحه) برای ادمین؛ خطا → ''."""
+    base, _err = _flow_ready()
+    if not base:
+        return ""
+    try:
+        r = requests.get(f"{base}/debug/info", timeout=30, headers=_flow_service_headers())
+        if r.status_code != 200:
+            return ""
+        txt = json.dumps(r.json(), ensure_ascii=False, indent=1)
+        return "🔬 <b>وضعیت صفحهٔ Flow</b>\n<pre>" + html.escape(txt[:3300]) + "</pre>"
+    except Exception:
+        return ""
+
+
 def _flow_admin_screenshot(caption: str) -> None:
     """بعد از شکست: عکس لحظه‌ای صفحهٔ Flow را به پیوی ادمین می‌فرستد (ترد جدا، بی‌خطا)."""
     if not _flow_admin_log_on():
@@ -27363,6 +27464,9 @@ def _flow_admin_screenshot(caption: str) -> None:
             bio = _io.BytesIO(data)
             bio.name = "flow.jpg"
             bot.send_photo(ADMIN_ID, bio, caption=caption[:900])
+            _info = _flow_info_text()
+            if _info:
+                bot.send_message(ADMIN_ID, _info, parse_mode="HTML")
         except Exception as e:
             logger.warning(f"[FLOW-LOG] ارسال اسکرین‌شات ناموفق: {_fs_safe_err(e)}")
     threading.Thread(target=_go, daemon=True, name="flow-admin-shot").start()
@@ -51740,6 +51844,9 @@ def handle_admin_cb(call: types.CallbackQuery):
         _bio = _io.BytesIO(_img)
         _bio.name = "flow.jpg"
         bot.send_photo(call.message.chat.id, _bio, caption="📸 نمای لحظه‌ای صفحهٔ Flow")
+        _info = _flow_info_text()
+        if _info:
+            bot.send_message(call.message.chat.id, _info, parse_mode="HTML")
         bot.answer_callback_query(call.id, "📸 ارسال شد")
 
     elif data == "adm:flow:toggle_log":
