@@ -27141,7 +27141,7 @@ def _flow_is_connect_failure(e: Exception) -> bool:
     )
 
 
-def flow_service_health(timeout: float = 8.0) -> dict:
+def flow_service_health(timeout: float = 15.0) -> dict:
     """GET /health → dict سرویس؛ خطا → {"ok": False, "detail": ...}"""
     base, err = _flow_ready()
     if not base:
@@ -27292,6 +27292,74 @@ def flow_service_download_image(url: str, timeout: float = 60.0) -> tuple:
     return b"", ""
 
 
+# ------------------------------------------------------------------
+# ⏰ کیپ‌الایو سرویس Flow
+#   سرویس رایگان Render بعد از ~۱۵ دقیقه بدون ترافیک ورودی می‌خوابد (پروسه و Chromium می‌میرد،
+#   کوکی‌های چرخیده از دست می‌رود و بیدارشدنش ۳۰ تا ۹۰ ثانیه طول می‌کشد). ربات که همیشه روشن است
+#   هر FLOW_KEEPALIVE_SEC ثانیه (پیش‌فرض ۳۰۰ = ۵ دقیقه) یک GET /health می‌زند تا نخوابد.
+#   FLOW_KEEPALIVE_SEC=0 → خاموش. فقط برای آدرس‌های عمومی (نه localhost/شبکهٔ خصوصی).
+# ------------------------------------------------------------------
+FLOW_KEEPALIVE_SEC = _flow_env_num("FLOW_KEEPALIVE_SEC", 300.0)
+_FLOW_KA = {"ts": 0.0, "ok": None, "status": "", "usable": "?", "total": "?", "detail": ""}
+
+
+def _flow_keepalive_once() -> bool:
+    """یک پینگ؛ True = سرویس جواب داد. نتیجه در _FLOW_KA ذخیره می‌شود."""
+    from urllib.parse import urlsplit
+    base, _err = _flow_ready()
+    if not base:
+        return True                                   # آدرس ثبت نشده؛ کاری نداریم
+    try:
+        if _flow_host_is_private(urlsplit(base).hostname or ""):
+            return True                               # لوکال خوابش نمی‌برد
+    except ValueError:
+        return True
+    t0 = time.time()
+    try:
+        # connect کوتاه، read بلند: Render موقع بیدارشدن اتصال را نگه می‌دارد و بعد جواب می‌دهد
+        r = requests.get(f"{base}/health", timeout=(10, 120), headers=_flow_service_headers())
+        wall = time.time() - t0
+        if r.status_code != 200:
+            raise RuntimeError(f"HTTP {r.status_code}")
+        try:
+            d = r.json() if (r.content or b"")[:1] == b"{" else {}
+        except ValueError:
+            d = {}
+        prev_ok, prev_status = _FLOW_KA["ok"], _FLOW_KA["status"]
+        _FLOW_KA.update(ts=time.time(), ok=True, status=str(d.get("status", "?")),
+                        usable=d.get("accounts_usable", "?"), total=d.get("accounts_total", "?"), detail="")
+        if prev_ok is not True or prev_status != _FLOW_KA["status"] or wall > 10:
+            logger.info(f"[FLOW-KA] سرویس Flow جواب داد ({wall:.1f}s) status={_FLOW_KA['status']} "
+                        f"اکانت فعال={_FLOW_KA['usable']}/{_FLOW_KA['total']}")
+        return True
+    except Exception as e:
+        was_ok = _FLOW_KA["ok"]
+        _FLOW_KA.update(ok=False, detail=_fs_safe_err(e))
+        if was_ok is not False:                       # فقط اولین شکست را لاگ کن، نه هر دقیقه
+            logger.warning(f"[FLOW-KA] سرویس Flow جواب نداد ({time.time() - t0:.0f}s): {_fs_safe_err(e)}")
+        return False
+
+
+def _flow_keepalive_loop() -> None:
+    interval = max(60.0, FLOW_KEEPALIVE_SEC)
+    time.sleep(20)                                    # بعد از بالا آمدن کامل ربات
+    while True:
+        try:
+            ok = _flow_keepalive_once()
+        except Exception as e:                        # حلقه هرگز نباید بمیرد
+            ok = False
+            logger.warning(f"[FLOW-KA] خطای غیرمنتظره: {_fs_safe_err(e)}")
+        time.sleep(interval if ok else min(60.0, interval))   # شکست → سریع‌تر دوباره امتحان کن
+
+
+def start_flow_keepalive() -> None:
+    if FLOW_KEEPALIVE_SEC <= 0:
+        logger.info("[FLOW-KA] کیپ‌الایو خاموش است (FLOW_KEEPALIVE_SEC=0)")
+        return
+    threading.Thread(target=_flow_keepalive_loop, name="flow-keepalive", daemon=True).start()
+    logger.info(f"[FLOW-KA] کیپ‌الایو سرویس Flow هر {max(60.0, FLOW_KEEPALIVE_SEC):.0f} ثانیه روشن شد")
+
+
 def flow_service_status_text() -> str:
     """خطوط وضعیت سرویس برای پنل (فارسی) — بدون تلاش اضافه اگر URL نبود."""
     u = _flow_service_url()
@@ -27299,7 +27367,11 @@ def flow_service_status_text() -> str:
         return "🖥 سرویس Flow: <i>تنظیم نشده</i> (دکمهٔ «🖥 سرویس Flow»)"
     h = flow_service_health()
     if not h.get("ok"):
-        return f"🖥 سرویس Flow: <code>{html.escape(u)}</code> — ❌ {html.escape(str(h.get('detail'))[:120])}"
+        extra = ""
+        if _FLOW_KA["ok"] and time.time() - _FLOW_KA["ts"] < 1200:
+            extra = f" (آخرین پینگ موفق {int((time.time() - _FLOW_KA['ts']) // 60)} دقیقه پیش — احتمالاً در حال بیدار شدن؛ چند ثانیه بعد دوباره بزن)"
+        return (f"🖥 سرویس Flow: <code>{html.escape(u)}</code> — ❌ {html.escape(str(h.get('detail'))[:120])}"
+                + html.escape(extra))
     d = h.get("data") or {}
     total = d.get("accounts_total", "?")
     usable = d.get("accounts_usable", "?")
@@ -27312,9 +27384,11 @@ def flow_service_status_text() -> str:
 def build_flow_panel_text() -> str:
     svc_line = flow_service_status_text()
     if not _HAS_FLOW:
-        return ("⚠️ ماژول <code>flow_service.py</code> بارگذاری نشده.\n"
-                "مطمئن شو فایل کنار <code>bot.py</code> هست و ربات را ری‌استارت کن.\n\n"
-                + svc_line)
+        return ("🎬 <b>گوگل فلو</b>\n\n"
+                + svc_line + "\n\n"
+                "ℹ️ ماژول قدیمیِ <code>flow_service.py</code> (تستِ مستقیمِ کوکی/ویدیو) کنار ربات نیست. "
+                "این فقط دکمه‌های «تست کوکی» را غیرفعال می‌کند؛ "
+                "<b>ساخت و ادیت عکس</b> فقط به «🖥 سرویس Flow» (همان main.py) نیاز دارد و از این ماژول استفاده نمی‌کند.")
     ck = _flow_cookies_raw()
     n = 0
     if ck:
@@ -53882,6 +53956,7 @@ if __name__ == "__main__":
                 pass
             prev = cur
     threading.Thread(target=_cpu_throttle_monitor, name="cpu-throttle-mon", daemon=True).start()
+    start_flow_keepalive()   # پینگ دوره‌ای سرویس Flow روی Render تا نخوابد
 
     _poll_t0 = time.time()
     try:
