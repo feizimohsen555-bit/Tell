@@ -27299,6 +27299,35 @@ def flow_service_download_image(url: str, timeout: float = 60.0) -> tuple:
 #   هر FLOW_KEEPALIVE_SEC ثانیه (پیش‌فرض ۳۰۰ = ۵ دقیقه) یک GET /health می‌زند تا نخوابد.
 #   FLOW_KEEPALIVE_SEC=0 → خاموش. فقط برای آدرس‌های عمومی (نه localhost/شبکهٔ خصوصی).
 # ------------------------------------------------------------------
+# ------------------------------------------------------------------
+# 📣 لاگ زندهٔ Flow فقط برای ادمین (پیوی تلگرام)
+#   هر ساخت/ادیت عکس: شروع، نتیجه (ok/kind/detail)، زمان کل و وضعیت دانلود را برای ADMIN_ID می‌فرستد؛
+#   همچنین قطع/وصل‌شدن سرویس. فقط به ادمین می‌رود، به کاربران و گروه‌ها هرگز.
+#   روشن/خاموش از پنل «🎬 گوگل فلو ← 📣 لاگ در پیوی» (یا env FLOW_ADMIN_LOG=0).
+# ------------------------------------------------------------------
+FLOW_ADMIN_LOG_KEY = "flow_admin_log"
+
+
+def _flow_admin_log_on() -> bool:
+    v = (get_setting(FLOW_ADMIN_LOG_KEY, "") or "").strip()
+    if not v:
+        v = os.environ.get("FLOW_ADMIN_LOG", "1")
+    return v.strip().lower() not in ("0", "false", "off", "no")
+
+
+def _flow_admin_log(text: str) -> None:
+    """ارسال یک خط لاگ به پیوی ادمین؛ در ترد جدا، هیچ‌وقت خطا نمی‌دهد و ساخت عکس را کند نمی‌کند."""
+    if not _flow_admin_log_on():
+        return
+
+    def _send():
+        try:
+            bot.send_message(ADMIN_ID, text[:3900], parse_mode="HTML", disable_web_page_preview=True)
+        except Exception as e:
+            logger.warning(f"[FLOW-LOG] ارسال لاگ به ادمین ناموفق: {_fs_safe_err(e)}")
+    threading.Thread(target=_send, daemon=True, name="flow-admin-log").start()
+
+
 FLOW_KEEPALIVE_SEC = _flow_env_num("FLOW_KEEPALIVE_SEC", 300.0)
 _FLOW_KA = {"ts": 0.0, "ok": None, "status": "", "usable": "?", "total": "?", "detail": ""}
 
@@ -27331,12 +27360,18 @@ def _flow_keepalive_once() -> bool:
         if prev_ok is not True or prev_status != _FLOW_KA["status"] or wall > 10:
             logger.info(f"[FLOW-KA] سرویس Flow جواب داد ({wall:.1f}s) status={_FLOW_KA['status']} "
                         f"اکانت فعال={_FLOW_KA['usable']}/{_FLOW_KA['total']}")
+            if prev_ok is False or (prev_ok is True and prev_status != _FLOW_KA["status"]):
+                _flow_admin_log(f"🖥 <b>Flow</b>: سرویس جواب داد ({wall:.0f}s) — "
+                                f"<b>{html.escape(_FLOW_KA['status'])}</b> "
+                                f"({_FLOW_KA['usable']}/{_FLOW_KA['total']} اکانت فعال)")
         return True
     except Exception as e:
         was_ok = _FLOW_KA["ok"]
         _FLOW_KA.update(ok=False, detail=_fs_safe_err(e))
         if was_ok is not False:                       # فقط اولین شکست را لاگ کن، نه هر دقیقه
             logger.warning(f"[FLOW-KA] سرویس Flow جواب نداد ({time.time() - t0:.0f}s): {_fs_safe_err(e)}")
+            _flow_admin_log(f"🖥 <b>Flow</b>: ❌ سرویس جواب نداد ({time.time() - t0:.0f}s)\n"
+                            f"<code>{html.escape(_fs_safe_err(e)[:300])}</code>")
         return False
 
 
@@ -27428,6 +27463,8 @@ def flow_admin_menu() -> InlineKeyboardMarkup:
     kb.add(btn("🍪 گذاشتن/به‌روزرسانی کوکی", callback_data="adm:flow:set_cookie", style="primary"))
     kb.add(btn("🔎 تست کوکی (وضعیت)", callback_data="adm:flow:test", style="primary"))
     kb.add(btn("🩺 تست سرویس Flow", callback_data="adm:flow:test_service", style="primary"))
+    kb.add(btn(f"📣 لاگ در پیوی: {'روشن ✅' if _flow_admin_log_on() else 'خاموش ⛔'}",
+               callback_data="adm:flow:toggle_log", style="primary"))
     kb.add(btn("🔗 تنظیم اندپوینت", callback_data="adm:flow:set_endpoint", style="primary"))
     kb.add(btn("🗑 پاک کردن کوکی", callback_data="adm:flow:clear", style="danger"))
     kb.add(btn("◄ برگشت", callback_data="adm:main", style="danger"))
@@ -28972,6 +29009,8 @@ def flow_generate_image(prompt: str, size=None, refs=None, progress=None):
     if progress is not None:
         progress.begin_model("Google Flow", 1, tau=(45.0 if refs else 30.0))
     _t0 = time.time()
+    _mode = "ادیت" if refs else "ساخت"
+    _flow_admin_log(f"🎨 <b>Flow ← {_mode}</b> شروع شد\n<code>{html.escape(prompt[:250])}</code>")
     try:
         if refs:
             res = flow_service_edit(prompt, refs[0]["b64"], mime=str(refs[0].get("mime") or "image/jpeg"),
@@ -28980,6 +29019,8 @@ def flow_generate_image(prompt: str, size=None, refs=None, progress=None):
             res = flow_service_generate(prompt, aspect_ratio=_FLOW_ASPECT_BY_KEY.get(size, 1))
     except Exception as e:
         logger.warning(f"[FLOW-IMG] خطا: {_err_cause(e)}")
+        _flow_admin_log(f"🎨 <b>Flow ← {_mode}</b> ❌ خطای داخلی ربات ({time.time() - _t0:.0f}s)\n"
+                        f"<code>{html.escape(_fs_safe_err(e)[:400])}</code>")
         return None, None, "fail"
     logger.info(f"[FLOW-IMG] {'edit' if refs else 'generate'} ok={res.get('ok')} wall={time.time() - _t0:.1f}s")
     if _cancel_ev is not None and _cancel_ev.is_set():
@@ -28987,15 +29028,20 @@ def flow_generate_image(prompt: str, size=None, refs=None, progress=None):
     if not res.get("ok"):
         kind = str(res.get("kind") or "error")
         logger.warning(f"[FLOW-IMG] failed [{kind}]: {str(res.get('detail'))[:300]}")
+        _flow_admin_log(f"🎨 <b>Flow ← {_mode}</b> ❌ ناموفق [{html.escape(kind)}] "
+                        f"({time.time() - _t0:.0f}s)\n<code>{html.escape(str(res.get('detail'))[:600])}</code>")
         return None, None, {
             "config": "nokey", "quota": "quota", "busy": "busy", "timeout": "timeout",
             "bad_request": "blocked", "too_large": "toolarge",
         }.get(kind, "fail")
     data, mime = flow_service_download_image(res.get("image_url"))
     if not data:
+        _flow_admin_log(f"🎨 <b>Flow ← {_mode}</b> ❌ سرویس جواب داد ولی دانلود عکس ناموفق بود "
+                        f"({time.time() - _t0:.0f}s)\n<code>{html.escape(str(res.get('image_url'))[:200])}</code>")
         return None, None, "fail"
     if _cancel_ev is not None and _cancel_ev.is_set():
         return None, None, "cancelled"
+    _flow_admin_log(f"🎨 <b>Flow ← {_mode}</b> ✅ تحویل شد — {len(data) // 1024}KB، {time.time() - _t0:.0f}s")
     return data, (mime or "image/jpeg"), "google-flow"
 
 
@@ -51640,6 +51686,17 @@ def handle_admin_cb(call: types.CallbackQuery):
             call.message.chat.id, call.message.message_id,
             reply_markup=flow_admin_menu(), parse_mode="HTML",
         )
+
+    elif data == "adm:flow:toggle_log":
+        clear_admin_state()
+        _new = "0" if _flow_admin_log_on() else "1"
+        set_setting(FLOW_ADMIN_LOG_KEY, _new)
+        bot.edit_message_text(
+            build_flow_panel_text(),
+            call.message.chat.id, call.message.message_id,
+            reply_markup=flow_admin_menu(), parse_mode="HTML",
+        )
+        bot.answer_callback_query(call.id, "📣 لاگ Flow در پیوی روشن شد" if _new == "1" else "📣 لاگ Flow در پیوی خاموش شد")
 
     elif data == "adm:flow:set_cookie":
         set_admin_state("flow_cookies", {"mid": call.message.message_id})
