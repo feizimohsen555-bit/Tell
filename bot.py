@@ -51739,6 +51739,12 @@ def handle_admin_cb(call: types.CallbackQuery):
             reason = a.get("disabled_reason") or ""
             lines.append(f"{icon} {a.get('id')}: {a.get('total_images', 0)} عکس"
                          + (f" ({reason})" if reason else ""))
+            if not (a.get("enabled") and a.get("page_ready")):
+                _le = str(a.get("last_error") or "").strip()
+                if _le:
+                    lines.append(f"   ↳ علت: {_le[:220]}")
+                if a.get("disabled_for_s"):
+                    lines.append(f"   ↳ تلاش مجدد خودکار تا ~{int(a['disabled_for_s'])} ثانیه دیگر")
         try:
             bot.edit_message_text(
                 "🩺 <b>وضعیت سرویس Flow</b>\n\n" + html.escape("\n".join(lines)),
