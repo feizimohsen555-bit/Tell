@@ -8,14 +8,12 @@ weather_service.py — ماژول آب‌وهوای فوق‌دقیق به سب�
 from __future__ import annotations
 
 import html
-import io
 import logging
 import os
 import re
 import threading
-import time
 from concurrent.futures import ThreadPoolExecutor
-from datetime import date as _date, datetime
+from datetime import date as _date
 
 import requests
 from requests.adapters import HTTPAdapter
@@ -508,7 +506,7 @@ _CARD_DEFAULT = (
 
 TEXT_DEFAULTS = {
     "weather_card": {
-        "label": "آب‌وهوا — کارت اصلی /هوا",
+        "label": "آب‌وهوا — کارت اصلی",
         "vars": _CARD_VARS_HELP,
         "empty": "default",
         "default": _CARD_DEFAULT,
@@ -524,30 +522,6 @@ TEXT_DEFAULTS = {
         "vars": "بدون متغیر — HTML تلگرام مجاز است — خالی = متن پیش‌فرض",
         "empty": "default",
         "default": "📅 <b>پیش‌بینی روزهای آینده:</b>",
-    },
-    "weather_not_found": {
-        "label": "آب‌وهوا — شهر پیدا نشد",
-        "vars": "{city} نام واردشده — خالی = متن پیش‌فرض",
-        "empty": "default",
-        "default": "❌ اطلاعات آب‌وهوا برای «{city}» پیدا نشد.",
-    },
-    "weather_no_city": {
-        "label": "آب‌وهوا — کاربر هنوز شهری ثبت نکرده",
-        "vars": "بدون متغیر — HTML تلگرام مجاز است — خالی = متن پیش‌فرض",
-        "empty": "default",
-        "default": "📍 هنوز شهری برات ثبت نشده. نام شهرت رو بعد از دستور بنویس:\nمثال: <code>/هوا شیراز</code>",
-    },
-    "weather_fetch_error": {
-        "label": "آب‌وهوا — خطا در دریافت اطلاعات",
-        "vars": "بدون متغیر — خالی = متن پیش‌فرض",
-        "empty": "default",
-        "default": "⚠️ خطایی در ارتباط با ایستگاه هواشناسی رخ داد. کمی بعد تلاش کن.",
-    },
-    "weather_change_hint": {
-        "label": "آب‌وهوا — راهنمای تغییر شهر (/هوا تغییر)",
-        "vars": "بدون متغیر — خالی = متن پیش‌فرض",
-        "empty": "default",
-        "default": "📍 شهرت رو از بخش «تنظیم پرامپت شخصی» در پیوی مشخص کن.",
     },
 }
 
@@ -683,245 +657,111 @@ def format_weather_for_ai(data: dict) -> str:
 
 
 # ------------------------------------------------------------------
-# کارت گیف متحرک (به سبک Apple Weather) — ماژول weather_gif.py
-#   WEATHER_GIF=0               → خاموش (فقط متن)
-#   WEATHER_MP4_RES=2           → وضوح MP4 (۲ ⇒ ۹۶۰×۱۷۹۲). نیاز به ffmpeg؛ نبود ffmpeg ⇒ خودکار GIF
-#   WEATHER_GIF_RES=1.5         → وضوح GIF فالبک
-#   WEATHER_MP4_CRF=17          → کیفیت MP4 (کمتر = بهتر/سنگین‌تر)
-#   WEATHER_GIF_CAPTION_TEXT    → کپشن زیر گیف (پیش‌فرض @nokhudbot؛ خالی = بدون کپشن)
-# اگر ساخت یا ارسال شکست بخورد: اول MP4 → بعد GIF → در نهایت کارت متنی.
+# رابط‌هایی که bot.py صدا می‌زند
 # ------------------------------------------------------------------
-_GIF_ON = (os.environ.get("WEATHER_GIF", "1") or "1").strip().lower() not in ("0", "false", "no", "off")
-_CAPTION_TEXT = os.environ.get("WEATHER_GIF_CAPTION_TEXT", "@nokhudbot").strip()
-try:
-    import weather_gif as _wgif
-except Exception as _gif_imp_err:                      # Pillow نبود / فایل کنار ماژول نیست
-    _wgif = None
-    logger.warning("[WEATHER] weather_gif بارگذاری نشد (گیف خاموش): %s", _gif_imp_err)
-
-_gif_cache: TTLCache = TTLCache(maxsize=24, ttl=max(_CACHE_SEC * 3, 900))   # کلید به دادهٔ لحظه‌ای بسته است؛ TTL بلندتر امن است و پیش‌گرم‌کردن را پایدار می‌کند
-_gif_lock = threading.Lock()
-_gif_sem = threading.BoundedSemaphore(2)               # هم‌زمان حداکثر ۲ رندر (CPU)
-
-
-def _gif_key(data: dict, kind: str = "mp4"):
-    return (kind, str(data.get("city")), str(data.get("observed")), str(data.get("temp")), str(data.get("code")))
-
-
-def render_weather_media_cached(data: dict, kind: str = "mp4"):
-    """→ (bytes, ext, w, h) | None. kind = "mp4" | "gif". نتیجه چند دقیقه کش می‌شود (شکست کش نمی‌شود)."""
-    if not (_GIF_ON and _wgif and data):
-        return None
-    key = _gif_key(data, kind)
-    with _gif_lock:
-        hit = _gif_cache.get(key)
-    if hit:
-        return hit
-    try:
-        with _gif_sem:
-            with _gif_lock:
-                hit = _gif_cache.get(key)
-            if hit:
-                return hit
-            t0 = time.time()
-            media = _wgif.render_weather_media(data, kind, day_label=lambda i, iso: _day_label(i, iso)[0])
-            if media:
-                logger.info("[WEATHER] %s %s: %.1fKB %dx%d در %.1fs", kind, data.get("city"),
-                            len(media[0]) / 1024, media[2], media[3], time.time() - t0)
-    except Exception as e:
-        logger.warning("[WEATHER] ساخت %s ناموفق: %s: %s", kind, type(e).__name__, e)
-        return None
-    if not media:
-        return None
-    with _gif_lock:
-        _gif_cache[key] = media
-    return media
-
-
-def render_weather_gif_bytes(data: dict) -> bytes | None:
-    """سازگاری با کد قدیمی: بایت‌های GIF. خطا → None."""
-    m = render_weather_media_cached(data, "gif")
-    return m[0] if m else None
-
-
-def send_weather_gif(bot, message, data: dict, reply_markup=None):
-    """کارت متحرک آب‌وهوا را (ریپلای روی message) می‌فرستد؛ اول MP4 کیفیت بالا، اگر نشد GIF.
-    موفق → پیام ارسال‌شده؛ شکست → None (فراخوان متن می‌فرستد). کپشن همیشه WEATHER_GIF_CAPTION_TEXT است."""
-    if not (_GIF_ON and _wgif and data):
-        return None
-    chat_id = message.chat.id
-    try:
-        bot.send_chat_action(chat_id, "upload_video")
-    except Exception:
-        pass
-    cap = _CAPTION_TEXT or None
-    try:                                                    # telebot جدید: reply_parameters ؛ قدیمی: reply_to_message_id
-        from telebot import types as _tt
-        reply_kw = {"reply_parameters": _tt.ReplyParameters(message_id=message.message_id)}
-    except Exception:
-        reply_kw = {"reply_to_message_id": message.message_id}
-    duration = round(_wgif.N_FRAMES * _wgif.FRAME_MS / 1000)
-    for kind in ("mp4", "gif"):
-        media = render_weather_media_cached(data, kind)
-        if not media:
-            continue
-        blob, ext, w, h = media
-        kw = dict(caption=cap, width=w, height=h, duration=duration, reply_markup=reply_markup)
-        _t_up = time.time()
-        for attempt in range(2):
-            f = io.BytesIO(blob)
-            f.name = f"weather.{ext}"
-            try:
-                try:
-                    res = bot.send_animation(chat_id, f, **reply_kw, **kw)
-                except TypeError:                           # این نسخهٔ telebot reply_parameters را نمی‌شناسد
-                    f.seek(0)
-                    res = bot.send_animation(chat_id, f, reply_to_message_id=message.message_id, **kw)
-                logger.info("[WEATHER] آپلود %s: %.1fs", ext, time.time() - _t_up)
-                return res
-            except Exception as e:
-                logger.warning("[WEATHER] ارسال %s ناموفق (تلاش %d): %s: %s", ext, attempt + 1, type(e).__name__, e)
-                time.sleep(0.6)
+def resolve_location(name: str):
+    """(نام نمایشی، lat، lon) یا None — اول لیست شهرهای ایران، بعد ژئوکد Open-Meteo.
+    bot.py برای ذخیرهٔ شهر کاربر (پروفایل شخصی) و «/هوا <شهر>» در پیوی از این استفاده می‌کند."""
+    city = resolve_city(name or "")
+    if city:
+        lat, lon = IRAN_CITIES[city]
+        return city, float(lat), float(lon)
+    geo = _geocode(name or "")
+    if geo:
+        lat, lon, lbl = geo
+        return lbl, float(lat), float(lon)
     return None
 
 
-# ------------------------------------------------------------------
-# پیش‌گرم‌کردن کش: کارت شهرهای پرتقاضا از قبل ساخته می‌شود تا /هوا فوری جواب بدهد
-#   WEATHER_PREWARM_CITIES="تهران,مشهد"  (خالی/off = خاموش)
-# ------------------------------------------------------------------
-_prewarm_started = False
+_WX_CMDS = ("هوا", "weather", "hava")
+_FUTURE_WORDS = ("فردا", "هفته", "پیش بینی", "پیش‌بینی", "روزهای آینده", "forecast")
 
 
-def _prewarm_loop(cities):
-    time.sleep(8)                                          # بگذار استارت‌آپ ربات تمام شود
-    while True:
-        for c in cities:
+def register_weather_handlers(bot, spam_check=None, get_location=None):
+    """دستور «/هوا [شهر]» (و /weather ، /hava) در گروه‌ها. پیوی را خودِ bot.py جدا ثبت می‌کند.
+    بدون اسم شهر، شهرِ ذخیره‌شدهٔ کاربر (get_location(uid) → {"city","lat","lon"}) استفاده می‌شود.
+    «/هوا تهران فردا» یا «... هفته» = کارت پیش‌بینی روزهای آینده."""
+    _uname = {"v": None}
+
+    def _bot_username():
+        if _uname["v"] is None:
             try:
-                t0 = time.time()
-                d = fetch_weather(c)
-                if d:
-                    render_weather_media_cached(d, "mp4")
-                    logger.info("[WEATHER] پیش‌گرم %s آماده شد (%.1fs)", c, time.time() - t0)
-            except Exception as e:
-                logger.warning("[WEATHER] پیش‌گرم %s ناموفق: %s: %s", c, type(e).__name__, e)
-        time.sleep(max(60, _CACHE_SEC - 30))
+                _uname["v"] = (bot.get_me().username or "").lower()
+            except Exception:
+                return ""
+        return _uname["v"]
 
+    def _parse(text: str):
+        t = (text or "").strip()
+        if not t.startswith("/"):
+            return None
+        parts = t[1:].split(None, 1)
+        if not parts:
+            return None
+        cmd, _, mention = parts[0].partition("@")
+        if cmd.lower() not in _WX_CMDS:
+            return None
+        if mention:
+            me = _bot_username()
+            if me and mention.lower() != me:
+                return None
+        return (parts[1].strip() if len(parts) > 1 else "")[:60]
 
-def start_weather_prewarm():
-    global _prewarm_started
-    raw = (os.environ.get("WEATHER_PREWARM_CITIES", "تهران") or "").strip()
-    if _prewarm_started or not _GIF_ON or not _wgif or raw.lower() in ("", "0", "off", "false", "no"):
-        return
-    cities = [c.strip() for c in re.split(r"[,،]", raw) if c.strip()]
-    if not cities:
-        return
-    _prewarm_started = True
-    threading.Thread(target=_prewarm_loop, args=(cities,), name="wx-prewarm", daemon=True).start()
-
-
-# ------------------------------------------------------------------
-# هندلرهای ربات تلگرام (/هوا ، /weather)
-# ------------------------------------------------------------------
-try:
-    WEATHER_AUTO_DELETE_SEC = float(os.environ.get("WEATHER_AUTO_DELETE_SEC", "120") or 120)
-except ValueError:
-    WEATHER_AUTO_DELETE_SEC = 120.0
-
-WEATHER_AUTO_DELETE_PRIVATE = (os.environ.get("WEATHER_AUTO_DELETE_PRIVATE", "0") or "0").strip().lower() in ("1", "true", "yes", "on")
-_CHANGE_WORDS = frozenset(("تغییر", "تغییر شهر", "شهر من", "شهرمن", "change", "set"))
-
-def register_weather_handlers(bot, spam_check=None, get_location=None, save_location=None):
-    _per_user = get_location is not None
-    start_weather_prewarm()
-
-    def _spam(chat_id) -> bool:
-        if spam_check is None:
-            return False
+    def _filter(m) -> bool:
         try:
-            return bool(spam_check(chat_id))
+            return _parse(m.text or "") is not None
         except Exception:
             return False
 
-    def _try_delete(chat_id, message_id) -> bool:
-        if not message_id or message_id <= 0:
-            return False
+    def _reply(msg, text):
         try:
-            bot.delete_message(chat_id, message_id)
-            return True
-        except Exception:
-            return False
+            return bot.reply_to(msg, text, parse_mode="HTML")
+        except Exception as e:
+            logger.warning(f"[WEATHER] ارسال جواب ناموفق: {type(e).__name__}: {e}")
+            return None
 
-    def _autodel(chat, *message_ids):
-        if WEATHER_AUTO_DELETE_SEC <= 0:
-            return
-        if getattr(chat, "type", "") == "private" and not WEATHER_AUTO_DELETE_PRIVATE:
-            return
-        ids = [m for m in message_ids if m]
-        if not ids:
-            return
-        chat_id = chat.id
-
-        def _job():
-            for mid in ids:
-                _try_delete(chat_id, mid)
-        t = threading.Timer(WEATHER_AUTO_DELETE_SEC, _job)
-        t.daemon = True
-        t.start()
-
-    def _reply(message, text, **kw):
-        sent = bot.reply_to(message, text, **kw)
-        _autodel(message.chat, message.message_id, getattr(sent, "message_id", None))
-        return sent
-
-    def _send_weather(message, w_data):
-        sent = send_weather_gif(bot, message, w_data)
-        if sent is not None:
-            _autodel(message.chat, message.message_id, getattr(sent, "message_id", None))
-            return
-        _reply(message, format_weather_for_user(w_data), parse_mode="HTML")
-
-    def _show_for_query(message, city_query: str):
-        w_data = fetch_weather(city_query)
-        if not w_data:
-            _reply(message, _t("weather_not_found", city=html.escape(city_query[:40])), parse_mode="HTML")
-            return
-        _send_weather(message, w_data)
-
-    @bot.message_handler(commands=["هوا", "weather", "hava"])
-    def cmd_weather(message):
-        if _spam(message.chat.id):
-            return
-        try:                                               # «در حال ارسال ویدیو…» از همان لحظهٔ اول (قبل از دریافت دادهٔ هوا)
-            bot.send_chat_action(message.chat.id, "upload_video")
+    def _handle(msg):
+        try:
+            if spam_check and spam_check(msg.chat.id):
+                return
         except Exception:
             pass
-        parts = (message.text or "").strip().split(maxsplit=1)
-        arg = parts[1].strip() if len(parts) > 1 else ""
+        arg = _parse(msg.text or "") or ""
+        future = any(w in arg for w in _FUTURE_WORDS)
+        for w in _FUTURE_WORDS:
+            arg = arg.replace(w, " ")
+        arg = re.sub(r"\s+", " ", arg).strip()
 
-        if not _per_user or not message.from_user:
-            _show_for_query(message, arg or "تهران")
-            return
-
-        uid = message.from_user.id
-        if arg and _norm(arg) in {_norm(w) for w in _CHANGE_WORDS}:
-            _reply(message, _t("weather_change_hint"), parse_mode="HTML")
-            return
-        if arg:
-            _show_for_query(message, arg)
-            return
-
+        data = None
         try:
-            loc = get_location(uid)
+            if arg:
+                data = fetch_weather(arg)
+                if data is None:
+                    _reply(msg, "این شهر رو پیدا نکردم. اسم شهر رو درست بنویس؛ مثال: <code>/هوا تهران</code>")
+                    return
+            else:
+                loc = None
+                if get_location and msg.from_user:
+                    try:
+                        loc = get_location(msg.from_user.id)
+                    except Exception:
+                        loc = None
+                if not loc:
+                    _reply(msg, "اسم شهر رو هم بنویس.\nمثال: <code>/هوا تهران</code>")
+                    return
+                data = fetch_weather(float(loc["lat"]), float(loc["lon"]), label=loc.get("city"))
         except Exception as e:
-            logger.warning("[WEATHER] get_location error: %s", e)
-            loc = None
-
-        if not loc:
-            _reply(message, _t("weather_no_city"), parse_mode="HTML")
+            logger.warning(f"[WEATHER] fetch ناموفق: {type(e).__name__}: {e}")
+            data = None
+        if not data:
+            _reply(msg, "الان نتونستم اطلاعات هوا رو بگیرم؛ چند لحظهٔ دیگه دوباره امتحان کن.")
             return
+        try:
+            txt = format_weather_for_user(data, future=future)
+        except Exception as e:
+            logger.warning(f"[WEATHER] ساخت کارت ناموفق: {type(e).__name__}: {e}")
+            txt = html.escape(format_weather_for_ai(data))
+        _reply(msg, txt)
 
-        w_data = fetch_weather(loc["lat"], loc["lon"], label=loc["city"])
-        if not w_data:
-            _reply(message, _t("weather_fetch_error"), parse_mode="HTML")
-            return
-        _send_weather(message, w_data)
+    bot.message_handler(func=_filter, content_types=["text"], chat_types=["group", "supergroup"])(_handle)
+    logger.info("[WEATHER] دستور /هوا برای گروه‌ها ثبت شد")

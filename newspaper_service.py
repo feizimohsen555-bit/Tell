@@ -846,7 +846,6 @@ def render_poster(ed: dict, stats: dict, issue_no: int, now: datetime, group_tit
     # فضای آزاد باقی‌مانده: «سخن شب» (اگر جا شد) و در غیر این صورت مهر
     free = {1: avail_end - ys[1], 2: avail_end - ys[2]}
     f_q = _font("bold", 27)
-    used = None
     if ed.get("quote"):
         qlines = _wrap(d, f"«{ed['quote']['text']}»", f_q, colw - 36)[:5]
         qc = max((1, 2), key=lambda c: free[c])
@@ -871,7 +870,6 @@ def render_poster(ed: dict, stats: dict, issue_no: int, now: datetime, group_tit
             if ed["quote"]["who"]:
                 _text(d, qx - 16, yy, f"— {ed['quote']['who']}", f_body, INK, "r")
             free[qc] -= qh + 10
-            used = qc
     sc = max((1, 2), key=lambda c: free[c])
     if free[sc] >= 250:
         _stamp(img, col_x[sc] - colw // 2 - 110, avail_end - 230, rnd)

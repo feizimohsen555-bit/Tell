@@ -119,7 +119,7 @@ import json
 try:
     import orjson as _orjson
     _HAS_ORJSON = True
-except ImportError:
+except (ImportError, OSError):
     _orjson = None
     _HAS_ORJSON = False
 
@@ -1519,7 +1519,7 @@ def _fam_ddg(q: str, limit: int = 8):
     try:
         try:
             from ddgs import DDGS
-        except ImportError:
+        except (ImportError, OSError):
             from duckduckgo_search import DDGS
         rows = None
         for attempt in (0, 1):                 # تایم‌اوتِ DDG معمولاً موقتی است ⇒ یک بارِ دیگر
@@ -2038,7 +2038,7 @@ except Exception as _news_err:  # pragma: no cover
 try:
     import psutil
     _HAS_PSUTIL = True
-except ImportError:
+except (ImportError, OSError):
     psutil = None
     _HAS_PSUTIL = False
 
@@ -2054,7 +2054,7 @@ import numpy as np
 try:
     from scipy.interpolate import make_interp_spline
     _HAS_SCIPY = True
-except ImportError:
+except (ImportError, OSError):
     make_interp_spline = None
     _HAS_SCIPY = False
 
@@ -2063,7 +2063,7 @@ except ImportError:
 try:
     import cairosvg
     _HAS_CAIROSVG = True
-except ImportError:
+except (ImportError, OSError):
     cairosvg = None
     _HAS_CAIROSVG = False
 
@@ -2073,7 +2073,7 @@ except ImportError:
 try:
     from tradingview_ta import TA_Handler, Interval
     _HAS_TV = True
-except ImportError:
+except (ImportError, OSError):
     TA_Handler = None
     Interval = None
     _HAS_TV = False
@@ -7073,7 +7073,7 @@ def background_update_oil():
 try:
     from bs4 import BeautifulSoup
     _HAS_BS4 = True
-except ImportError:
+except (ImportError, OSError):
     BeautifulSoup = None
     _HAS_BS4 = False
 
@@ -10629,9 +10629,8 @@ _HAS_APKSCAN = True
 # محدودیت: تحلیل استاتیک است؛ کد شدیداً مبهم، آرشیو رمزدار، محتوای داخل RAR و فرمت‌های 7z/tar بررسی نمی‌شود.
 # ============================================================
 import codecs
-import struct
 import zipfile
-from typing import Dict, Iterator, List, Optional, Set, Tuple
+from typing import Iterator, List, Optional, Set, Tuple
 from types import SimpleNamespace as _SimpleNamespace
 
 _TSA_STRONG = 3
@@ -10668,7 +10667,7 @@ _TSA_DECOY_EXTS = frozenset((
     "jpg", "jpeg", "png", "gif", "webp", "bmp", "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx",
     "txt", "csv", "rtf", "mp3", "mp4", "mov", "avi", "mkv", "zip", "rar", "7z",
 ))
-_TSA_BIDI_CHARS = frozenset("‪‫‬‭‮⁦⁧⁨⁩")
+_TSA_BIDI_CHARS = frozenset("\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069")
 # نام فایل/پوشه‌هایی که فقط در لاگ‌های سرقت سشن/پسورد دیده می‌شوند
 _TSA_STOLEN_NAMES = frozenset((
     "tdata", "d877f783d5d3ef8c", "key_datas", "login data", "logins.json", "key4.db",
@@ -13668,7 +13667,6 @@ def _gr_delete_and_warn(m, lock_key: str, reason: str = "") -> None:
     chat = getattr(m, "chat", None)
     cid = getattr(chat, "id", None)
     uid = getattr(getattr(m, "from_user", None), "id", None)
-    name = html.escape(str(getattr(getattr(m, "from_user", None), "first_name", "") or ""))
     try:
         _GR_LOCKED[(int(cid), int(m.message_id))] = lock_key
     except Exception:
@@ -14074,7 +14072,7 @@ def _gr_parse_duration(text: str) -> int:
 
 def _gr_user_card(chat_id, uid, name: str = "", username: str = "") -> str:
     """کارتِ کاربر در این گروه."""
-    lines = [f"🪪 <b>کارتِ کاربر</b>", ""]
+    lines = ["🪪 <b>کارتِ کاربر</b>", ""]
     lines.append(f"👤 {html.escape(name or str(uid))}" + (f" (@{html.escape(username)})" if username else ""))
     lines.append(f"🆔 <code>{uid}</code>")
     try:
@@ -15559,7 +15557,6 @@ def _guide_rtl(text: str) -> str:
 
 def _gp_view_guide(chat, owner, page: str = "index", note: str = ""):
     """راهنمای مدیریت گروه — فهرست دکمه‌ای یا یک صفحهٔ راهنما."""
-    cid = chat.id
     kb = InlineKeyboardMarkup()
     if page == "index":
         lines = ["📖 <b>راهنمای مدیریت گروه</b>", "",
@@ -16908,7 +16905,7 @@ def pp_block(user_id: int) -> str:
     # عمداً همیشه خالی: اطلاعات شخصی (اسم، گوشی، شهر، سن، علاقه‌مندی) هرگز وارد جواب‌های ربات نمی‌شود.
     # پرامپت شخصی فقط برای «معرفی» و شهر آب‌وهوا استفاده می‌شود. (متغیر PP_IN_REPLIES دیگر اثری ندارد.)
     return ""
-    prof = pp_get(user_id)  # noqa: unreachable
+    prof = pp_get(user_id)  # کد غیرقابل‌دسترس (عمداً نگه داشته شده)
     if not prof:
         return ""
     return (
@@ -19458,10 +19455,10 @@ except ValueError:
 # ولی اگر نصب بود به‌عنوان جایگزین استفاده می‌شود.
 try:
     from ddgs import DDGS as _DDGS
-except ImportError:
+except (ImportError, OSError):
     try:
         from duckduckgo_search import DDGS as _DDGS
-    except ImportError:
+    except (ImportError, OSError):
         _DDGS = None
 
 
@@ -26483,7 +26480,7 @@ def start_price_api_server():
         from fastapi import FastAPI, Header, HTTPException, Query, Request
         from fastapi.responses import JSONResponse, Response, HTMLResponse
         import uvicorn
-    except ImportError:
+    except (ImportError, OSError):
         logger.warning(
             "[API] fastapi/uvicorn نصب نیست — وب‌سرویس قیمت غیرفعال. "
             "نصب: pip install fastapi uvicorn"
@@ -33674,7 +33671,6 @@ def handle_group_help_cmd(msg: types.Message):
 #   VOICE_TIMEOUT_SEC=90    مهلت هر درخواست به جمینی
 #   VOICE_WORKERS=4         تعداد پردازش هم‌زمان ویس
 # ============================================================
-import base64 as _b64
 
 
 def _vx_env_num(name: str, default: float) -> float:
@@ -36159,7 +36155,6 @@ def _ig_prepare_video_file(path: str, w: int, h: int, out_dir: str) -> tuple:
         return "", w, h
     nw, nh = _ig_fit_dims(w, h)
     too_big = size > _IG_MAX_VIDEO_BYTES
-    too_wide = bool(nw and nh and (nw != w or nh != h))
     # ابعادِ اینستاگرام گاهی «ابعادِ اصلی» است و با فایلِ واقعی فرق دارد؛ رمزگذاریِ دوباره (libx264) صدها MB رم
     # می‌گیرد و ربات را با OOM-kill ری‌استارت می‌کرد. تلگرام ویدیوی بزرگ‌تر از ۱۰۸۰p را هم می‌پذیرد؛
     # پس فقط وقتی حجم از سقفِ ۵۰MB گذشته تبدیل می‌کنیم.
@@ -39069,7 +39064,7 @@ def _lr_prep_image(data: bytes, hint_mime: str = "image/jpeg"):
             buf = io.BytesIO()
             im.save(buf, "JPEG", quality=86, optimize=True)
             data, mime = buf.getvalue(), "image/jpeg"
-    except ImportError:
+    except (ImportError, OSError):
         if mime not in _IMG_OK_MIMES or len(data) > 6 * 1024 * 1024:
             return None
     except Exception as e:
@@ -39423,14 +39418,13 @@ _LR_DEFAULT_PROMPT = ("لینکی که فرستاده شده را باز کرد�
 # نصب: pip install edge-tts
 # ============================================================
 import asyncio
-import difflib
 import tempfile
 from collections import deque as _deque
 
 try:
     import edge_tts
     _HAS_EDGE_TTS = True
-except ImportError:
+except (ImportError, OSError):
     edge_tts = None
     _HAS_EDGE_TTS = False
 
@@ -40355,7 +40349,6 @@ def _should_handle_group_ai(msg: types.Message) -> bool:
 # ویس کاربر با همان مسیر /متن (جمینی) به متن درمی‌آید و بعد ترجمه می‌شود؛ ویس خروجی با edge-tts ساخته می‌شود.
 # .env (اختیاری):  TRANSLATE_AI=0  → خاموش‌کردن ترجمه
 # ============================================================
-import secrets as _secrets
 
 TRANSLATE_ENABLED = os.environ.get("TRANSLATE_AI", "1").strip().lower() not in ("0", "false", "off", "no")
 _TR_ASK_TTL = 300          # ثانیه — بعد از این مدت سؤال «متن یا ویس؟» بی‌جواب پاک می‌شود
@@ -51419,9 +51412,9 @@ def handle_group_ai(msg: types.Message):
             except Exception as e:
                 logger.warning(f"[INTENT] route failed: {_err_cause(e)}")
         try:
-            _wt = _wait_text_from_intent(_uni_intent)
-            if _wt:
-                _wait_set(msg.chat.id, wait_msg, _wt)
+            _intent_wait_txt = _wait_text_from_intent(_uni_intent)
+            if _intent_wait_txt:
+                _wait_set(msg.chat.id, wait_msg, _intent_wait_txt)
         except Exception:
             pass
         # مسیر مدل: همان تماسِ فهم نیت گفت کاربر فقط واکنش نشان داده → تحلیل عکس انجام نمی‌شود، گپ کوتاه

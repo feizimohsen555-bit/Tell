@@ -188,6 +188,7 @@ class _Ctx:
     def __init__(self, budget: float):
         self.deadline = time.time() + budget
         self.answered = False
+        self.phrase = ""            # (اختیاری) بیتی که باید در متنِ پیدا‌شده باشد؛ برای تأیید/لنگرِ منبع وب
 
     def left(self) -> float:
         return self.deadline - time.time()
@@ -284,13 +285,15 @@ def _p_web(ctx: _Ctx, q: str) -> List[Dict[str, Any]]:
     """جستجوی وب ← دانلود صفحه‌ها ← بلوک مصرع‌ها. برای ترانه‌های فارسی که LRCLIB/ovh ندارند. هر جستجو حداکثر ۲ بار وب می‌زند."""
     if not _web_ready() or getattr(ctx, "web_calls", 0) >= 2 or ctx.left() < 4:
         return []
+    use_phrase = (getattr(ctx, "phrase", "") or "") if getattr(ctx, "web_calls", 0) == 0 else ""   # بار اول با بیتِ لنگر؛ بار دوم بدون آن
     ctx.web_calls = getattr(ctx, "web_calls", 0) + 1
-    r = _lweb.lyrics_from_web("", q, _web_hooks["search"], budget=min(12.0, ctx.left() - 1.5))
+    r = _lweb.lyrics_from_web("", q, _web_hooks["search"], phrase=use_phrase,
+                              budget=min(12.0, ctx.left() - 1.5))
     if not r or _n_lines(r.get("lyrics", "")) < 6:
         return []
     ctx.answered = True
     return [{"song": r.get("title") or q, "artist": r.get("artist") or "", "lyrics": r["lyrics"],
-             "source": r.get("source") or "web", "url": r.get("url") or ""}]
+             "source": r.get("source") or "web", "url": r.get("url") or "", "verified": True}]
 
 
 _PROVIDERS: Dict[str, Callable[[_Ctx, str], List[Dict[str, Any]]]] = {"lrclib": _p_lrclib, "ovh": _p_ovh, "web": _p_web}
@@ -318,6 +321,15 @@ def _search_round(ctx: _Ctx, queries: List[str], all_norms: List[str]) -> Option
                 continue
             for c in cands:
                 c["score"] = max(_similarity(n, c["artist"], c["song"]) for n in all_norms)
+                if c.get("verified"):                       # صفحهٔ وب که اسم/خواننده در عنوانش + بلوک مصرع‌ها (و بیت) تأیید شده
+                    c["score"] = max(c["score"], 0.7)
+                elif ctx.phrase:                            # بیت معلوم است ولی در این متن نیست ← احتمالاً آهنگ دیگری با همان اسم
+                    try:
+                        if phrase_score(ctx.phrase, c["lyrics"]) < 0.6:
+                            c["score"] *= 0.5
+                            c["phrase_miss"] = True
+                    except Exception:
+                        pass
                 key = (round(c["score"], 2), _n_lines(c["lyrics"]))
                 if best is None or key > (round(best["score"], 2), _n_lines(best["lyrics"])):
                     best = c
@@ -328,7 +340,7 @@ def _search_round(ctx: _Ctx, queries: List[str], all_norms: List[str]) -> Option
 
 def find_lyrics(query: str, variants: Optional[Iterable[str]] = None,
                 variants_fn: Optional[Callable[[str], Iterable[str]]] = None,
-                budget: Optional[float] = None) -> Optional[Dict[str, Any]]:
+                budget: Optional[float] = None, phrase: str = "") -> Optional[Dict[str, Any]]:
     """
     query        : عبارت کاربر («هایده ساقی»، «Coldplay Yellow»، …)
     variants     : عبارت‌های جایگزین آمادهٔ اضافه (مثلاً نوشتار لاتین خواننده/آهنگ)
@@ -341,11 +353,14 @@ def find_lyrics(query: str, variants: Optional[Iterable[str]] = None,
     if not q:
         return None
     ck = _norm(q)
-    cached = _CACHE.get(ck)
+    phrase = re.sub(r"\s+", " ", phrase or "").strip()
+    cache_key = ck + ("|" + _norm(phrase)[:60] if phrase else "")
+    cached = _CACHE.get(cache_key)
     if cached:
         return dict(cached)
 
     ctx = _Ctx(budget if budget is not None else _BUDGET)
+    ctx.phrase = phrase
     extra = [v for v in (variants or []) if isinstance(v, str) and v.strip()]
     queries = [q] + [v.strip() for v in extra if _norm(v) != ck]
     norms = [_norm(x) for x in queries]
@@ -376,7 +391,7 @@ def find_lyrics(query: str, variants: Optional[Iterable[str]] = None,
     best["song"] = best["song"] or q
     logger.info(f"[LYRICS] {q[:40]!r} ← {best['artist']} - {best['song']} | منبع={best['source']} "
                 f"امتیاز={best['score']:.2f} خط‌ها={_n_lines(best['lyrics'])}")
-    _CACHE.set(ck, best)
+    _CACHE.set(cache_key, best)
     return dict(best)
 
 

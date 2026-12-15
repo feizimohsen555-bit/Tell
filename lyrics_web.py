@@ -593,7 +593,7 @@ def vote(pages: List[Dict[str, Any]], phrase: str, artist_hint: str = "") -> Opt
     for g in groups:
         g["w"] = sum(g["domains"].values())
         if artist_hint:
-            for an, (raw, w) in g["artists"].items():
+            for raw, _w in g["artists"].values():
                 if _same_name(raw, artist_hint) or _same_name(artist_hint, raw):
                     g["w"] += 1.5
                     break
