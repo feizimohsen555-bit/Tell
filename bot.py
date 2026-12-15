@@ -27196,7 +27196,12 @@ def _flow_post(path: str, payload: dict, timeout: float, accept_status_ok: bool 
             d.get("image_url") or (accept_status_ok and d.get("status") in ("ok", "success"))
         ):
             return {"ok": True, "image_url": d.get("image_url"), "data": d}
-        detail = str(d.get("detail") or d or f"HTTP {r.status_code}")[:300]
+        detail = str(d.get("detail") or d or "")[:300]
+        if not detail:
+            # پاسخ غیر-JSON (معمولاً از پروکسی/هاست، نه از خودِ برنامه): بدنه و هدرهای مهم برای عیب‌یابی
+            _body = re.sub(r"\s+", " ", (r.text or ""))[:200]
+            _srv = (r.headers.get("Server") or r.headers.get("Via") or "")[:40]
+            detail = f"HTTP {r.status_code}" + (f" | server={_srv}" if _srv else "") + (f" | body={_body}" if _body else " | بدنهٔ خالی")
         return {"ok": False, "kind": _flow_classify(r.status_code, detail),
                 "detail": detail, "status": r.status_code}
     except requests.exceptions.Timeout:
