@@ -82,11 +82,16 @@ _inflight_lock = threading.Lock()
 _manual_last = {}
 
 
+_member_count_fn = None
+
+
 def init(db_cursor, llm_fn, send_photo_fn, send_text_fn, get_groups_fn, is_admin_fn,
-         to_jalali_fn=None, bot_name="نخود"):
-    """llm_fn(system, user, max_tokens, timeout) -> str|None ؛ send_photo_fn(chat_id, jpeg_bytes, caption) -> bool"""
-    global _db, _llm, _send_photo, _send_text, _get_groups, _is_admin, _to_jalali, _bot_name, _ready
+         to_jalali_fn=None, bot_name="نخود", member_count_fn=None):
+    """llm_fn(system, user, max_tokens, timeout) -> str|None ؛ send_photo_fn(chat_id, jpeg_bytes, caption) -> bool
+    member_count_fn(chat_id) -> int (اختیاری؛ تعداد واقعی اعضای گروه، سقفِ «اعضای فعال» در آمار)"""
+    global _db, _llm, _send_photo, _send_text, _get_groups, _is_admin, _to_jalali, _bot_name, _ready, _member_count_fn
     _db, _llm, _send_photo, _send_text = db_cursor, llm_fn, send_photo_fn, send_text_fn
+    _member_count_fn = member_count_fn
     _get_groups, _is_admin, _to_jalali, _bot_name = get_groups_fn, is_admin_fn, to_jalali_fn, bot_name
     try:
         with _db() as c:
@@ -289,9 +294,28 @@ def _fa(n) -> str:
     return str(n).translate(_FA_DIGITS)
 
 
-def compute_stats(rows: list) -> dict:
+def _member_count(chat_id: int):
+    """تعداد واقعی اعضای گروه از تلگرام (None = نامعلوم)."""
+    if not _member_count_fn:
+        return None
+    try:
+        n = int(_member_count_fn(chat_id))
+        return n if n > 0 else None
+    except Exception as e:
+        logger.debug(f"[NEWS] member_count: {e}")
+        return None
+
+
+def compute_stats(rows: list, member_count=None) -> dict:
     humans = [r for r in rows if not r["is_bot"]]
-    by_author = Counter(r["author"] for r in humans)
+
+    def key(r):                                   # هویتِ آدم = آیدی کاربر؛ اسم نمایشی عوض می‌شود/تکراری است
+        return r["user_id"] if r.get("user_id") else "n:" + r["author"]
+
+    by_key = Counter(key(r) for r in humans)
+    last_name = {}
+    for r in humans:
+        last_name[key(r)] = r["author"]
     kinds = Counter(r["kind"] for r in humans)
     hours = Counter(datetime.fromtimestamp(r["ts"], TEHRAN_TZ).hour for r in humans)
     replied = Counter(r["reply_to"] for r in humans if r["reply_to"])
@@ -308,10 +332,15 @@ def compute_stats(rows: list) -> dict:
         if h >= 23 or h < 5:
             night_owl = r["author"]
     peak = hours.most_common(1)[0] if hours else None
+    ids = len(by_key)
+    members = min(ids, member_count) if member_count else ids     # در گروه ۲۳ نفره هرگز بیشتر از ۲۳ نشان نده
     return {
         "total": len(humans),
-        "members": len(by_author),
-        "top": by_author.most_common(3),
+        "members": members,
+        "ids": ids,
+        "names": len({r["author"] for r in humans}),
+        "member_count": member_count,
+        "top": [(last_name[k], n) for k, n in by_key.most_common(3)],
         "kinds": dict(kinds),
         "peak_hour": peak[0] if peak else None,
         "hot": hot,
@@ -335,18 +364,18 @@ _SYSTEM = (
     "تو سردبیر یک روزنامهٔ قدیمی و جدی ایرانی در دههٔ ۱۳۶۰ هستی که طنزِ خشک و بامزه دارد "
     "و گزارش «شبانهٔ یک گروه تلگرامی دوستانه» را به سبک خبر رسمی و سرمقاله‌های آن دوران می‌نویسد "
     "(لحن: «به گزارش خبرنگار ما»، «در پی»، «ذیلاً»، «مراتب»...). فقط و فقط بر اساس پیام‌های داده‌شده بنویس؛ "
-    "هیچ ماجرا یا نقل‌قولی از خودت نساز. اسم‌ها را دقیقاً همان‌طور که در لاگ هست بنویس. "
+    "هیچ ماجرا یا نقل‌قولی از خودت نساز. هیچ عددی هم از خودت نساز: تعداد پیام و ویس و عکس و ... را فقط از «آمار» بالای لاگ بردار؛ تعداد کل افراد گروه را نمی‌دانی (فقط «اعضای فعال» را می‌دانی). اسم‌ها را دقیقاً همان‌طور که در لاگ هست بنویس. "
     "توهین، تمسخر شخصی، سیاست، مذهب، موضوع جنسی و خشونت ممنوع؛ طنز مهربان و دوستانه باشد. "
     "اگر گفتگوی خصوصی/حساس دیدی (شماره، رمز، آدرس) آن را نیاور. "
     "خروجی فقط یک JSON معتبر باشد، بدون هیچ متن دیگر و بدون بک‌تیک، با این کلیدها:\n"
     '{"headline": "تیتر درشت صفحه اول، حداکثر ۹ کلمه",\n'
     ' "subhead": "زیرتیتر، حداکثر ۱۴ کلمه",\n'
-    ' "lead": "گزارش اصلی، ۵۰ تا ۷۰ کلمه",\n'
-    ' "articles": [{"title": "تیتر خبر، حداکثر ۷ کلمه", "body": "۲۵ تا ۴۵ کلمه"}, ... دقیقاً ۳ مورد],\n'
-    ' "briefs": ["خبر کوتاه یک‌جمله‌ای تا ۱۸ کلمه", ... دقیقاً ۳ مورد],\n'
+    ' "lead": "گزارش اصلی، ۴۰ تا ۵۰ کلمه (جای صفحه محدود است؛ بلندتر ننویس)",\n'
+    ' "articles": [{"title": "تیتر خبر، حداکثر ۷ کلمه", "body": "۲۰ تا ۳۰ کلمه"}, ... دقیقاً ۳ مورد],\n'
+    ' "briefs": ["خبر کوتاه یک‌جمله‌ای تا ۱۵ کلمه", ... دقیقاً ۳ مورد],\n'
     ' "quote": {"text": "یک پیام عیناً از لاگ که ارزش نقل‌قول دارد (حداکثر ۱۸ کلمه)", "who": "نام گوینده"},\n'
-    ' "ad": "یک آگهی طنز کوتاه به سبک آگهی‌های نیازمندی‌های قدیم، تا ۲۵ کلمه، مرتبط با اتفاقات گروه",\n'
-    ' "forecast": "پیش‌بینی هوای فردای گروه به سبک هواشناسی، یک جمله تا ۲۰ کلمه"}'
+    ' "ad": "یک آگهی طنز کوتاه به سبک آگهی‌های نیازمندی‌های قدیم، تا ۲۰ کلمه، مرتبط با اتفاقات گروه",\n'
+    ' "forecast": "پیش‌بینی هوای فردای گروه به سبک هواشناسی، یک جمله تا ۱۸ کلمه"}'
 )
 
 
@@ -356,7 +385,7 @@ def _build_user_prompt(rows: list, stats: dict, group_title: str) -> str:
         hhmm = datetime.fromtimestamp(r["ts"], TEHRAN_TZ).strftime("%H:%M")
         tag = {"photo": "[عکس] ", "video": "[ویدیو] "}.get(r["kind"], "")
         lines.append(f"{hhmm} {r['author']}: {tag}{r['body'][:160]}")
-    st = [f"تعداد پیام انسانی: {stats['total']}", f"اعضای فعال: {stats['members']}"]
+    st = [f"تعداد پیام انسانی: {stats['total']}", f"اعضای فعال (کسانی که در این ۲۴ ساعت پیام داده‌اند): {stats['members']}"]
     if stats["top"]:
         st.append("پرکارترین‌ها: " + "، ".join(f"{a} ({n})" for a, n in stats["top"]))
     if stats["hot"]:
@@ -391,22 +420,45 @@ def _norm_fa(s: str) -> str:
     return re.sub(r"\s+", " ", s).strip()
 
 
+_SENT_SPLIT = re.compile(r"(?<=[.!؟?؛])\s+")
+_FA2EN = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
+
+
+def _trim(s: str, n: int) -> str:
+    """بیشتر از n حرف را سرِ جمله (و اگر نشد سرِ کلمه) می‌برد؛ وسط کلمه هرگز."""
+    if len(s) <= n:
+        return s
+    keep, cur = [], ""
+    for sent in _SENT_SPLIT.split(s):
+        trial = (cur + " " + sent).strip()
+        if len(trial) > n:
+            break
+        cur = trial
+    if len(cur) >= n * 0.4:
+        return cur
+    head = s[:n]
+    k = head.rfind("،")                          # جملهٔ بلند: تا آخرین ویرگول و با نقطه (نه «…»)
+    if k >= n * 0.4:
+        return head[:k].rstrip(" ،") + "."
+    return head.rsplit(" ", 1)[0].rstrip(" ،.؛:!؟") + " …"
+
+
 def _validate(d: dict, rows: list) -> dict:
     def sx(v, n):
-        return _norm_fa(str(v or ""))[:n]
+        return _trim(_norm_fa(str(v or "")), n)
     arts = []
     for a in (d.get("articles") or [])[:3]:
         if isinstance(a, dict) and a.get("title") and a.get("body"):
-            arts.append({"title": sx(a["title"], 60), "body": sx(a["body"], 330)})
-    briefs = [sx(b, 150) for b in (d.get("briefs") or [])[:3] if b]
+            arts.append({"title": sx(a["title"], 60), "body": sx(a["body"], 240)})
+    briefs = [sx(b, 100) for b in (d.get("briefs") or [])[:3] if b]      # ≤ ۳ خط در ستون وسط حتی با فونت ریز
     out = {
         "headline": sx(d.get("headline"), 80) or "شبی آرام در گروه",
         "subhead": sx(d.get("subhead"), 110),
-        "lead": sx(d.get("lead"), 520),
+        "lead": sx(d.get("lead"), 340),
         "articles": arts,
         "briefs": briefs,
-        "ad": sx(d.get("ad"), 190),
-        "forecast": sx(d.get("forecast"), 150),
+        "ad": sx(d.get("ad"), 150),
+        "forecast": sx(d.get("forecast"), 115),
         "quote": None,
     }
     q = d.get("quote")                           # نقل‌قول باید عیناً در لاگ باشد
@@ -416,6 +468,73 @@ def _validate(d: dict, rows: list) -> dict:
         if len(qt) >= 6 and any(qt in h for h in hay):
             out["quote"] = {"text": qt[:140], "who": sx(q.get("who"), 30)}
     return out
+
+
+def _nums_in(s: str) -> set:
+    out = set()
+    for tok in re.findall(r"\d[\d,٬]*", (s or "").translate(_FA2EN)):
+        t = tok.replace(",", "").replace("٬", "")
+        if t.isdigit() and len(t) <= 9:
+            out.add(int(t))
+    return out
+
+
+def _stat_numbers(stats: dict) -> set:
+    a = {stats["total"], stats["members"], NEWS_WINDOW_HOURS, 24}
+    a |= {n for _, n in stats["top"]} | set(stats["kinds"].values())
+    if stats.get("peak_hour") is not None:
+        a.add(stats["peak_hour"])
+    if stats.get("hot"):
+        a.add(stats["hot"]["replies"])
+    return a
+
+
+def scrub_numbers(ed: dict, stats: dict, rows: list) -> int:
+    """عددهایی که نه در آمار هست نه در پیام‌های گروه (یعنی مدل ساخته، مثل «۹۹ دانشجو») همراه جملهٔ خودشان حذف می‌شوند.
+    برمی‌گرداند چند مورد حذف شد."""
+    base = _stat_numbers(stats)
+    allowed = set(base)
+    for r in rows:
+        allowed |= _nums_in(r["body"])
+    removed = [0]
+
+    def ok(n):
+        if n < 20 or 1300 <= n <= 1500 or 2000 <= n <= 2100:      # عددهای کوچک (سه، پنج…) و سال
+            return True
+        if n in allowed:
+            return True
+        # گردکردنِ طبیعی («بیش از ۱۴۰۰ پیام» برای ۱۴۳۳): فقط عددِ گرد، نزدیک یک آمارِ بزرگ (نه هر عددِ نزدیک به یک آمار)
+        return n % 10 == 0 and any(0.9 * s <= n <= 1.07 * s for s in base if s >= 200)
+
+    def bad(s):
+        return any(not ok(n) for n in _nums_in(s))
+
+    def clean(s):
+        if not bad(s):
+            return s
+        removed[0] += 1
+        return " ".join(x for x in _SENT_SPLIT.split(s) if not bad(x))
+
+    ed["lead"] = clean(ed["lead"])
+    ed["subhead"] = clean(ed["subhead"])
+    if bad(ed["headline"]):
+        removed[0] += 1
+        ed["headline"] = "شبی پرتکاپو در گروه"
+    arts = []
+    for a in ed["articles"]:
+        if bad(a["title"]):
+            removed[0] += 1
+            continue
+        body = clean(a["body"])
+        if body:
+            arts.append({"title": a["title"], "body": body})
+    ed["articles"] = arts
+    before = len(ed["briefs"])
+    ed["briefs"] = [b for b in ed["briefs"] if not bad(b)]
+    removed[0] += before - len(ed["briefs"])
+    ed["ad"] = clean(ed["ad"])
+    ed["forecast"] = clean(ed["forecast"])
+    return removed[0]
 
 
 def _fallback_edition(stats: dict) -> dict:
@@ -430,7 +549,7 @@ def _fallback_edition(stats: dict) -> dict:
 
 
 # ───────────────────────── رندر پوستر ─────────────────────────
-NEWS_RENDER_VERSION = "r2-fontfix"                  # در لاگ [NEWS] چاپ می‌شود تا معلوم باشد کدام نسخه روی سرور است
+NEWS_RENDER_VERSION = "r3-fit-stats"                  # در لاگ [NEWS] چاپ می‌شود تا معلوم باشد کدام نسخه روی سرور است
 W, H = 1240, 1754                                  # A-ratio
 PAPER = (233, 219, 178)
 INK = (34, 28, 22)
@@ -660,19 +779,43 @@ def _wrap(draw, text: str, f: _F, max_w: int) -> list:
     return lines
 
 
+def _clip(draw, text: str, f: _F, w: int, max_lines: int) -> list:
+    """خط‌های متن؛ اگر از max_lines بیشتر شد اول جمله‌های آخر حذف می‌شود (تا سرِ جمله تمام شود)،
+    و فقط اگر حتی جملهٔ اول جا نشد سرِ کلمه با «…» بریده می‌شود."""
+    lines = _wrap(draw, text, f, w)
+    if len(lines) <= max_lines:
+        return lines
+    sents = _SENT_SPLIT.split(text)
+    while len(sents) > 1:
+        sents.pop()
+        cand = _wrap(draw, " ".join(sents), f, w)
+        if len(cand) <= max_lines:
+            return cand
+    clauses = re.split(r"(?<=،)\s*", " ".join(sents))        # جملهٔ اولِ بلند: تا آخرین ویرگولی که جا شود (با نقطه تمام می‌شود)
+    while len(clauses) > 1:
+        clauses.pop()
+        cand = _wrap(draw, " ".join(clauses).rstrip(" ،") + ".", f, w)
+        if len(cand) <= max_lines:
+            return cand
+    words = text.split(" ")
+    while len(words) > 1:
+        words.pop()
+        cand = _wrap(draw, " ".join(words).rstrip(" ،.؛:!؟") + " …", f, w)
+        if len(cand) <= max_lines:
+            return cand
+    return lines[:max(1, max_lines)]
+
+
 def _para(draw, xr: int, y: int, text: str, f: _F, fill, col_w: int, lh: int, max_lines: int = 99) -> int:
-    """پاراگراف راست‌چین؛ y بعدی را برمی‌گرداند. اگر از max_lines بیشتر شد، با «…» قطع می‌شود."""
-    lines = _wrap(draw, text, f, col_w)
-    if len(lines) > max_lines:
-        lines = lines[:max(1, max_lines)]
-        last = lines[-1].rstrip(" ،.؛:!؟")
-        while " " in last and _tw(draw, last + " …", f) > col_w:
-            last = last.rsplit(" ", 1)[0]
-        lines[-1] = last + " …"
-    for ln in lines:
+    """پاراگراف راست‌چین؛ y بعدی را برمی‌گرداند. اگر از max_lines بیشتر شد، سرِ جمله قطع می‌شود (نه وسط جمله)."""
+    for ln in _clip(draw, text, f, col_w, max_lines):
         _text(draw, xr, y, ln, f, fill, "r")
         y += lh
     return y
+
+
+def _lh(size: int, ratio: float = 1.58) -> int:
+    return int(round(size * ratio))
 
 
 def _rules(draw, x0, x1, y, thick=True):
@@ -727,7 +870,10 @@ def render_poster(ed: dict, stats: dict, issue_no: int, now: datetime, group_tit
     y += 20
     _text(d, XR, y, _fa_date(now), f_small_b, INK, "r")
     if group_title:
-        _text(d, XL, y, f"ارگان خبری «{_clean_name(group_title, 28)}»", f_small_b, INK, "l")
+        _gt = f"ارگان خبری «{_clean_name(group_title, 40)}»"
+        _gw = (XR - XL) - _tw(d, _fa_date(now), f_small_b) - 40
+        _gf = next((_font("bold", s) for s in (22, 20, 18) if _tw(d, _gt, _font("bold", s)) <= _gw), _font("bold", 18))
+        _text(d, XL, y, _fit(d, _gt, _gf, _gw), _gf, INK, "l")
     y += 38
     _rules(d, XL, XR, y, thick=False)
     y += 30
@@ -740,12 +886,12 @@ def render_poster(ed: dict, stats: dict, issue_no: int, now: datetime, group_tit
         if len(hlines) <= 2 or hs <= 44:
             break
         hs -= 6
-    for ln in hlines[:2]:
+    for ln in _clip(d, ed["headline"], f_h, XR - XL, 2):
         _text(d, cx, y, ln, f_h, INK, "c")
         y += int(hs * 1.3)
     if ed.get("subhead"):
         f_sh = _font("bold", 30)
-        for ln in _wrap(d, ed["subhead"], f_sh, XR - XL - 80)[:2]:
+        for ln in _clip(d, ed["subhead"], f_sh, XR - XL - 80, 2):
             _text(d, cx, y, ln, f_sh, RED, "c")
             y += 44
     y += 10
@@ -756,11 +902,12 @@ def render_poster(ed: dict, stats: dict, issue_no: int, now: datetime, group_tit
     gap = 26
     colw = (XR - XL - 2 * gap) // 3
     col_x = [XR, XR - colw - gap, XR - 2 * (colw + gap)]       # لبهٔ راست هر ستون
-    f_body = _font("body", 24)
     f_art_t = _font("bold", 30)
     f_st = _font("body", 24)
-    f_ad = _font("body", 23)
-    lh = 38
+    SIZES = (24, 23, 22, 21, 20)       # از درشت به ریز؛ اولین اندازه‌ای که کل متن در آن جا شود انتخاب می‌شود (به‌جای بریدن)
+
+    def lb(s):                         # فاصلهٔ خط‌های بخش پایینی (۳۴ برای فونت ۲۴)
+        return _lh(s, 1.42)
 
     rows = [("پیام‌های مبادله‌شده", _fa(stats["total"])), ("اعضای فعال", f"{_fa(stats['members'])} نفر")]
     for i, (a, n) in enumerate(stats["top"][:3]):
@@ -774,27 +921,66 @@ def render_poster(ed: dict, stats: dict, issue_no: int, now: datetime, group_tit
             rows.append((lab, _fa(stats["kinds"][key])))
     stats_h = 16 + 46 + len(rows) * 36 + 16
 
-    brief_lines = [_wrap(d, b, f_st, colw - 26)[:3] for b in ed["briefs"][:3]]
-    briefs_h = 52 + sum(34 * len(bl) + 14 for bl in brief_lines)
+    # خبرهای کوتاه: بزرگ‌ترین فونتی که هر خبر در ≤ ۳ خط جا شود
+    sz_b = next((s for s in SIZES if all(len(_wrap(d, b, _font("body", s), colw - 26)) <= 3
+                                         for b in ed["briefs"][:3])), SIZES[-1])
+    f_br = _font("body", sz_b)
+    brief_lines = [_clip(d, b, f_br, colw - 26, 3) for b in ed["briefs"][:3]]
+    briefs_h = 52 + sum(lb(sz_b) * len(bl) + 14 for bl in brief_lines)
 
-    ad_lines = _wrap(d, ed["ad"], f_ad, colw - 28)[:6] if ed.get("ad") else []
-    ad_h = (50 + len(ad_lines) * 34 + 18 + 22) if ad_lines else 0
-    fc_lines = _wrap(d, ed["forecast"], f_ad, colw)[:4] if ed.get("forecast") else []
-    fc_h = (42 + len(fc_lines) * 34) if fc_lines else 0
+    # آگهی (≤ ۶ خط) و هواشناسی (≤ ۴ خط) با یک فونت
+    def _ad_fits(s):
+        fs = _font("body", s)
+        return (len(_wrap(d, ed.get("ad") or "", fs, colw - 28)) <= 6
+                and len(_wrap(d, ed.get("forecast") or "", fs, colw)) <= 4)
+    sz_a = next((s for s in (23, 22, 21, 20) if _ad_fits(s)), 20)
+    f_ad = _font("body", sz_a)
+    ad_lines = _clip(d, ed["ad"], f_ad, colw - 28, 6) if ed.get("ad") else []
+    ad_h = (50 + len(ad_lines) * lb(sz_a) + 18 + 22) if ad_lines else 0
+    fc_lines = _clip(d, ed["forecast"], f_ad, colw, 4) if ed.get("forecast") else []
+    fc_h = (42 + len(fc_lines) * lb(sz_a)) if fc_lines else 0
     box_h = max(300, min(500, max(stats_h, briefs_h, ad_h + fc_h) + 14))
 
     y_c = H - 142 - box_h                          # شروع محتوای بخش پایینی
     bottom_top = y_c - 28                          # خط جداکنندهٔ بالای آن
     avail_end = bottom_top - 24                    # آخرین y مجاز برای ستون‌های بالایی
 
-    # ── ستون راست: گزارش اصلی ──
+    # ── فونت متن ستون‌های بالایی: بزرگ‌ترین اندازه‌ای که گزارش و هر دو ستون خبر کامل در آن جا شوند ──
     cols_top = y
+    lead_top = cols_top + 62
+    _arts = ed["articles"][:3]
+    _col1 = ([_arts[0]] + ([_arts[2]] if len(_arts) >= 3 else [])) if _arts else []
+    _col2 = [_arts[1]] if len(_arts) >= 2 else []
+
+    def _lead_fits(bs):
+        return len(_wrap(d, ed["lead"], _font("body", bs), colw)) <= max(4, (avail_end - lead_top) // _lh(bs))
+
+    def _cols_fit(bs):
+        fb, lh_ = _font("body", bs), _lh(bs)
+        for items in (_col1, _col2):
+            if not items:
+                continue
+            ms = [(min(2, len(_wrap(d, a["title"], f_art_t, colw))), len(_wrap(d, a["body"], fb, colw))) for a in items]
+            fixed = sum(nt * 42 + 16 + 26 for nt, _ in ms)
+            if (avail_end - cols_top - fixed) // lh_ < sum(nb for _, nb in ms):
+                return False
+        return True
+
+    # گزارش ویژه و ستون‌های خبر هرکدام فونت خودشان را دارند (اختلاف ۱–۴ پیکسل، ولی ستونِ کم‌متن بی‌خود ریز نمی‌شود)
+    bs = next((s for s in SIZES if _cols_fit(s)), SIZES[-1])
+    f_body = _font("body", bs)
+    lh = _lh(bs)
+    bs_l = next((s for s in SIZES if _lead_fits(s)), SIZES[-1])
+    f_lead = _font("body", bs_l)
+    lh_l = _lh(bs_l)
+
+    # ── ستون راست: گزارش اصلی ──
     cy = cols_top
     d.rectangle([col_x[0] - colw, cy, col_x[0], cy + 44], fill=INK)
     _text(d, col_x[0] - 14, cy + 4, "گزارش ویژه", _font("bold", 28), PAPER, "r")
     cy += 62
-    lead_lines = max(4, (avail_end - cy) // lh)
-    _para(d, col_x[0], cy, ed["lead"], f_body, INK, colw, lh, max_lines=lead_lines)
+    lead_lines = max(4, (avail_end - cy) // lh_l)
+    _para(d, col_x[0], cy, ed["lead"], f_lead, INK, colw, lh_l, max_lines=lead_lines)
 
     # ── ستون‌های ۲ و ۳: خبرها (بدون سرریز؛ هر خبر فقط به اندازهٔ جای موجود) ──
     ys = {1: cols_top, 2: cols_top}
@@ -890,8 +1076,12 @@ def render_poster(ed: dict, stats: dict, issue_no: int, now: datetime, group_tit
             break
         val = _fit(d, val, f_st, (rx - lx_) * 0.45)
         wv = _tw(d, val, f_st)
-        lab = _fit(d, lab, f_st, (rx - lx_) - wv - 24)
-        wl = _text(d, rx, sy, lab, f_st, INK, "r")
+        room_l = (rx - lx_) - wv - 24
+        # نام بلند: اول فونت کوچک می‌شود، فقط در بدترین حالت «…»
+        f_lab = next((_font("body", s) for s in (24, 22, 20, 18) if _tw(d, lab, _font("body", s)) <= room_l),
+                     _font("body", 18))
+        lab = _fit(d, lab, f_lab, room_l)
+        wl = _text(d, rx, sy + (24 - f_lab.size) // 2, lab, f_lab, INK, "r")
         _text(d, lx_, sy, val, f_st, INK, "l")
         for xx in range(int(lx_ + wv + 10), int(rx - wl - 8), 9):     # نقطه‌چین بین عنوان و عدد
             d.ellipse([xx, sy + 25, xx + 2, sy + 27], fill=INK)
@@ -902,34 +1092,34 @@ def render_poster(ed: dict, stats: dict, issue_no: int, now: datetime, group_tit
     _text(d, mx1, y_c + 4, "کوتاه از همه جا", _font("bold", 30), RED, "r")
     my = y_c + 52
     for bl in brief_lines:
-        if my + 34 * len(bl) > y_c + box_h - 6:
+        if my + lb(sz_b) * len(bl) > y_c + box_h - 6:
             break
         d.rectangle([mx1 - 12, my + 12, mx1, my + 24], fill=RED)
         for ln in bl:
-            _text(d, mx1 - 24, my, ln, f_st, INK, "r")
-            my += 34
+            _text(d, mx1 - 24, my, ln, f_br, INK, "r")
+            my += lb(sz_b)
         my += 14
 
     # آگهی و هواشناسی
     lx = col_x[2]
     ly = y_c + 4
     if ad_lines:
-        ah = 50 + len(ad_lines) * 34 + 18
+        ah = 50 + len(ad_lines) * lb(sz_a) + 18
         d.rectangle([lx - colw, ly, lx, ly + ah], outline=INK, width=3)
         _text(d, lx - 14, ly + 8, "آگهی", _font("bold", 28), RED, "r")
         ay = ly + 48
         for ln in ad_lines:
             _text(d, lx - 14, ay, ln, f_ad, INK, "r")
-            ay += 34
+            ay += lb(sz_a)
         ly += ah + 22
-    if fc_lines and ly + 42 + 34 <= y_c + box_h:
+    if fc_lines and ly + 42 + lb(sz_a) <= y_c + box_h:
         _text(d, lx, ly, "هواشناسی گروه", _font("bold", 28), RED, "r")
         ly += 42
         for ln in fc_lines:
-            if ly + 34 > y_c + box_h:
+            if ly + lb(sz_a) > y_c + box_h:
                 break
             _text(d, lx, ly, ln, f_ad, INK, "r")
-            ly += 34
+            ly += lb(sz_a)
 
     # پاورقی
     fy = H - M - 44
@@ -996,7 +1186,9 @@ def build_edition(chat_id: int, group_title: str, issue_no: int, force: bool = F
     """(jpeg_bytes, caption) یا (None, دلیل)"""
     now = datetime.now(TEHRAN_TZ)
     rows = _fetch(chat_id, time.time() - NEWS_WINDOW_HOURS * 3600)
-    stats = compute_stats(rows)
+    stats = compute_stats(rows, _member_count(chat_id))
+    logger.info(f"[NEWS-DIAG] chat={chat_id} پیام={stats['total']} آیدی‌های متفاوت={stats['ids']} "
+                f"اسم‌های متفاوت={stats['names']} اعضای واقعی گروه={stats['member_count']} → اعضای فعال={stats['members']}")
     if stats["total"] < NEWS_MIN_MSGS and not force:
         return None, f"فقط {stats['total']} پیام بود (حداقل {NEWS_MIN_MSGS})"
     if stats["total"] < 3:
@@ -1007,6 +1199,9 @@ def build_edition(chat_id: int, group_title: str, issue_no: int, force: bool = F
         d = _parse_json(raw)
         if d:
             ed = _validate(d, rows)
+            _rm = scrub_numbers(ed, stats, rows)
+            if _rm:
+                logger.info(f"[NEWS] {_rm} مورد دارای عددِ ساختگی حذف/اصلاح شد")
             if not ed["lead"] or len(ed["articles"]) < 2:
                 ed = None
     except Exception as e:
