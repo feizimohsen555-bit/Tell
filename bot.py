@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-NOKHOD BOT v5.0.6  (نخود)
+NOKHOD BOT v5.0.7  (نخود)
 دستیار هوش مصنوعی گروه‌های تلگرام — AI assistant bot for Telegram groups.
 
 توجه برای هر کسی (یا هوش مصنوعی‌ای) که این فایل را می‌خواند:
@@ -2712,7 +2712,7 @@ def _err_cause(e, n: int = 110) -> str:
 
 
 from concurrent.futures import TimeoutError as _FutTimeout
-BOT_VERSION = "5.0.6"   # ورژن ربات؛ در پیام «ربات روشن شد» (خط دوم) نمایش داده می‌شود
+BOT_VERSION = "5.0.7"   # ورژن ربات؛ در پیام «ربات روشن شد» (خط دوم) نمایش داده می‌شود
 AI_BUILD = "2026-12-18-r36-agentfix"   # برای اطمینان از اینکه نسخهٔ جدید روی سرور آمده؛ در لاگ [AI] start و [STARTUP] چاپ می‌شود
 _AI_CALL_POOL = ThreadPoolExecutor(max_workers=48, thread_name_prefix="ai-call")
 from concurrent.futures import wait as _fut_wait, FIRST_COMPLETED as _FUT_FIRST
@@ -25800,6 +25800,10 @@ def ask_chand_ai(
         else:
             system = personality + "\n\n" + _CHAT_RULES + _STYLE_CASUAL_RULES
         system += "\n\n" + _AI_SCOPE_RULE
+        try:
+            system += "\n\n" + _capability_digest(compact=bool(compact))     # v5.0.7: حتی وقتی عکس ضمیمه است
+        except Exception:
+            pass
         system += "\n\n" + _AI_NAME_NOTE
         if _AI_SHOW_MODEL:
             system += "\n\n" + _AI_MODEL_TAG_NOTE
@@ -54239,6 +54243,215 @@ def _agent_force_group_admin(msg, reply_msg, question, hist, wait_msg, uid, urls
     return bool(getattr(st, "handled", False))
 
 
+# ============================================================
+# v5.0.7 — «منبع حقیقتِ توانایی‌ها» + محافظ ردِ اشتباهِ درخواست + پیش‌زمینهٔ بهتر برای فهمیدن نیت
+#   مشکل: وقتی عامل به هر دلیل (تایم‌اوت/بک‌آف/«chat» اشتباه) ابزار را اجرا نمی‌کرد، پیام به «نویسندهٔ جواب» می‌رسید که
+#   هیچ‌چیز از ابزارهای ربات نمی‌دانست (به‌ویژه وقتی عکس ضمیمه بود) و می‌گفت «ابزار ادیت ندارم، برو فتوشاپ».
+#   راه‌حل: ۱) یک فهرست قابلیت که خودکار از جدول ابزارهای «زنده» ساخته می‌شود و به نویسنده، مرحلهٔ فهمیدن و عامل می‌رسد؛
+#          ۲) اگر نویسنده با وجود ابزارِ مناسب «نمی‌تونم» گفت، یک بازبین جداگانه تشخیص می‌دهد و عامل با تذکرِ اجباری دوباره اجرا می‌شود؛
+#          ۳) بک‌آفِ عامل از مسیریابِ قدیمی جدا شد (قبلاً یک خطای مسیریاب ۲۰ تا ۳۰ ثانیه عامل را برای همه خاموش می‌کرد).
+#   .env:  CAP_RESCUE=0 (خاموشِ محافظِ ردِ اشتباه)  AGENT_BACKOFF_SEC=6  AGENT_STEP1_RETRY=0 (خاموشِ تلاشِ دومِ قدم ۱)
+# ============================================================
+_CAP_RESCUE_ON = (os.environ.get("CAP_RESCUE", "") or "1").strip().lower() not in ("0", "false", "off", "no")
+_AGENT_RETRY_ON = (os.environ.get("AGENT_STEP1_RETRY", "") or "1").strip().lower() not in ("0", "false", "off", "no")
+_AGENT_BACKOFF_SEC = _agent_num("AGENT_BACKOFF_SEC", 6, 0, 60)
+_AGENT_BACKOFF_UNTIL = 0.0
+
+# (ابزارها، توضیح فارسی برای نویسنده، توضیح انگلیسی برای عامل/فهمیدن) — یک گروه وقتی «در دسترس» است که حداقل یکی از ابزارهایش وجود داشته باشد
+_CAP_GROUPS = (
+    (("read_link",), "باز کردن و خواندن لینک (مقاله، پست، محصول، پین پینترست)",
+     "open and read links (articles, posts, products, Pinterest pins, image links)"),
+    (("web_search",), "جستجوی اینترنت برای خبر و چیزهای تازه",
+     "search the web for news and fresh facts"),
+    (("find_pictures",), "پیدا کردن و فرستادن عکس و والپیپر واقعی از پینترست",
+     "find and send REAL existing photos / wallpapers from Pinterest"),
+    (("make_image",), "ساختن عکس، پوستر، لوگو و بنر تازه با هوش مصنوعی",
+     "create brand-new pictures, posters, logos, banners with AI"),
+    (("edit_image",),
+     "ادیت عکس (تغییر لباس، رنگ، پس‌زمینه، سبک؛ حذف یا اضافه کردن چیز و آدم) و ترکیب تا ۴ عکس، مثلاً گذاشتن آدمِ یک عکس توی عکس دیگر یا کنار آدم‌های آن؛ "
+     "عکس‌ها می‌توانند ضمیمه، ریپلای یا از لینک پین باشند",
+     "EDIT pictures (clothes, colours, background, style, add/remove objects or people) and MERGE up to 4 pictures, e.g. put the person of one picture "
+     "into another picture or next to its people; the pictures may be attached, replied-to, or fetched from a Pinterest / image link"),
+    (("look_at_image",), "دیدن و توصیف عکس", "look at pictures and describe them"),
+    (("make_file", "read_file", "pptx_to_pdf"),
+     "ساخت فایل (pdf، docx، xlsx، txt، کد و ...)، خواندن فایل پیوست و تبدیل پاورپوینت به pdf",
+     "make files (pdf, docx, xlsx, txt, code ...), read attached documents, convert PowerPoint to PDF"),
+    (("find_place",), "پیدا کردن مکان و فرستادن نقشه", "find a place and send the map pin"),
+    (("transcribe_replied",), "تبدیل ویس و ویدیوپیام به متن", "turn voice / video notes into text"),
+    (("identify_song", "hear_song", "get_lyrics", "send_song"),
+     "شناسایی آهنگ از روی یک بیت یا از صدای ویدیو، متن آهنگ و فرستادن فایل آهنگ",
+     "identify songs (from a lyric line or from the audio of a video), lyrics, send song files"),
+    (("fix_code", "code_workspace", "run_code", "edit_code", "analyze_data", "audit_code"),
+     "بررسی و اصلاح فایل کد، اجرای کد و تحلیل داده‌های csv و xlsx و json",
+     "review / fix code files, run code, analyse csv / xlsx / json data"),
+    (("sports",), "نتیجه و برنامهٔ فوتبال و NBA", "football and NBA scores and fixtures"),
+    (("mention_user", "send_gif", "react"), "صدا زدن عضو گروه، فرستادن گیف، ری‌اکشن",
+     "call a group member, send a reaction GIF, put an emoji reaction"),
+    (("group_admin",), "مدیریت گروه (پین، حذف پیام، سکوت، بن، قفل‌ها و ...؛ فقط برای ادمین‌ها)",
+     "group moderation (pin, delete, mute, ban, locks ...; admins only)"),
+    (("edit_message",), "ویرایش پیام‌های خودم", "edit the bot's own earlier messages"),
+)
+_CAP_ALWAYS_FA = ("جواب دادن به هر سؤال و گپ، نوشتن، ترجمه، کد، ریاضی و مشاوره؛ قیمت ارز و طلا؛ آب‌وهوا؛ تحلیل عکسی که فرستاده یا ریپلای شده",)
+_CAP_ALWAYS_EN = ("answer any question, chat, write, translate, code, maths, advice; live prices (currency, gold, coins); weather; analyse a picture that is attached or replied to",)
+_CAP_CANNOT_FA = (
+    "ساخت ویدیوی تازه (فقط عکس می‌سازم؛ ویدیوی لینک‌ها را می‌توانم دانلود کنم)",
+    "تماس تلفنی یا صوتی زنده",
+    "دیدن صفحه‌هایی که لاگین می‌خواهند (پیج خصوصی، ایمیل، حساب بانکی)",
+    "کار بیرون از تلگرام (پرداخت، خرید، ارسال ایمیل)",
+)
+_CAP_CANNOT_EN = (
+    "make brand-new VIDEO (only pictures; videos behind links can be downloaded)",
+    "live phone / voice calls",
+    "see pages that need a login (private profiles, e-mail, bank accounts)",
+    "act outside Telegram (payments, purchases, sending e-mail)",
+)
+_CAP_CACHE = {}
+
+
+def _cap_split(tools=None):
+    """(گروه‌های در دسترس, گروه‌های خاموش) از روی جدول ابزارهای زنده."""
+    if tools is None:
+        try:
+            tools = _agent_tool_table()
+        except Exception:
+            tools = {}
+    on, off = [], []
+    for g in _CAP_GROUPS:
+        (on if any(t in tools for t in g[0]) else off).append(g)
+    return on, off, tools
+
+
+def _capability_digest(compact: bool = False) -> str:
+    """فهرستِ واقعیِ توانایی‌ها برای «نویسندهٔ جواب» (فارسی). همیشه در پرامپت می‌آید، حتی وقتی عکس ضمیمه است."""
+    try:
+        on, off, tools = _cap_split()
+        key = ("fa", compact, tuple(sorted(tools)))
+        c = _CAP_CACHE.get(key)
+        if c is not None:
+            return c
+        if compact:
+            can = "؛ ".join(g[1].split(" (")[0] for g in on)
+            txt = ("توانایی‌های واقعی ربات (منبع حقیقت): " + _CAP_ALWAYS_FA[0] + "؛ " + can + ". "
+                   "نمی‌توانم: " + "؛ ".join(x.split(" (")[0] for x in _CAP_CANNOT_FA) + ". "
+                   "نویسندهٔ جواب خودش ابزار اجرا نمی‌کند؛ اگر کاربر کاری خواست که در این فهرست هست و انجام نشده، هرگز نگو «ابزار ندارم» یا «برو فتوشاپ / برنامهٔ ادیت / هوش مصنوعی دیگه»؛ "
+                   "فقط بگو دقیقاً چه چیزی لازم است (مثلاً عکس را همراه درخواست بفرستد یا ریپلای کند، یا لینک را بفرستد). اول جواب ساعت یا برچسب زمان ننویس.")
+        else:
+            lines = ["توانایی‌های واقعی ربات (منبع حقیقت؛ دربارهٔ توانایی خودت فقط از همین فهرست حرف بزن):",
+                     "می‌توانم: " + _CAP_ALWAYS_FA[0] + "؛ " + "؛ ".join(g[1] for g in on) + "."]
+            if off:
+                lines.append("الان خاموش یا در دسترس نیست: " + "؛ ".join(g[1].split(" (")[0] for g in off) + ".")
+            lines.append("نمی‌توانم: " + "؛ ".join(_CAP_CANNOT_FA) + ".")
+            lines.append("قوانین: (۱) تو نویسندهٔ جواب هستی و خودت ابزار اجرا نمی‌کنی؛ ابزارها قبل از جواب تو توسط عامل اجرا می‌شوند. "
+                         "(۲) اگر کاربر کاری خواست که در «می‌توانم» هست و در این پیام انجام نشده، هرگز نگو «ابزار ادیت ندارم» یا «برو فتوشاپ / برنامهٔ ادیت / ابزار هوش مصنوعی دیگه»؛ "
+                         "بگو دقیقاً چه چیزی لازم است تا انجام شود (مثلاً عکس را همراه درخواست بفرستد یا روی آن ریپلای کند، یا لینک را بفرستد) و بگو دوباره بنویسد. "
+                         "(۳) اگر چیزی در هیچ‌کدام از فهرست‌ها نیست حدس نزن؛ بگو مطمئن نیستم. "
+                         "(۴) اول جواب ساعت یا برچسب زمان (مثل 00:36) ننویس؛ آن فقط برچسب پیام‌های قبلی است.")
+            txt = "\n".join(lines)
+        _CAP_CACHE[key] = txt
+        return txt
+    except Exception:
+        return ""
+
+
+def _capability_digest_en(tools=None) -> str:
+    """همان فهرست برای عامل و مرحلهٔ فهمیدن (انگلیسی)."""
+    try:
+        on, off, tools = _cap_split(tools)
+        key = ("en", tuple(sorted(tools)))
+        c = _CAP_CACHE.get(key)
+        if c is not None:
+            return c
+        lines = ["CAPABILITIES (the bot's real abilities; the single source of truth about what it can and cannot do)",
+                 "CAN: " + "; ".join(list(_CAP_ALWAYS_EN) + [g[2] for g in on]) + ".",
+                 ("NOT AVAILABLE RIGHT NOW: " + "; ".join(g[2].split(" (")[0] for g in off) + ".") if off else "",
+                 "CANNOT: " + "; ".join(_CAP_CANNOT_EN) + "."]
+        txt = "\n".join(x for x in lines if x)
+        _CAP_CACHE[key] = txt
+        return txt
+    except Exception:
+        return ""
+
+
+_LEAD_CLOCK_RE = re.compile(r"^\s*[\[(]?[0-9۰-۹]{1,2}[:٫][0-9۰-۹]{2}(?::[0-9۰-۹]{2})?[\])]?\s*[،,:：\-–—]\s*(?=\S)")
+_LEAD_CLOCK_BR_RE = re.compile(r"^\s*[\[(][0-9۰-۹]{1,2}:[0-9۰-۹]{2}(?::[0-9۰-۹]{2})?[\])]\s*(?=\S)")
+
+
+def _strip_leading_clock(text):
+    """مدل گاهی برچسبِ زمانِ پیام‌های قبلی را اولِ جواب تقلید می‌کند («00:36، راستش ...»)؛ فقط همان برچسبِ اول برداشته می‌شود."""
+    try:
+        if not isinstance(text, str) or not text:
+            return text
+        t = _LEAD_CLOCK_RE.sub("", text, count=1)
+        if t == text:
+            t = _LEAD_CLOCK_BR_RE.sub("", text, count=1)
+        return t if t.strip() else text
+    except Exception:
+        return text
+
+
+# ---- محافظِ «ردِ اشتباه»: نویسنده گفت «نمی‌تونم» ولی یکی از ابزارهای ربات همان کار را انجام می‌دهد ----
+_CAP_STRONG_DENY_RE = re.compile(
+    r"فتوشاپ|برنامه ?های? ?(?:ادیت|ویرایش)|ابزار(?:ها)?ی? ?(?:ادیت|ویرایش|هوش ?مصنوعی)|ابزار[^.\n]{0,25}ندارم|"
+    r"قابلیت[^.\n]{0,25}ندارم|امکان[^.\n]{0,20}ندارم|photoshop", re.I)
+_CAP_WEAK_DENY_RE = re.compile(
+    r"ندارم|نمی ?تونم|نمی ?توانم|نمیتونم|نمیشه|نمی ?شه|قادر نیستم|بلد نیستم|امکانش نیست|\bI (?:can(?:'|’)?t|cannot|don(?:'|’)?t have)\b", re.I)
+_CAP_RESCUE_SYS = """You check a Persian Telegram bot for a WRONG REFUSAL.
+The bot owns the tools listed under TOOLS. A first stage decided not to run any tool, and a text writer then produced the DRAFT REPLY, which says the bot cannot do something or sends the person to other apps / programs.
+Decide: did the person's message ask for a concrete JOB that one of the listed tools really does, so that the refusal is wrong?
+Judge by meaning (Persian is informal: slang, typos, half sentences are normal). wrong_refusal=true only when ALL hold:
+(a) the person asked for a concrete job (not a question about abilities, not chat, not an opinion);
+(b) one listed tool does that job (merging / changing / combining pictures, putting a person into another picture = edit_image; a brand-new picture = make_image; a file = make_file; a link's content = read_link; a map = find_place ...);
+(c) the inputs that job needs exist: a picture attached or replied to, or a shared link, when the job needs one (see FACTS).
+If the draft refuses because an input is truly missing (no picture, no link) wrong_refusal=false.
+Output ONLY one JSON object: {"wrong_refusal": true | false, "tool": "<exact tool name or empty>", "job": "<the job in one short English phrase>"}"""
+
+
+def _cap_denial_rescue(msg, reply_msg, question, hist, wait_msg, uid, urls, lr_fut, has_img, own_img, reply_text) -> bool:
+    """True = کار با اجرای اجباریِ عامل انجام و فرستاده شد (جوابِ نویسنده نباید برود)."""
+    try:
+        if not (_CAP_RESCUE_ON and _AGENT_ON and isinstance(reply_text, str) and reply_text.strip() and len(reply_text) < 1800):
+            return False
+        if time.time() < _AGENT_BACKOFF_UNTIL:
+            return False
+        rt = reply_text.replace("\u200c", " ").replace("ي", "ی").replace("ك", "ک")
+        strong = bool(_CAP_STRONG_DENY_RE.search(rt))
+        weak = bool(_CAP_WEAK_DENY_RE.search(rt))
+        if not (strong or (weak and (has_img or urls))):
+            return False
+        if _is_capability_question(question):
+            return False
+        tools = _agent_tool_table()
+        names = ", ".join(sorted(t for t in tools if t not in ("answer", "finish")))
+        facts = (f"- a picture is attached to the message or to the replied-to message: {'yes' if has_img else 'no'}\n"
+                 f"- links shared: {len(urls or [])}")
+        blk = (f"USER MESSAGE:\n{(question or '')[:600]}\n\nDRAFT REPLY OF THE WRITER:\n{reply_text[:700]}\n\n"
+               f"TOOLS: {names}\n\nFACTS\n{facts}")
+        v = _ai_light_json(_CAP_RESCUE_SYS, blk, 9.0, max_tokens=250, think="minimal", quality=True)
+        if not (isinstance(v, dict) and v.get("wrong_refusal") is True):
+            return False
+        tool = _agent_resolve_tool(v.get("tool"), tools)
+        if not tool or tool in _AGENT_FREE_TOOLS:
+            return False
+        job = re.sub(r"\s+", " ", str(v.get("job") or "")).strip()[:160]
+        logger.info(f"[CAP-RESCUE] ردِ اشتباه گرفته شد؛ اجرای اجباری {tool} | job={job!r} | q={(question or '')[:70]!r}")
+        note = (f"The person's message IS a request ({job or 'a job for one of your tools'}). A text writer wrongly replied that the bot cannot do it. "
+                f"You MUST run `{tool}` now (chain read_link first when a linked picture is needed). Do not `answer` with a refusal; "
+                f"if the job truly lacks an input, `finish` with ONE short Persian line naming exactly what to send.")
+        ag = _agent_run(msg, reply_msg, question, hist, wait_msg, uid, urls, lr_fut, has_img, own_img, force_note=note)
+        return bool(ag is not None and ag.handled)
+    except Exception as e:
+        logger.warning(f"[CAP-RESCUE] failed: {_err_cause(e)}")
+        return False
+
+
+_AGENT_CAP_NOTE = """
+CAPABILITY HONESTY (you are the only stage that can DO things)
+1. The writer behind `answer` cannot run tools. If the person asked for a job that one of YOUR tools does, `answer` is the wrong move: it produces «I can't / I have no editor / use Photoshop» replies. Run the tool.
+2. Judge what is possible from the CAPABILITIES list below, never from habit. If a job is not in it, say so honestly with `finish`; do not guess, and do not send people to other apps when one of your tools fits.
+3. A job that lacks an input (no picture attached, no link) is NOT impossible: `finish` with ONE short Persian line asking for exactly that one thing.
+4. When the message is a request, the person's own wording is never evidence that it is impossible: they do not know your tool names.
+"""
+
 _AGENT_PROMPT_HEAD = """You are the brain of «نخود» (Nokhod), a Persian-speaking assistant living in a Telegram group chat. Here you do NOT write the chat reply yourself; you decide what to DO, step by step, like a capable human assistant who has a browser, eyes and a Pinterest account.
 
 Every turn output exactly ONE raw JSON object and nothing else (no markdown): {"thought": "<max 25 words>", "action": "<tool name>", "args": {...}, "react": "<optional: ONE emoji, see 8l>", "plan": ["<optional, only when the message holds several asks: the tools you expect to use, in order>"], "more": false}
@@ -54289,6 +54502,8 @@ User replies to a picture: «یه عکس مثل این بساز» -> look_at_ima
 User replies to a picture (yours or anyone's): «لباسشو قرمز کن و پس‌زمینه رو بکن ساحل» -> {"thought":"edit the replied picture","action":"edit_image","args":{"prompt":"Change the dress to red and replace the background with a beach. Keep everything else unchanged."}}
 User replies to a picture you created: «اینو انیمه‌ای کن» -> {"thought":"restyle my own picture","action":"edit_image","args":{"prompt":"Redraw image 0 in anime style, keeping the same subject and composition."}}
 User sends two pictures with caption «اینو بذار تو محیط اون یکی» -> {"thought":"merge pictures","action":"edit_image","args":{"prompt":"Place the subject of image 0 into the environment of image 1."}}
+User attaches a photo of himself and shares a Pinterest link: «این عکس منه، این عکسو دانلود کن و منو ببر تو عکس پیش بیلی <pin link>» -> read_link {"url":"<that link>"} -> {"thought":"put the person of the attached photo into the linked photo","action":"edit_image","args":{"prompt":"Place the person from image 0 into image 1 next to the person already there, keeping both faces and the scene of image 1 natural."}}
+User replies to a photo of a girl: «بذارش کنار اون عکس <pin link>» -> read_link {"url":"<that link>"} -> {"thought":"merge replied photo with the linked one","action":"edit_image","args":{"prompt":"Place the person from image 0 into image 1 next to the people already there."}}
 User: «لوگوی یه کافه به اسم Moon بکش» -> {"thought":"create a logo","action":"make_image","args":{"prompt":"A logo for a cafe named Moon","size":"square"}}
 User: «یه پوستر تولد با نوشتهٔ تولدت مبارک نیما بساز» -> {"thought":"poster, the text must stay exact","action":"make_image","args":{"prompt":"A birthday poster with the text \"تولدت مبارک نیما\"","size":"portrait"}}
 User: «یه بنر افقی برای فروش ویژه طراحی کن» -> {"thought":"banner, landscape, no text given","action":"make_image","args":{"prompt":"A horizontal banner for a special sale","size":"landscape"}}
@@ -54498,6 +54713,7 @@ Decide in this order:
 - a NEW AI-made picture (بساز، بکش، طراحی کن، لوگو، پوستر، «مثل این بساز») = make_image
 - an EXISTING real photo, wallpaper or idea («عکس X»، بیار، پیدا کن، سرچ کن، پینترست) = find_pictures
 - a CHANGE to a picture that is attached, replied to or made by you = edit_image (never make_image, never find_pictures)
+- COMBINING pictures / putting a person or object from one picture into another / «منو ببر تو عکس X» / «بذارش کنار اون» / «بچسبونشون به هم» = edit_image. A picture that comes from a LINK (Pinterest pin, image URL) joins the attached ones only after read_link, so: read_link FIRST, then edit_image (image 0 = the attached or replied-to picture, image 1 = the linked one)
 - what is IN a picture, or in the picture of a link = look_at_image (read_link first for a link); a plain question about an attached picture = `answer` (the writer already sees it)
 - what a link says = read_link; fresh or unknown facts, news, people, products = web_search; settled knowledge = `answer`; live prices (currency, gold, coins, oil) = `answer` with market_data=true; weather = `answer` with weather=true
 - SEND / download a song = send_song; the name or singer from a lyric = identify_song; the song playing inside a video / reel link = hear_song; the lyric TEXT = get_lyrics
@@ -54514,6 +54730,7 @@ Decide in this order:
 - `answer` vs `finish`: `answer` hands the job to the writer (anything that needs real content); `finish` is YOUR own 1-3 Persian lines (an honest «can't do that», one short question back). Never `finish` with empty text and never use it to claim that something was done.
 - «پین» is a Telegram pin (group_admin) when it is an order about a message; it means a Pinterest photo only when a picture is wanted.
 - group_admin vs `answer`: an ORDER to do it now = group_admin; a question, complaint or discussion about moderation = `answer`.
+- NEVER refuse a job that a listed tool does («I have no tool», «use Photoshop / another editing app / another AI»): run the tool. If the job lacks an input (no picture, no link) use `finish` with ONE short Persian line naming exactly what to send.
 4. When two tools both seem to fit, take the one whose OUTPUT matches what the person will see, and never run both «to be safe».
 """
 
@@ -54566,7 +54783,7 @@ def _agent_system_prompt_v2(tools: dict) -> str:
         p = _agent_prompt_filter(base, tools)
         have = set(tools)
         router = "\n".join(l for l in _AGENT_ROUTER_NOTE.split("\n") if not (_agent_line_refs(l) - have))
-        p = p + router + _AGENT_MULTI_NOTE
+        p = p + router + _AGENT_MULTI_NOTE + _AGENT_CAP_NOTE + "\n" + _capability_digest_en(tools) + "\n"
         _AGENT_PROMPT_CACHE2[key] = p
     return p
 
@@ -54649,6 +54866,11 @@ def _agent_block(st: "_AgentState", step: int, force_final: bool, tools: dict) -
                            + repr(_g.get("prompt", ""))[:700] + "  -> any change the user asks for on it = edit_image (not make_image).")
         if st.has_img and "edit_image" in tools:
             env.append("- A picture is available to MODIFY: use edit_image for any change request on it.")
+        _unread = [u for u in st.allowed_urls if u not in st.link_done]
+        if st.has_img and _unread and ("edit_image" in tools or "look_at_image" in tools) and "read_link" in tools:
+            env.append("- The user attached picture(s) AND shared link(s) that are not read yet. If the request uses the linked picture "
+                       "(download it, put / merge / replace something using it, 'like that one'), call read_link FIRST so the link's picture joins the attached ones "
+                       "(image 0 = attached or replied-to, image 1 = from the link), then edit_image or look_at_image.")
     except Exception:
         pass
     try:
@@ -54792,12 +55014,32 @@ Mentioning or naming a thing is NEVER a request for it. If you are unsure betwee
 kind=chat is a strong claim (every tool gets closed for this message), so choose it ONLY when you are sure nothing is asked of the bot. A short, sloppy, slangy or half-finished sentence that could be an order or a wish addressed to the bot (or that continues an earlier order to it) is NOT chat."""
 
 
+_AGENT_UNDERSTAND_EXTRA = """
+CAPABILITY RULES (the message may end with FACTS ABOUT THIS MESSAGE and the bot's CAPABILITIES; use them)
+1. If what the person wants is something a listed capability does, it is kind=request, even when the sentence is short, slangy, polite, or a half sentence / wish. Examples of requests: «منو ببر تو عکس X», «اینو بذار کنار اون», «بچسبونشون به هم», «این عکسو دانلود کن و ...», «لباسشو عوض کن». Putting, moving or merging a person or object into another picture, combining two pictures, or fetching a linked picture and changing it is ONE request (picture editing); it is never plain chat.
+2. The rule «between question and request choose question» applies ONLY when the bot has no capability for the thing. When a capability fits, choose request.
+3. A message that only asks WHETHER the bot can do something stays kind=question.
+4. Never decide that something is impossible: that is not your job. Just describe what the person wants."""
+_AGENT_UNDERSTAND_SYS = _AGENT_UNDERSTAND_SYS + _AGENT_UNDERSTAND_EXTRA
+
+
+def _agent_understand_facts(st) -> str:
+    try:
+        pin = any(("pin.it" in u or "pinterest." in u) for u in st.allowed_urls)
+        return ("\n\nFACTS ABOUT THIS MESSAGE\n"
+                f"- a picture is attached to the user's message or to the message they replied to: {'yes' if st.has_img else 'no'}\n"
+                f"- links shared: {len(st.allowed_urls)}" + (" (including a Pinterest pin; its picture can be fetched)" if pin else "") + "\n\n"
+                + _capability_digest_en())
+    except Exception:
+        return ""
+
+
 def _agent_understand(st: "_AgentState"):
     """مرحلهٔ «فهمیدن» قبل از تصمیم: {'meaning','kind','request','tasks','gif'} یا None (در دسترس نبود ⇒ بدون محدودیت)."""
     if not _AGENT_UNDERSTAND_ON:
         return None
     try:
-        user_p = _uni_user_block(st.question, st.hist, st.reply_msg, None, None, None)[:3000]
+        user_p = _uni_user_block(st.question, st.hist, st.reply_msg, None, None, None)[:3000] + _agent_understand_facts(st)
         d = _ai_light_json(_AGENT_UNDERSTAND_SYS, user_p, 9.0, max_tokens=1200, think="minimal", quality=True)
     except Exception as e:
         logger.warning(f"[UNDERSTAND] failed: {_err_cause(e)}")
@@ -54953,16 +55195,18 @@ def _agent_done_note(st: "_AgentState") -> str:
     return "\n".join(lines)
 
 
-def _agent_run(msg, reply_msg, question, hist, wait_msg, uid, urls, lr_fut, has_img, own_img=False):
+def _agent_run(msg, reply_msg, question, hist, wait_msg, uid, urls, lr_fut, has_img, own_img=False, force_note: str = ""):
     """حلقهٔ عامل. None = مدل در دسترس نبود (مسیر قدیمی ادامه می‌دهد)؛ وگرنه _AgentOutcome."""
-    global _AI_INTENT_BACKOFF_UNTIL
-    if not _AGENT_ON or not _AI_INTENT_ON or time.time() < _AI_INTENT_BACKOFF_UNTIL:
+    global _AGENT_BACKOFF_UNTIL
+    if not _AGENT_ON or not _AI_INTENT_ON or time.time() < _AGENT_BACKOFF_UNTIL:
         return None
     tools = _agent_tool_table()
     system = _agent_system_prompt_v2(tools)
     st = _AgentState(msg, reply_msg, question, hist, wait_msg, uid, urls, lr_fut, has_img)
     st.trace = _trace_start(st)                  # کارتِ زنده با دکمهٔ «لغو»
-    st.understanding = _agent_understand(st)     # اول معنیِ پیام فهمیده می‌شود، بعد تصمیم
+    if force_note:
+        st.sysnotes.append((1, force_note))      # v5.0.7: بازبینِ «ردِ اشتباه» می‌گوید این پیام درخواست است و ابزار باید اجرا شود
+    st.understanding = None if force_note else _agent_understand(st)     # اول معنیِ پیام فهمیده می‌شود، بعد تصمیم
     seen_calls = {}            # sig -> شمارهٔ قدم
     unk_nudges = skip_nudges = 0
     t0 = time.time()
@@ -54985,11 +55229,17 @@ def _agent_run(msg, reply_msg, question, hist, wait_msg, uid, urls, lr_fut, has_
             d = _ai_light_json(system, _blk, _tmo, max_tokens=1800, think=_think, quality=True)
         if st.trace is not None and st.trace.cancelled:
             return _AgentOutcome(handled=True)
+        if d is None and step == 1 and _AGENT_RETRY_ON and not force_note:
+            d = _ai_light_json(system, _blk, 9.0, max_tokens=1800, think="minimal", quality=True)     # v5.0.7: یک تلاشِ دوم قبل از کنار گذاشتنِ عامل
+            if d is not None:
+                logger.info("[AGENT] قدم ۱ با تلاشِ دوم جواب داد")
+            if st.trace is not None and st.trace.cancelled:
+                return _AgentOutcome(handled=True)
         if d is None:
             if step == 1:
                 if st.trace is not None:
                     st.trace.release()            # مسیر قدیمی ادامه می‌دهد؛ کارت بدون دکمهٔ لغو می‌ماند
-                _AI_INTENT_BACKOFF_UNTIL = time.time() + 20
+                _AGENT_BACKOFF_UNTIL = time.time() + _AGENT_BACKOFF_SEC     # v5.0.7: بک‌آفِ مستقل (قبلاً مشترک با مسیریاب: ۲۰ تا ۳۰ ثانیه)
                 logger.warning("[AGENT] مدل تصمیم‌گیر در دسترس نبود — مسیر قدیمی برای ۲۰ ثانیه")
                 return None
             logger.warning(f"[AGENT] مدل در قدم {step} جواب نداد؛ جواب با داده‌های جمع‌شده")
@@ -55695,6 +55945,13 @@ def handle_group_ai(msg: types.Message):
                 max_tokens=IMG_REPLY_MAX_TOKENS if imgs else 2500,
                 **_uni_kw,
             )
+            reply = _strip_leading_clock(reply)       # v5.0.7: «00:36، راستش ...» ← برچسبِ زمانِ تقلیدشده حذف می‌شود
+            try:                                      # v5.0.7: نویسنده «ابزار ندارم / برو فتوشاپ» گفت ولی ابزارِ مناسب هست ← اجرای اجباریِ عامل
+                if _cap_denial_rescue(msg, reply_msg, question, hist, wait_msg, uid, _lr_urls, _lr_fut,
+                                      bool(has_img or _own_img), _own_img, reply):
+                    return
+            except Exception as e:
+                logger.warning(f"[CAP-RESCUE] call failed: {_err_cause(e)}")
             # مارکر [[IMG: ...]] همیشه از متن (و ویس/حافظه) حذف می‌شود؛ حتی در جواب‌های عکس‌دار (مثلاً handoff به گروک)
             # که عکس پینترست نمی‌گیرند — وگرنه مارکر خام به کاربر نشان داده می‌شد.
             reply, _pin_qs = _pin_split_markers(reply)
