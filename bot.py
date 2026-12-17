@@ -2388,18 +2388,20 @@ def _parse_groq_models_env() -> list:
     """فقط نام مدل‌های واقعی — هر کلیدی که اشتباه در فیلد مدل باشد حذف می‌شود."""
     return _parse_model_list(
         "GROQ_MODEL", "GROQ_MODEL_FALLBACKS",
-        "qwen/qwen3.8-27b,openai/gpt-oss-120b",
+        "qwen/qwen3.8-27b,openai/gpt-oss-120b,openai/gpt-oss-20b",
         ("gsk_", "sk-or-"),
     )
 
 
 def _parse_groq_web_models_env() -> list:
     """مدل‌های گروک با جستجوی وب داخلی (compound) — فقط برای مسیر «بازار/اینترنت»."""
-    return _parse_model_list(
+    ms = _parse_model_list(
         "GROQ_WEB_MODEL", "GROQ_WEB_MODEL_FALLBACKS",
-        "groq/compound,groq/compound-mini",
+        "openai/gpt-oss-120b,openai/gpt-oss-20b",
         ("gsk_", "sk-or-"),
     )
+    # groq/compound از ۲۱ سپتامبر ۲۰۲۶ خاموش شده
+    return [m for m in ms if "compound" not in m] or ["openai/gpt-oss-120b"]
 
 
 def _parse_gemini_keys_env() -> list:
@@ -2412,7 +2414,7 @@ def _parse_gemini_models_env() -> list:
     return _parse_model_list(
         "GEMINI_MODEL", "GEMINI_MODEL_FALLBACKS",
         # مدل‌های کامل اول (جواب دقیق‌تر)، lite فقط فالبک وقتی مدل اصلی شلوغ/کند بود
-        "gemini-3.6-flash,gemini-3.5-flash,gemini-3.5-flash-lite,gemini-3.1-flash-lite",
+        "gemini-3.8-flash,gemini-3.6-flash,gemini-3.5-flash-lite,gemini-3.1-flash-lite",
         ("gsk_", "sk-or-", "AIza", "AQ."),
     )
 
@@ -2422,7 +2424,7 @@ def _parse_openrouter_models_env() -> list:
     return _parse_model_list(
         "OPENROUTER_MODEL", "OPENROUTER_MODEL_FALLBACKS",
         # ارزان‌ترها اول (در حالت «خودکار» اگر جمینی و گروک جواب ندادند همین‌ها مصرف می‌شوند)؛ گران‌ها با انتخاب از منوی /مدل
-        "deepseek/deepseek-v4-pro,qwen/qwen3.7-plus,moonshotai/kimi-k3,openai/gpt-5.5,anthropic/claude-sonnet-5,x-ai/grok-4.3",
+        "deepseek/deepseek-v4-pro,qwen/qwen3.7-plus,moonshotai/kimi-k3,openai/gpt-5.5,anthropic/claude-sonnet-5,x-ai/grok-4.7,x-ai/grok-4.3",
         ("gsk_", "AIza", "AQ.", "sk-", "sk_"),
     )
 
@@ -19638,7 +19640,7 @@ def _ai_models_for(provider: str, route: str, web: bool) -> list:
     base = list(GROQ_MODEL_FALLBACKS or [GROQ_MODEL])
     if route == "market" and web:
         # اول مدل‌های دارای جستجوی وب؛ اگر رد شدند (404/400) همان مدل‌های معمولی + داده زنده
-        return [m for m in GROQ_WEB_MODELS if m not in base] + base
+        return list(GROQ_WEB_MODELS) + [m for m in base if m not in GROQ_WEB_MODELS]
     return base
 
 
@@ -25419,7 +25421,7 @@ _AI_MODEL_NAMES = {
     "gpt-oss-20b": "GPT-OSS 20B", "deepseek-v4-pro": "DeepSeek V4 Pro", "deepseek-v4-flash": "DeepSeek V4 Flash",
     "kimi-k3": "Kimi K3", "kimi-k2.6": "Kimi K2.6", "claude-sonnet-5": "Claude Sonnet 5", "claude-opus-5": "Claude Opus 5",
     "qwen3.7-plus": "Qwen 3.7 Plus", "qwen3.8-27b": "Qwen 3.8 27B", "qwen3.8-max": "Qwen 3.8 Max",
-    "grok-4.3": "Grok 4.3", "grok-4.20": "Grok 4.20", "glm-5.3": "GLM 5.3",
+    "grok-4.7": "Grok 4.7", "grok-4.3": "Grok 4.3", "grok-4.20": "Grok 4.20", "glm-5.3": "GLM 5.3",
 }
 
 
@@ -25940,7 +25942,7 @@ def ask_chand_ai(
                                               if provider == "gemini" else _AI_GROQ_READ_SEC),
                                              _deadline - time.time())))),
                         vision=bool(images),
-                        search_web=bool(_gem_native and provider == "gemini"),
+                        search_web=bool(_gem_native and (provider == "gemini" or (provider == "groq" and model in GROQ_WEB_MODELS))),
                         think=("minimal" if _compact_on else None),
                     )
                     if r.status_code == 200:
