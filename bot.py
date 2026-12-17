@@ -2413,8 +2413,10 @@ def _parse_gemini_models_env() -> list:
     برای عوض‌کردن: GEMINI_MODEL و/یا GEMINI_MODEL_FALLBACKS را در .env بگذار."""
     return _parse_model_list(
         "GEMINI_MODEL", "GEMINI_MODEL_FALLBACKS",
-        # مدل‌های کامل اول (جواب دقیق‌تر)، lite فقط فالبک وقتی مدل اصلی شلوغ/کند بود
-        "gemini-3.8-flash,gemini-3.6-flash,gemini-3.5-flash-lite,gemini-3.1-flash-lite",
+        # مدل‌های کامل اول (جواب دقیق‌تر)، lite فقط فالبک وقتی مدل اصلی شلوغ/کند بود.
+        # 3.6 اول: همان مدلی که در نسخهٔ پایدار (bot22) عامل و پاسخ‌ها را سریع و درست می‌داد (gemini-3.5-flash فقط alias همین 3.6 بود).
+        # 3.8 دوم: کیفیت بالاتر ولی کندتر (مهلتِ تلاشِ مدل اول را می‌خورد)؛ برای امتحانش GEMINI_MODEL=gemini-3.8-flash را در .env بگذار.
+        "gemini-3.6-flash,gemini-3.8-flash,gemini-3.5-flash-lite,gemini-3.1-flash-lite",
         ("gsk_", "sk-or-", "AIza", "AQ."),
     )
 
@@ -2711,7 +2713,7 @@ def _err_cause(e, n: int = 110) -> str:
 
 from concurrent.futures import TimeoutError as _FutTimeout
 BOT_VERSION = "5.0.6"   # ورژن ربات؛ در پیام «ربات روشن شد» (خط دوم) نمایش داده می‌شود
-AI_BUILD = "2026-12-16-r35-voicefast-purge-nick"   # برای اطمینان از اینکه نسخهٔ جدید روی سرور آمده؛ در لاگ [AI] start و [STARTUP] چاپ می‌شود
+AI_BUILD = "2026-12-18-r36-agentfix"   # برای اطمینان از اینکه نسخهٔ جدید روی سرور آمده؛ در لاگ [AI] start و [STARTUP] چاپ می‌شود
 _AI_CALL_POOL = ThreadPoolExecutor(max_workers=48, thread_name_prefix="ai-call")
 from concurrent.futures import wait as _fut_wait, FIRST_COMPLETED as _FUT_FIRST
 
@@ -45425,7 +45427,7 @@ def _agent_num(name: str, default: float, lo: float, hi: float) -> float:
 
 _AGENT_MAX_STEPS = int(_agent_num("AGENT_MAX_STEPS", 8, 2, 8))
 _AGENT_TOTAL_SEC = _agent_num("AGENT_TOTAL_SEC", 120, 15, 150)
-_AGENT_STEP_TIMEOUT = _agent_num("AGENT_STEP_TIMEOUT_SEC", 20, 4, 30)
+_AGENT_STEP_TIMEOUT = _agent_num("AGENT_STEP_TIMEOUT_SEC", 14, 4, 30)
 _AGENT_THINK = (os.environ.get("AGENT_THINK", "") or "low").strip().lower()
 if _AGENT_THINK not in ("off", "minimal", "low", "medium", "high"):
     _AGENT_THINK = "low"
@@ -54428,6 +54430,11 @@ _AGENT_CONT_SEC = _agent_num("AGENT_CONT_SEC", 60, 10, 150)
 _AGENT_PLAN_THINK = (os.environ.get("AGENT_PLAN_THINK", "") or "medium").strip().lower()
 if _AGENT_PLAN_THINK not in ("off", "minimal", "low", "medium", "high"):
     _AGENT_PLAN_THINK = "medium"
+try:    # تنظیمات «مؤثر» عامل (بعد از اعمال .env) — اگر .env مقادیر کد را بازنویسی کرده باشد همین‌جا دیده می‌شود
+    logger.info(f"[AGENT-CFG] gemini_models={list(GEMINI_MODELS)[:3]} step_timeout={_AGENT_STEP_TIMEOUT}s "
+                f"total={_AGENT_TOTAL_SEC}s plan_think={_AGENT_PLAN_THINK} think={_AGENT_THINK} max_steps={_AGENT_MAX_STEPS}")
+except Exception:
+    pass
 
 # همهٔ نام‌های ممکنِ ابزار (برای فیلترِ پرامپت)
 _AGENT_ALL_TOOLS = frozenset((
@@ -54791,7 +54798,7 @@ def _agent_understand(st: "_AgentState"):
         return None
     try:
         user_p = _uni_user_block(st.question, st.hist, st.reply_msg, None, None, None)[:3000]
-        d = _ai_light_json(_AGENT_UNDERSTAND_SYS, user_p, 12.0, max_tokens=1200, think="minimal", quality=True)
+        d = _ai_light_json(_AGENT_UNDERSTAND_SYS, user_p, 9.0, max_tokens=1200, think="minimal", quality=True)
     except Exception as e:
         logger.warning(f"[UNDERSTAND] failed: {_err_cause(e)}")
         return None
