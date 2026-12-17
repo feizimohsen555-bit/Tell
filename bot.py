@@ -18507,8 +18507,10 @@ class _Trace:
 
     def think(self, text: str):
         with self.lock:
-            if not self.closed and self.phase != text:
-                self.phase, self.dirty = text, True
+            if self.closed or self.phase == text:
+                return
+            self.phase, self.dirty = text, True
+        self.flush()      # فوراً نشان بده (اگر فاصلهٔ ویرایش اجازه بدهد)؛ وگرنه نخِ زنده در چند ثانیهٔ بعد می‌فرستد
 
     def status(self, text: str):
         """متنِ پیام انتظارِ قدیمی: زیرمتنِ مرحلهٔ در حال اجرا (حالت عامل) یا یک مرحلهٔ تازه."""
@@ -41700,7 +41702,21 @@ def _lr_read_one(url: str, deadline: float) -> dict:
             pin_fut = _LR_SUB_POOL.submit(_lr_pin_job, url)
         except Exception as e:
             logger.info(f"[LINK] pin submit failed: {_err_cause(e)}")
-    final, ctype, data, err = _lr_get(url, deadline, _LR_MAX_HTML)
+    # پینترست: ماژول pinterest_link عکس پین را مستقیم و سریع می‌گیرد؛ خودِ صفحهٔ pin.it/pinterest.com روی سرور اغلب کند یا
+    # بلاک است و قبلاً کل مهلت (۲۵ ثانیه) را می‌خورد، حتی وقتی عکس پین از ثانیهٔ چندم آماده بود. پس اول منتظر پین می‌مانیم
+    # و اگر عکسش رسید، صفحه را اصلاً نمی‌خوانیم.
+    _pin_done = None
+    if pin_fut is not None:
+        try:
+            _pin_done = pin_fut.result(timeout=min(14.0, max(1.0, deadline - time.monotonic())))
+        except Exception as e:
+            logger.info(f"[LINK] عکس پین زود آماده نشد؛ صفحه هم امتحان می‌شود: {_err_cause(e)}")
+            _pin_done = None
+    if _pin_done and _pin_done[0] and _pin_done[1]:
+        final, ctype, data, err = url, "", b"", "pin"          # err پر ⇒ شاخه‌های خواندن صفحه رد می‌شوند؛ پایین‌تر پاک می‌شود
+        logger.info("[LINK] پین مستقیم گرفته شد؛ خواندن صفحهٔ پینترست رد شد")
+    else:
+        final, ctype, data, err = _lr_get(url, deadline, _LR_MAX_HTML)
     res["final"] = final
     pg = None
     if not err and (ctype or "").lower().startswith("image/"):
@@ -41737,7 +41753,7 @@ def _lr_read_one(url: str, deadline: float) -> dict:
     pin_video = False
     if pin_fut is not None:
         try:
-            media, pin_img = pin_fut.result(timeout=max(1.0, deadline - time.monotonic() + 2))
+            media, pin_img = _pin_done if _pin_done else pin_fut.result(timeout=max(1.0, deadline - time.monotonic() + 2))
             if media:
                 mtitle = str(media.get("title") or "").strip()
                 if mtitle and not res["title"]:
@@ -44884,8 +44900,12 @@ def _light_json_extract(content: str):
 
 
 def _ai_light_json(system_prompt: str, user_block: str, timeout: float, max_tokens: int = 250, think: str = "minimal",
-                   per_min: float = 3.0, per_frac: float = 0.3):
-    """یک فراخوانی سبک و کوتاه‌مهلت به Gemini/Groq که یک دیکشنری JSON برمی‌گرداند (یا None). از همان کلیدها/کول‌داون‌ها."""
+                   per_min: float = 3.0, per_frac: float = 0.3, quality: bool = False):
+    """یک فراخوانی سبک و کوتاه‌مهلت به Gemini/Groq که یک دیکشنری JSON برمی‌گرداند (یا None). از همان کلیدها/کول‌داون‌ها.
+    quality=True (تصمیم‌های عامل: فهمیدن پیام / انتخاب ابزار): مدل‌های غیر-lite اول و مهلت هر تلاش بلندتر؛ مدل lite
+    در انتخاب ابزار و کارهای چندمرحله‌ای ضعیف است و فقط فالبک می‌شود."""
+    if quality:
+        per_min, per_frac = max(per_min, 5.0), max(per_frac, 0.6)
     messages = [{"role": "system", "content": system_prompt}, {"role": "user", "content": user_block}]
     deadline = time.time() + timeout
     for provider in ("gemini", "groq"):
@@ -44901,6 +44921,8 @@ def _ai_light_json(system_prompt: str, user_block: str, timeout: float, max_toke
         if not key:
             continue
         models = list(GEMINI_MODELS) if provider == "gemini" else list(GROQ_MODEL_FALLBACKS or [GROQ_MODEL])
+        if quality and provider == "gemini":
+            models = [m for m in models if "lite" not in m.lower()] + [m for m in models if "lite" in m.lower()]
         for model in models[:2]:
             remaining = deadline - time.time()
             if remaining < 0.8:
@@ -54767,7 +54789,7 @@ def _agent_understand(st: "_AgentState"):
         return None
     try:
         user_p = _uni_user_block(st.question, st.hist, st.reply_msg, None, None, None)[:3000]
-        d = _ai_light_json(_AGENT_UNDERSTAND_SYS, user_p, 9.0, max_tokens=380, think="minimal")
+        d = _ai_light_json(_AGENT_UNDERSTAND_SYS, user_p, 9.0, max_tokens=380, think="minimal", quality=True)
     except Exception as e:
         logger.warning(f"[UNDERSTAND] failed: {_err_cause(e)}")
         return None
@@ -54842,7 +54864,7 @@ def _agent_chat_veto(st: "_AgentState", act: str, args: dict, thought: str = "")
                + f"\n\nTOOL THE BOT WANTS TO RUN: {act} {_agent_short(_json_dumps(args or {}, ensure_ascii=False), 160)}"
                + (f"\nTHE BOT'S REASON: {_agent_short(thought, 200)}" if thought else "")
                + f"\nEARLIER READING (possibly wrong): {_u.get('meaning')!r}")
-        d = _ai_light_json(_AGENT_CHATVETO_SYS, blk, 8.0, max_tokens=300, think="minimal")
+        d = _ai_light_json(_AGENT_CHATVETO_SYS, blk, 8.0, max_tokens=300, think="minimal", quality=True)
     except Exception as e:
         logger.warning(f"[UNDERSTAND] second-opinion failed: {_err_cause(e)}")
     if not isinstance(d, dict) or "asked" not in d:
@@ -54894,7 +54916,7 @@ def _agent_more_check(st: "_AgentState", claimed: bool):
         blk.append("ALREADY SENT:\n" + ("\n".join(f"- {x}" for x in st.delivered) or "- (nothing)"))
         if st.failed:
             blk.append("FAILED / UNAVAILABLE:\n" + "\n".join(f"- {x}" for x in st.failed[-4:]))
-        d = _ai_light_json(_AGENT_MORE_SYS, "\n\n".join(blk), 8.0, max_tokens=250, think="minimal")
+        d = _ai_light_json(_AGENT_MORE_SYS, "\n\n".join(blk), 8.0, max_tokens=250, think="minimal", quality=True)
     except Exception as e:
         logger.warning(f"[AGENT] more-check failed: {_err_cause(e)}")
         return None
@@ -54947,11 +54969,11 @@ def _agent_run(msg, reply_msg, question, hist, wait_msg, uid, urls, lr_fut, has_
             _think, _tmo = _AGENT_PLAN_THINK, _AGENT_STEP_TIMEOUT + 6     # پیام چندکاره: قدم ۱ دقیق‌تر فکر می‌کند (plan)
         _blk = _agent_block(st, step, force_final, tools)
         if _think != _AGENT_THINK:
-            d = _ai_light_json(system, _blk, _tmo, max_tokens=1800, think=_think, per_frac=0.55)
+            d = _ai_light_json(system, _blk, _tmo, max_tokens=1800, think=_think, per_frac=0.55, quality=True)
             if d is None:                         # تفکرِ بیشتر کند/ناموفق بود: یک بار با تنظیمِ عادی (مسیرِ قدیمی بی‌دلیل فعال نشود)
-                d = _ai_light_json(system, _blk, _AGENT_STEP_TIMEOUT, max_tokens=1800, think=_AGENT_THINK)
+                d = _ai_light_json(system, _blk, _AGENT_STEP_TIMEOUT, max_tokens=1800, think=_AGENT_THINK, quality=True)
         else:
-            d = _ai_light_json(system, _blk, _tmo, max_tokens=1800, think=_think)
+            d = _ai_light_json(system, _blk, _tmo, max_tokens=1800, think=_think, quality=True)
         if st.trace is not None and st.trace.cancelled:
             return _AgentOutcome(handled=True)
         if d is None:
