@@ -2408,10 +2408,16 @@ def _parse_gemini_keys_env() -> list:
     return _extract_ai_keys("gemini")
 
 
+_GEM_ORDER_WARNED: set = set()
+
+
 def _parse_gemini_models_env() -> list:
     """مدل‌های جمینی به ترتیب اولویت. اگر نامی در دسترس نباشد (404/400) خودکار مدل بعدی امتحان می‌شود.
-    برای عوض‌کردن: GEMINI_MODEL و/یا GEMINI_MODEL_FALLBACKS را در .env بگذار."""
-    return _parse_model_list(
+    برای عوض‌کردن: GEMINI_MODEL و/یا GEMINI_MODEL_FALLBACKS را در .env بگذار.
+    نکته: اگر GEMINI_MODEL_FALLBACKS در .env باشد، لیست پیش‌فرض پایین «کاملاً» نادیده گرفته می‌شود و ترتیبِ .env حاکم است؛
+    اگر GEMINI_MODEL روی یک مدل lite باشد هم همان در صدر چتِ عادی می‌نشیند. عامل (Agent) به این ترتیب وابسته نیست:
+    _agent_gemini_models() همیشه مدل‌های غیر-lite را قطعاً قبل از lite می‌گذارد؛ ولی اینجا برای دیدنِ ریشه یک هشدار می‌دهیم."""
+    models = _parse_model_list(
         "GEMINI_MODEL", "GEMINI_MODEL_FALLBACKS",
         # مدل‌های کامل اول (جواب دقیق‌تر)، lite فقط فالبک وقتی مدل اصلی شلوغ/کند بود.
         # 3.6 اول: همان مدلی که در نسخهٔ پایدار (bot22) عامل و پاسخ‌ها را سریع و درست می‌داد (gemini-3.5-flash فقط alias همین 3.6 بود).
@@ -2419,6 +2425,16 @@ def _parse_gemini_models_env() -> list:
         "gemini-3.6-flash,gemini-3.8-flash,gemini-3.5-flash-lite,gemini-3.1-flash-lite",
         ("gsk_", "sk-or-", "AIza", "AQ."),
     )
+    try:
+        _fl = next((i for i, m in enumerate(models) if "lite" in m.lower()), None)
+        _lf = max((i for i, m in enumerate(models) if "lite" not in m.lower()), default=-1)
+        if _fl is not None and _fl < _lf and tuple(models) not in _GEM_ORDER_WARNED:
+            logger.warning(f"[AI-MODELS] در لیست جمینی مدلِ lite قبل از مدلِ کامل است: {models} — "
+                           f"چتِ عادی از همین ترتیب می‌رود (GEMINI_MODEL / GEMINI_MODEL_FALLBACKS در .env)؛ عامل خودش lite را آخر می‌گذارد")
+            _GEM_ORDER_WARNED.add(tuple(models))
+    except Exception:       # logger هنگام بارگذاری اولیه هنوز ساخته نشده باشد؛ دفعهٔ بعد (reload) لاگ می‌شود
+        pass
+    return models
 
 
 def _parse_openrouter_models_env() -> list:
@@ -19649,6 +19665,34 @@ def _ai_models_for(provider: str, route: str, web: bool) -> list:
 # کلید مرده (مثلاً «reported as leaked») تا یک ساعت از چرخه کنار می‌رود؛ مدلِ شلوغ (503/timeout) ۴۵ ثانیه.
 _AI_DEAD_KEYS: dict = {}
 _AI_MODEL_COOLDOWN: dict = {}
+_AI_CD_WHY: dict = {}       # (سرویس، مدل) → (دلیل، زمان) — فقط برای لاگ تشخیصی «چرا مدل اصلی کنار رفت»؛ روی رفتار اثری ندارد
+
+
+def _ai_cd_set(cd_key: tuple, secs: float, why: str) -> None:
+    """کول‌داون می‌گذارد (دقیقاً مثل قبل) و دلیلش را هم برای لاگ [AI-FALLBACK] / [AGENT-LITE] نگه می‌دارد."""
+    _AI_MODEL_COOLDOWN[cd_key] = time.time() + secs
+    _AI_CD_WHY[(cd_key[0], cd_key[1])] = (why, time.time())
+
+
+def _ai_cd_why_text(provider: str, model: str) -> str:
+    w = _AI_CD_WHY.get((provider, model))
+    return f"{w[0]} ({time.time() - w[1]:.0f}s پیش)" if w else "کول‌داونِ مسیر دیگر/نامشخص"
+
+
+def _ai_log_lite_fallback(provider: str, model: str, route: str, why: list, pref_model, upref, user_id) -> None:
+    """اگر جواب را یک مدل gemini-*lite داد، دلیلش را در logs/bot.log می‌نویسد (کنار خطوط [AI-CALL])."""
+    try:
+        if provider != "gemini" or "lite" not in str(model).lower():
+            return
+        if pref_model and pref_model == model and upref == provider:
+            reason = "انتخاب کاربر در منوی /مدل"
+        elif why:
+            reason = " | ".join(why)[:600]
+        else:
+            reason = "اولین مدلِ لیست بود (در GEMINI_MODEL / GEMINI_MODEL_FALLBACKS مدلِ کامل قبل از lite نیست)"
+        logger.warning(f"[AI-FALLBACK] route={route} provider={provider} model={model} user={user_id} ← {reason}")
+    except Exception:
+        pass
 try:
     # قبلاً ۱۲۰ ثانیه بود و با یک تایم‌اوت/۵۰۳ مدلِ سریع برای «همهٔ کلیدها» دو دقیقه کنار می‌رفت و ترافیک به مدل‌های کندتر
     # می‌افتاد؛ هرچه ربات بیشتر کار می‌کرد این اتفاق بیشتر تکرار می‌شد (افت تدریجی سرعت). حالا کوتاه و قابل‌تنظیم است.
@@ -25882,6 +25926,7 @@ def ask_chand_ai(
     _t_start = time.time()
     _tries = 0
     _skipped_cd = False
+    _fb_why: list = []          # دلیل کنار رفتنِ هر مدل (فقط برای لاگ [AI-FALLBACK] وقتی جواب از lite آمد)
     for provider in providers:
         if time.time() > _deadline:
             break
@@ -25934,7 +25979,8 @@ def ask_chand_ai(
                           _AI_MODEL_COOLDOWN.get((_cdp, model, key), 0))
                 if _cd > time.time():
                     _skipped_cd = True
-                    logger.info(f"[AI] skip {provider}/{model} (cooldown {_cd - time.time():.0f}s left)")
+                    _fb_why.append(f"{model}: کول‌داون ({_cd - time.time():.0f}s مانده) ← {_ai_cd_why_text(_cdp, model)}")
+                    logger.info(f"[AI] skip {provider}/{model} (cooldown {_cd - time.time():.0f}s left) :: {_ai_cd_why_text(_cdp, model)}")
                     continue
                 try:
                     _t_call = time.time()
@@ -26001,6 +26047,7 @@ def ask_chand_ai(
                                 f"took={time.time() - _t_call:.1f}s total={time.time() - _t_start:.1f}s tries={_tries}{_extra}"
                             )
                             _AI_MODEL_TL.label = _ai_model_label(provider, model)
+                            _ai_log_lite_fallback(provider, model, route, _fb_why, _pref_model, _upref, user_id)
                             return _ai_prettify_spacing(_ai_strip_opener(_ai_halfspace_join(_ai_colloquial_fix(content))))
                     elif r.status_code in (400, 401, 403) and _body_says_bad_key(r.text):
                         # کلید مرده/لو‌رفته (گوگل 400 یا 403 می‌دهد) — تا یک ساعت کنار بگذار و برو کلید بعدی
@@ -26011,7 +26058,8 @@ def ask_chand_ai(
                     elif r.status_code in (400, 404):
                         last_err = f"model {model} {r.status_code}"
                         _gone = 6 * 3600 if (model in GROQ_WEB_MODELS and r.status_code == 404) else _AI_MODELGONE_SEC   # compound بدون دسترسی: ۶ ساعت کنار
-                        _AI_MODEL_COOLDOWN[(_cdp, model)] = time.time() + _gone
+                        _ai_cd_set((_cdp, model), _gone, f"HTTP {r.status_code}")
+                        _fb_why.append(f"{model}: HTTP {r.status_code} {_err_brief(r.text, 70)}")
                         logger.warning(
                             f"[AI] model unavailable/rejected: {provider}/{model} {r.status_code} "
                             f"— skipped for {_gone}s :: {_err_brief(r.text)}"
@@ -26021,6 +26069,7 @@ def ask_chand_ai(
                         # «Request too large»: پرامپت (+max_tokens) از سقف توکن/دقیقهٔ مدل بیشتر است. کلید یا مدل مشکل ندارد،
                         # پس کولدان نمی‌گذاریم؛ یک بار با پرامپت فشرده (نمادهای کمتر، بدون قالب تحلیل، تاریخچهٔ کوتاه) دوباره همان مدل را امتحان می‌کنیم.
                         last_err = f"model {model} 413"
+                        _fb_why.append(f"{model}: HTTP 413 (پرامپت بزرگ)")
                         logger.warning(f"[AI] {provider}/{model} 413 request too large — compact={_compact_on}")
                         if not _compact_on and not images:
                             _compact_on = True
@@ -26036,14 +26085,16 @@ def ask_chand_ai(
                     elif r.status_code == 429:
                         # سقف نرخ معمولاً «به‌ازای هر مدل» است؛ مدل بعدی همین کلید را امتحان کن
                         last_err = f"model {model} 429"
-                        _AI_MODEL_COOLDOWN[(_cdp, model, key)] = time.time() + _AI_RATELIMIT_SEC
+                        _ai_cd_set((_cdp, model, key), _AI_RATELIMIT_SEC, "HTTP 429 (سهمیه/نرخ)")
+                        _fb_why.append(f"{model}: HTTP 429 (سهمیه/نرخ)")
                         logger.warning(f"[AI] rate-limited: {provider}/{model} — trying next model :: {_err_brief(r.text)}")
                         continue
                     elif r.status_code in (500, 502, 503, 504):
                         # «مدل شلوغ است» مشکل خودِ مدل است نه کلید: مدل بعدی را امتحان کن (قبلاً break می‌شد
                         # و مدل‌های جایگزین هیچ‌وقت امتحان نمی‌شدند)، و مدل شلوغ را چند ثانیه کنار بگذار
                         last_err = f"model {model} {r.status_code}"
-                        _AI_MODEL_COOLDOWN[(_cdp, model)] = time.time() + _AI_BUSY_SEC
+                        _ai_cd_set((_cdp, model), _AI_BUSY_SEC, f"HTTP {r.status_code} (شلوغ)")
+                        _fb_why.append(f"{model}: HTTP {r.status_code} (شلوغ)")
                         logger.warning(f"[AI] {provider}/{model} busy {r.status_code} — next model")
                         continue
                     else:
@@ -26059,7 +26110,8 @@ def ask_chand_ai(
                     break
                 except requests.exceptions.Timeout:
                     last_err = f"model {model} timeout"
-                    _AI_MODEL_COOLDOWN[(_cdp, model)] = time.time() + _AI_BUSY_SEC
+                    _ai_cd_set((_cdp, model), _AI_BUSY_SEC, "تایم‌اوت")
+                    _fb_why.append(f"{model}: تایم‌اوت (read≤{_AI_GEMINI_TIMEOUT:.0f}s)" if provider == "gemini" else f"{model}: تایم‌اوت")
                     logger.warning(f"[AI] {provider}/{model} timeout — next model")
                     continue
                 except Exception as e:
@@ -37574,6 +37626,10 @@ _PINLINK_FILLER = {
 }
 
 
+_PINLINK_EDIT_CUE_RE = re.compile(
+    r"ببر|بذار|بزار|بچسبون|ترکیب|کنار|ادیت|ویرایش|عوض|جایگزین|اضافه|بنداز|بکشون|بنشون|منو\b|منم\b|خودم|عکسم|توی|داخل|توش|روش|merge|combine|edit", re.I)
+
+
 def _pinlink_target(msg) -> str:
     """لینک پینترست، فقط وقتی پیام «فقط لینک» باشد (کنارش حداکثر کلماتی مثل «نخود»، «بده»، منشن ربات)؛ وگرنه ''."""
     text = (getattr(msg, "text", None) or "").strip()
@@ -37591,6 +37647,11 @@ def _pinlink_target(msg) -> str:
         if not url:
             return ""
         rest = text
+    try:
+        if _PINLINK_EDIT_CUE_RE.search(_pin_norm(rest)):
+            return ""                         # لینک + درخواست ادیت/ترکیبِ عکس («منو ببر توی این عکس»): باید به عامل برسد، نه دانلودِ ساده
+    except Exception:
+        pass
     for tok in rest.split():
         tok = tok.strip(" \t\u200c،,:؛؟?!.…").lower()
         if tok and not tok.startswith("@") and tok not in _PINLINK_FILLER:
@@ -40906,6 +40967,10 @@ def _img_album_note(m) -> None:
         for d in ds:
             bucket[d["uid"]] = d
         _IMG_ALBUMS[key] = bucket
+    try:
+        _mg_touch(key)               # عضو تازه رسید؛ اگر بافر همین آلبوم باز است، منتظر می‌ماند
+    except Exception:
+        pass
 
 
 def _img_album_siblings(m) -> list:
@@ -40915,6 +40980,145 @@ def _img_album_siblings(m) -> list:
     with _IMG_LOCK:
         bucket = _IMG_ALBUMS.get((m.chat.id, str(mgid)))
         return list(bucket.values()) if bucket else []
+
+
+# ── تجمیع آلبوم (Media Group Buffer) ──────────────────────────────────────────────────────────
+# تلگرام هر عکسِ آلبوم را یک آپدیتِ جدا می‌فرستد و ربات چندتردی است؛ بدون تجمیع، هر عکس یک مسیر Agent/تحلیل عکس
+# و یک پیام «دارم عکس رو نگاه می‌کنم…» جدا می‌ساخت. اینجا همهٔ عضوهای یک media_group_id در یک بافر (با قفل) جمع می‌شوند،
+# با هر عضوِ تازه تایمرِ debounce از نو شروع می‌شود، و بعد از آرام‌شدن فقط «یک» پیامِ ادغام‌شده به handle_group_ai می‌رسد.
+_MG_DEBOUNCE_SEC = 1.0          # بعد از آخرین عکسِ رسیده این‌قدر صبر می‌کنیم
+_MG_MAX_WAIT_SEC = 8.0          # سقفِ کل انتظار برای یک آلبوم (اگر عکس‌ها پشت‌سرهم می‌رسیدند)
+_MG_LOCK = threading.Lock()
+_MG_BUF: dict = {}              # (chat_id, mgid) -> {"items": {message_id: msg}, "timer": Timer, "t0": float, "gen": int}
+_MG_DONE = TTLCache(maxsize=500, ttl=300)     # آلبوم‌هایی که تحویل شده‌اند؛ عضوِ دیررسید جدا پردازش نشود
+
+
+def _mg_is_album_image(msg) -> bool:
+    """عکسِ (یا فایل تصویریِ) عضوِ یک آلبومِ گروه؟ آلبوم فایل/کد/ویدیو دست نمی‌خورد."""
+    if not IMG_AI_ENABLED:
+        return False
+    if not getattr(msg, "media_group_id", None):
+        return False
+    if getattr(getattr(msg, "chat", None), "type", "") not in ("group", "supergroup"):
+        return False
+    if getattr(msg, "content_type", "") not in ("photo", "document"):
+        return False
+    return bool(_img_of_message(msg))
+
+
+def _mg_arm_locked(key, ent) -> None:
+    """(با _MG_LOCK) تایمر debounce را از نو شروع می‌کند."""
+    old = ent.get("timer")
+    if old is not None:
+        try:
+            old.cancel()
+        except Exception:
+            pass
+    ent["gen"] = int(ent.get("gen", 0)) + 1
+    left = _MG_MAX_WAIT_SEC - (time.time() - ent["t0"])
+    delay = max(0.05, min(_MG_DEBOUNCE_SEC, left))
+    tm = threading.Timer(delay, _mg_fire, args=(key, ent["gen"]))
+    tm.daemon = True
+    ent["timer"] = tm
+    tm.start()
+
+
+def _mg_enqueue(msg) -> bool:
+    """True = این پیام در بافرِ آلبوم ماند (یا عضوِ دیررسیدِ آلبومِ تحویل‌شده است) ⇒ ترد فعلی باید همین‌جا تمام شود.
+    False = آلبوم نیست، یا همین پیامِ ادغام‌شده است ⇒ مسیر عادی ادامه دارد."""
+    if getattr(msg, "_mg_merged", False):
+        return False
+    if not _mg_is_album_image(msg):
+        return False
+    key = (msg.chat.id, str(msg.media_group_id))
+    with _MG_LOCK:
+        if key in _MG_DONE:
+            return True                          # آلبوم قبلاً تحویل شده؛ عکسِ دیررس مسیر جدا نمی‌سازد (در _IMG_ALBUMS ثبت است)
+        ent = _MG_BUF.get(key)
+        if ent is None:
+            ent = {"items": {}, "timer": None, "t0": time.time(), "gen": 0}
+            _MG_BUF[key] = ent
+        ent["items"][msg.message_id] = msg
+        _mg_arm_locked(key, ent)
+    return True
+
+
+def _mg_touch(key) -> None:
+    """(از شنوندهٔ سراسری) عضوِ تازهٔ آلبوم رسید؛ اگر بافرِ همین آلبوم باز است، debounce را تمدید می‌کند.
+    عضوهای بدون کپشن هرگز خودشان وارد بافر نمی‌شوند ولی با همین تمدید، پیش از تحویل منتظر می‌مانند."""
+    with _MG_LOCK:
+        ent = _MG_BUF.get(key)
+        if ent is not None:
+            _mg_arm_locked(key, ent)
+
+
+def _mg_merge(items: list):
+    """یک پیامِ واحد از همهٔ عضوهای آلبوم: کپشن/ریپلای/فرستنده از هر عضوی که دارد برداشته می‌شود؛ لیست کامل در _mg_items."""
+    def _cap(m):
+        return (getattr(m, "caption", None) or getattr(m, "text", None) or "").strip()
+
+    primary = next((m for m in items if _cap(m)), None)
+    if primary is None:
+        primary = next((m for m in items if getattr(m, "reply_to_message", None) is not None), None)
+    if primary is None:
+        primary = items[0]
+    merged = _copy.copy(primary)                 # نسخه؛ پیام‌های اصلی که جای دیگر نگه داشته شده‌اند دست‌نخورده می‌مانند
+    if not _cap(merged):
+        src = next((m for m in items if _cap(m)), None)
+        if src is not None:
+            merged.caption = getattr(src, "caption", None) or getattr(src, "text", None)
+            merged.caption_entities = getattr(src, "caption_entities", None)
+    if getattr(merged, "reply_to_message", None) is None:
+        rr = next((getattr(m, "reply_to_message", None) for m in items
+                   if getattr(m, "reply_to_message", None) is not None), None)
+        if rr is not None:
+            merged.reply_to_message = rr
+    if getattr(merged, "from_user", None) is None:
+        fu = next((getattr(m, "from_user", None) for m in items if getattr(m, "from_user", None) is not None), None)
+        if fu is not None:
+            merged.from_user = fu
+    if getattr(merged, "message_thread_id", None) is None:
+        th = next((getattr(m, "message_thread_id", None) for m in items
+                   if getattr(m, "message_thread_id", None) is not None), None)
+        if th is not None:
+            merged.message_thread_id = th
+            merged.is_topic_message = getattr(primary, "is_topic_message", None) or True
+    merged._mg_merged = True
+    merged._mg_items = list(items)
+    return merged
+
+
+def _mg_run(merged) -> None:
+    try:
+        handle_group_ai(merged)
+    except Exception as e:
+        logger.warning(f"[ALBUM] processing failed: {_err_cause(e)}", exc_info=True)
+
+
+def _mg_fire(key, gen) -> None:
+    """پایانِ debounce: بافر پاک می‌شود و یک پیامِ ادغام‌شده فقط یک‌بار تحویل داده می‌شود."""
+    with _MG_LOCK:
+        ent = _MG_BUF.get(key)
+        if ent is None or ent.get("gen") != gen:
+            return                               # تایمرِ کهنه (عضوِ تازه‌تری رسیده و تایمر نو ساخته شده)
+        _MG_BUF.pop(key, None)                   # پاک‌شدنِ بافر ⇒ بدون نشت حافظه
+        _MG_DONE[key] = time.time()
+        items = sorted(ent["items"].values(), key=lambda x: x.message_id)
+    if not items:
+        return
+    for it in items:                             # همهٔ عکس‌های آلبوم برای ادغام در _img_collect_descs ثبت باشند
+        try:
+            _img_album_note(it)
+        except Exception:
+            pass
+    try:
+        merged = _mg_merge(items)
+    except Exception as e:
+        logger.warning(f"[ALBUM] merge failed: {_err_cause(e)}")
+        merged = items[0]
+        merged._mg_merged = True
+    logger.info(f"[ALBUM] chat={key[0]} group={key[1]} → {len(items)} عکس یک‌جا تحویل شد")
+    threading.Thread(target=_mg_run, args=(merged,), daemon=True, name="mg-album").start()
 
 
 def _img_request_has_images(msg, reply_msg) -> bool:
@@ -40940,8 +41144,8 @@ def _img_collect_descs(msg, reply_msg, wait_album: bool = True) -> list:
                 seen.add(d["uid"])
                 out.append(d)
 
-    if wait_album and (getattr(msg, "media_group_id", None)):
-        time.sleep(IMG_ALBUM_WAIT_SEC)       # بقیهٔ عکس‌های آلبوم هم برسند
+    if wait_album and (getattr(msg, "media_group_id", None)) and not getattr(msg, "_mg_merged", False):
+        time.sleep(IMG_ALBUM_WAIT_SEC)       # بقیهٔ عکس‌های آلبوم هم برسند (پیامِ ادغام‌شده از بافر آلبوم آمده و منتظر نمی‌ماند)
     if reply_msg is not None:
         with _IMG_LOCK:
             cached = _IMG_BOT_REPLY.get((msg.chat.id, reply_msg.message_id))
@@ -40949,7 +41153,12 @@ def _img_collect_descs(msg, reply_msg, wait_album: bool = True) -> list:
             add(cached)
         add(_img_of_message(reply_msg))
         add(_img_album_siblings(reply_msg))
-    add(_img_of_message(msg))
+    _mg_items = getattr(msg, "_mg_items", None)
+    if _mg_items:
+        for _it in _mg_items:                # همهٔ عکس‌های آلبومِ تجمیع‌شده به ترتیب ارسال
+            add(_img_of_message(_it))
+    else:
+        add(_img_of_message(msg))
     add(_img_album_siblings(msg))
     return out[:IMG_MAX_COUNT]
 
@@ -44907,15 +45116,50 @@ def _light_json_extract(content: str):
     return None
 
 
+_AI_LIGHT_TL = threading.local()          # دلیلِ آخرین ناکامیِ _ai_light_json در همین ترد (برای لاگِ _agent_run)
+_AGENT_FULL_DEFAULT = ("gemini-3.6-flash", "gemini-3.8-flash")
+_AGENT_WARNED: set = set()
+
+
+def _agent_gemini_models() -> list:
+    """ترتیبِ مدل‌های جمینی برای عامل/ابزار: مدل‌های کامل (غیر-lite) قطعاً اول، به همان ترتیبِ GEMINI_MODELS
+    (پیش‌فرض: 3.6 بعد 3.8)؛ مدل‌های lite فقط آخرین فالبک. اگر در لیست هیچ مدلِ کاملی نبود، همان دو مدلِ کامل
+    جلوی lite گذاشته می‌شوند. چتِ عادی (بدون ابزار) به این تابع وابسته نیست."""
+    ms = [m for m in list(GEMINI_MODELS) if m]
+    full = [m for m in ms if "lite" not in m.lower()]
+    lite = [m for m in ms if "lite" in m.lower()]
+    if not full:
+        full = [m for m in _AGENT_FULL_DEFAULT if m not in lite]
+        if "nofull" not in _AGENT_WARNED:
+            _AGENT_WARNED.add("nofull")
+            logger.warning(f"[AGENT-MODEL] در GEMINI_MODELS مدلِ کامل نبود ({ms}) ← {full} قبل از lite امتحان می‌شوند")
+    return full + lite
+
+
 def _ai_light_json(system_prompt: str, user_block: str, timeout: float, max_tokens: int = 250, think: str = "minimal",
                    per_min: float = 3.0, per_frac: float = 0.3, quality: bool = False):
     """یک فراخوانی سبک و کوتاه‌مهلت به Gemini/Groq که یک دیکشنری JSON برمی‌گرداند (یا None). از همان کلیدها/کول‌داون‌ها.
-    quality=True (تصمیم‌های عامل: فهمیدن پیام / انتخاب ابزار): مدل‌های غیر-lite اول و مهلت هر تلاش بلندتر؛ مدل lite
-    در انتخاب ابزار و کارهای چندمرحله‌ای ضعیف است و فقط فالبک می‌شود."""
+    quality=True (تصمیم‌های عامل: فهمیدن پیام / انتخاب ابزار) — مسیرِ ابزارمحور:
+      • مدل‌های کامل قطعاً اول (همه‌شان، نه فقط دو تا)، lite فقط آخرین فالبک و فقط وقتی همهٔ مدل‌های کامل واقعاً رد شدند؛
+      • سطح تفکر جمینی حداقل AGENT_MIN_THINK (پیش‌فرض low) — lite با minimal در انتخاب ابزار خطا می‌کند؛
+      • مهلتِ هر تلاشِ مدل کامل AGENT_PRIMARY_TIMEOUT_SEC (پیش‌فرض ۱۶ثانیه) و کفِ مهلتِ کل AGENT_LLM_MIN_TIMEOUT_SEC؛
+      • تایم‌اوت فقط AGENT_TIMEOUT_COOLDOWN_SEC (۴ثانیه) مدل را کنار می‌گذارد، نه ۲۰ثانیه برای همهٔ مسیرها؛
+      • هر کنار رفتنِ مدل با دلیلش لاگ می‌شود و اگر جواب از lite آمد [AGENT-LITE] (WARNING) با دلیل ثبت می‌شود.
+    quality=False: رفتار قبلی (دو مدل اول لیست، مهلتِ کوتاه)."""
     if quality:
         per_min, per_frac = max(per_min, 5.0), max(per_frac, 0.6)
+        timeout = max(float(timeout), _AGENT_LLM_MIN_TIMEOUT)
     messages = [{"role": "system", "content": system_prompt}, {"role": "user", "content": user_block}]
     deadline = time.time() + timeout
+    _why: list = []            # کنار رفتنِ هر مدل + دلیلش (برای لاگ)
+    _AI_LIGHT_TL.why = ""
+
+    def _fail():
+        _AI_LIGHT_TL.why = " | ".join(_why)[:500]
+        if quality and _why:
+            logger.warning(f"[AGENT-LLM] هیچ مدلی جواب نداد ← {_AI_LIGHT_TL.why}")
+        return None
+
     for provider in ("gemini", "groq"):
         keys = _ai_keys_of(provider)
         if not keys:
@@ -44927,27 +45171,51 @@ def _ai_light_json(system_prompt: str, user_block: str, timeout: float, max_toke
                 key = slot[1]
                 break
         if not key:
+            _why.append(f"{provider}: کلید سالم نبود")
             continue
-        models = list(GEMINI_MODELS) if provider == "gemini" else list(GROQ_MODEL_FALLBACKS or [GROQ_MODEL])
-        if quality and provider == "gemini":
-            models = [m for m in models if "lite" not in m.lower()] + [m for m in models if "lite" in m.lower()]
-        for model in models[:2]:
+        _agent_gem = bool(quality and provider == "gemini")
+        if provider == "gemini":
+            models = _agent_gemini_models() if _agent_gem else list(GEMINI_MODELS)
+        else:
+            models = list(GROQ_MODEL_FALLBACKS or [GROQ_MODEL])
+        _lim = len(models) if _agent_gem else 2
+        _think_p = think
+        if _agent_gem and _AGENT_THINK_RANK.get(str(think), 1) < _AGENT_THINK_RANK[_AGENT_MIN_THINK]:
+            _think_p = _AGENT_MIN_THINK            # کفِ تفکر: minimal/off → low
+        for _mi, model in enumerate(models[:_lim]):
             remaining = deadline - time.time()
             if remaining < 0.8:
-                return None
+                _why.append(f"{provider}/{model}: مهلتِ کل ({timeout:.0f}s) تمام شده بود")
+                return _fail()
             cd = max(_AI_MODEL_COOLDOWN.get((provider, model), 0), _AI_MODEL_COOLDOWN.get((provider, model, key), 0))
             if cd > time.time():
+                _why.append(f"{provider}/{model}: کول‌داون ({cd - time.time():.0f}s مانده) ← {_ai_cd_why_text(provider, model)}")
                 continue
             # سقف «هر تلاش» (نه کل مهلت): قبلاً یک تلاشِ گیرکرده کل مهلت (۱۴ ثانیهٔ agent) را می‌خورد
             # و مدل بعدی/Groq هیچ‌وقت نوبت نمی‌گرفت.
-            _per = min(remaining, max(per_min, timeout * per_frac))
+            if _agent_gem:
+                if "lite" in model.lower():
+                    _per = min(remaining, max(per_min, _AGENT_LITE_TIMEOUT))
+                else:
+                    _later_lite = any(
+                        "lite" in m2.lower()
+                        and max(_AI_MODEL_COOLDOWN.get((provider, m2), 0), _AI_MODEL_COOLDOWN.get((provider, m2, key), 0)) <= time.time()
+                        for m2 in models[_mi + 1:_lim])
+                    _rsv = _AGENT_LITE_RESERVE if _later_lite else 0.0
+                    _per = min(remaining, max(per_min, min(remaining - _rsv, _AGENT_PRIMARY_TIMEOUT)))
+            else:
+                _per = min(remaining, max(per_min, timeout * per_frac))
             try:
-                r = _ai_http_post(provider, key, model, messages, max(max_tokens, 400), 0.0, _per, think=think)
+                r = _ai_http_post(provider, key, model, messages, max(max_tokens, 400), 0.0, _per,
+                                  think=(_think_p if provider == "gemini" else think))
             except requests.exceptions.Timeout:
-                _AI_MODEL_COOLDOWN[(provider, model)] = time.time() + _AI_BUSY_SEC
+                _ai_cd_set((provider, model), (_AGENT_TIMEOUT_CD_SEC if quality else _AI_BUSY_SEC),
+                           f"تایم‌اوت {_per:.0f}s (think={_think_p if provider == 'gemini' else think})")
+                _why.append(f"{provider}/{model}: تایم‌اوت بعد از {_per:.0f}s (think={_think_p if provider == 'gemini' else think})")
                 logger.warning(f"[LIGHT] {provider}/{model} کند بود ({_per:.1f}s) — مدل بعدی")
                 continue
             except Exception as e:
+                _why.append(f"{provider}/{model}: خطای درخواست {_err_cause(e, 80)}")
                 logger.warning(f"[PIN-intent] {provider} request failed: {e}")
                 break
             if r.status_code == 200:
@@ -44958,20 +45226,25 @@ def _ai_light_json(system_prompt: str, user_block: str, timeout: float, max_toke
                 content = _ai_strip_think(content or "")
                 d = _light_json_extract(content)
                 if d is not None:
+                    if _agent_gem and "lite" in model.lower():
+                        logger.warning(f"[AGENT-LITE] تصمیمِ عامل روی {model} (آخرین فالبک) گرفته شد؛ مدل‌های کامل چرا کنار رفتند: "
+                                       f"{' | '.join(_why) or 'در لیست مدلِ کامل نبود'}")
                     return d
+                _why.append(f"{provider}/{model}: خروجی JSON معتبر نداشت")
                 continue
+            _why.append(f"{provider}/{model}: HTTP {r.status_code} {_err_brief(r.text, 80)}")
             if r.status_code in (400, 401, 403) and _body_says_bad_key(r.text):
                 _AI_DEAD_KEYS[key] = time.time() + _AI_DEADKEY_SEC
                 break
             if r.status_code in (400, 404):
-                _AI_MODEL_COOLDOWN[(provider, model)] = time.time() + _AI_MODELGONE_SEC
+                _ai_cd_set((provider, model), _AI_MODELGONE_SEC, f"HTTP {r.status_code}")
             elif r.status_code == 429:
-                _AI_MODEL_COOLDOWN[(provider, model, key)] = time.time() + _AI_RATELIMIT_SEC
+                _ai_cd_set((provider, model, key), _AI_RATELIMIT_SEC, "HTTP 429 (سهمیه/نرخ)")
             elif r.status_code in (500, 502, 503, 504):
-                _AI_MODEL_COOLDOWN[(provider, model)] = time.time() + _AI_BUSY_SEC
+                _ai_cd_set((provider, model), _AI_BUSY_SEC, f"HTTP {r.status_code} (شلوغ)")
             else:
                 break
-    return None
+    return _fail()
 
 
 def _pin_intent_parse(d: dict, base) -> dict:
@@ -45009,14 +45282,64 @@ def _uni_tone(e: dict) -> str:
     return "BLACK-AND-WHITE" if d else ("COLOR (not black-and-white)" if d is False else "color unknown")
 
 
+# ── پیام کوتاه/مبهم («بیا»، «بفرما»، «ایناها»، «اینا»، «درستش کن» یا خالی) ──────────────────────────
+# معنای واقعیِ چنین پیامی در کلمهٔ خودش نیست؛ در متنِ پیامِ ریپلای‌شده و حافظهٔ چت است (مثلاً ربات خواسته بود «دو عکس رو بفرست
+# تا ترکیبشون کنم» و کاربر عکس‌ها را با «بیا» فرستاده). این توابع دستورِ اصلی را از حافظه بیرون می‌کشند و به مرحلهٔ فهمیدن،
+# عامل و نویسندهٔ پرامپتِ ادیتِ عکس می‌رسانند.
+_SHORTMSG_TOK_RE = re.compile(r"[\w@]+", re.U)
+_SHORTMSG_MAX_TOKENS = 3
+
+
+def _agent_msg_is_short(question) -> bool:
+    """True = پیام خالی، یا فقط چند کلمهٔ کوتاه (بدون لینک) بعد از حذف اسم ربات/منشن."""
+    q = (question or "").strip()
+    if not q or q == _IMG_DEFAULT_PROMPT:
+        return True
+    if "http" in q.lower():
+        return False
+    toks = [w for w in _SHORTMSG_TOK_RE.findall(_ai_norm_fa(q)) if w != "نخود" and not w.startswith("@")]
+    return len(toks) <= _SHORTMSG_MAX_TOKENS
+
+
+def _agent_original_order(hist, limit: int = 500) -> str:
+    """آخرین پیامِ «واقعی» (نه کوتاه/مبهم) کاربر در حافظهٔ چت = دستورِ اصلی که پیام کوتاهِ فعلی ادامهٔ آن است. '' = پیدا نشد."""
+    for m_ in reversed(list(hist or [])):
+        if not isinstance(m_, dict) or m_.get("role") == "assistant":
+            continue
+        c = re.sub(r"\s+", " ", str(m_.get("content") or "")).strip()
+        c = re.sub(r"^[^:\n]{1,60}:\s+", "", c, count=1)          # «اسم: متن» → متن
+        if len(c) >= 8 and not _agent_msg_is_short(c):
+            return c[:limit]
+    return ""
+
+
+def _agent_short_note(question, hist, reply_msg) -> str:
+    """بلوک راهنما برای مدل وقتی پیامِ کاربر کوتاه/خالی است و روی پیام دیگری ریپلای شده یا چت قبلی دارد ('' = لازم نیست)."""
+    if not _agent_msg_is_short(question) or (reply_msg is None and not hist):
+        return ""
+    q = re.sub(r"\s+", " ", question or "").strip()
+    shown = "" if (not q or q == _IMG_DEFAULT_PROMPT) else q[:60]
+    s_ = ("SHORT / VAGUE MESSAGE: the user's last message is "
+          + (f"only «{shown}»" if shown else "empty (only picture(s), no words)")
+          + ". Its real meaning is NOT in those words: it is in the REPLY text above and in the Recent chat. Take the real order from there "
+            "(for example: the BOT asked for two pictures to combine / edit, and the user now hands them over). Picture(s) that arrive with "
+            "such a message are the INPUT the earlier order was waiting for. This is a REQUEST to carry out that earlier order, never plain chat, "
+            "and never a reason to ask «what do you want me to do?» while the order is visible here.")
+    oo = _agent_original_order(hist)
+    if oo:
+        s_ += f"\nLast substantive order seen in the chat (before this message): «{oo}»"
+    return s_
+
+
 def _uni_user_block(question: str, hist: list, reply_msg, rec, chat_rec, pic_hist=None) -> str:
     """زمینهٔ تصمیم برای مدل: گفتگوی اخیر، عکس‌هایی که ربات «واقعاً» فرستاده (عنوان، کوئری، رنگی/سیاه‌وسفید)،
     پیامِ ریپلای‌شده و خودِ پیام کاربر."""
     lines = []
     chat_lines = []
-    for m_ in (hist or [])[-6:]:
+    _short_q = _agent_msg_is_short(question)          # پیام کوتاه/مبهم: حافظهٔ بیشتر و بلندتر تا دستورِ اصلی گم نشود
+    for m_ in (hist or [])[-(10 if _short_q else 6):]:
         who = "BOT" if m_.get("role") == "assistant" else "USER"
-        chat_lines.append(f"{who}: {(m_.get('content') or '')[:420]}")
+        chat_lines.append(f"{who}: {(m_.get('content') or '')[:(600 if _short_q else 420)]}")
     if chat_lines:
         lines.append("Recent chat (oldest first):\n" + "\n".join(chat_lines))
     base = rec or chat_rec
@@ -45061,6 +45384,12 @@ def _uni_user_block(question: str, hist: list, reply_msg, rec, chat_rec, pic_his
                      "replied-to message above, not about the chat in general. It is fully visible to you right here; never say you "
                      "cannot see it and never ask which message they mean. If the user wrote only your name, they want your "
                      "opinion/explanation of that message.")
+    try:
+        _sn = _agent_short_note(question, hist, reply_msg)
+        if _sn:
+            lines.append(_sn)
+    except Exception as e:
+        logger.debug(f"[AGENT] short note failed: {_err_cause(e)}")
     lines.append("USER'S LAST MESSAGE:\n" + (question or "")[:500])
     return "\n".join(lines)
 
@@ -45431,10 +45760,23 @@ def _agent_num(name: str, default: float, lo: float, hi: float) -> float:
 
 _AGENT_MAX_STEPS = int(_agent_num("AGENT_MAX_STEPS", 8, 2, 8))
 _AGENT_TOTAL_SEC = _agent_num("AGENT_TOTAL_SEC", 120, 15, 150)
-_AGENT_STEP_TIMEOUT = _agent_num("AGENT_STEP_TIMEOUT_SEC", 14, 4, 30)
+_AGENT_STEP_TIMEOUT = _agent_num("AGENT_STEP_TIMEOUT_SEC", 28, 4, 45)
 _AGENT_THINK = (os.environ.get("AGENT_THINK", "") or "low").strip().lower()
 if _AGENT_THINK not in ("off", "minimal", "low", "medium", "high"):
     _AGENT_THINK = "low"
+# ── مسیریابی مدل‌های عاملِ ابزارمحور (فقط برای _ai_light_json با quality=True؛ چتِ عادی دست‌نخورده) ──
+# مدلِ lite در زنجیرهٔ چندمرحله‌ای ابزار با تفکر minimal خطا می‌کند؛ پس: (۱) مدل‌های کامل قطعاً اول و lite فقط آخرین فالبک،
+# (۲) کفِ سطح تفکر low، (۳) مهلتِ هر تلاشِ مدل اصلی بلندتر تا فقط به‌خاطر چند ثانیه فکر کردن abort نشود،
+# (۴) تایم‌اوتِ عامل مدل اصلی را ۲۰ ثانیه برای «همهٔ مسیرها» کنار نمی‌گذارد (کول‌داونِ کوتاه).
+_AGENT_THINK_RANK = {"off": 0, "minimal": 1, "low": 2, "medium": 3, "high": 4}
+_AGENT_MIN_THINK = (os.environ.get("AGENT_MIN_THINK", "") or "low").strip().lower()      # AGENT_MIN_THINK=minimal → کف خاموش
+if _AGENT_MIN_THINK not in _AGENT_THINK_RANK:
+    _AGENT_MIN_THINK = "low"
+_AGENT_PRIMARY_TIMEOUT = _agent_num("AGENT_PRIMARY_TIMEOUT_SEC", 16, 6, 40)     # سقف هر تلاش برای مدل‌های کامل
+_AGENT_LITE_TIMEOUT = _agent_num("AGENT_LITE_TIMEOUT_SEC", 10, 4, 30)           # سقف تلاش برای lite (آخرین فالبک)
+_AGENT_LITE_RESERVE = _agent_num("AGENT_LITE_RESERVE_SEC", 6, 0, 20)            # از مهلت، این‌قدر برای lite کنار می‌ماند
+_AGENT_LLM_MIN_TIMEOUT = _agent_num("AGENT_LLM_MIN_TIMEOUT_SEC", 24, 8, 45)     # کفِ مهلتِ کل هر تصمیمِ عامل (فهمیدن/veto/more/rescue هم)
+_AGENT_TIMEOUT_CD_SEC = _agent_num("AGENT_TIMEOUT_COOLDOWN_SEC", 4, 0, 30)      # کول‌داونِ مدل بعد از تایم‌اوتِ عامل (قبلاً ۲۰ ثانیه)
 _AGENT_OBS_MAX = 5200          # سقف طول نتیجهٔ هر ابزار که به مدل تصمیم‌گیر نشان داده می‌شود
 _AGENT_IMG_SUFFIX = ""       # عمداً خالی: هیچ کلمهٔ اضافه‌ای (کیفیت/سبک/دوربین) خودکار به پرامپتِ ساخت عکس چسبانده نمی‌شود
 # (ساخت عکس حذف شد)
@@ -45465,6 +45807,8 @@ class _AgentState:
         self.extra_imgs = []       # عکسِ لینک‌هایی که خودِ عامل خوانده (غیر از پیش‌خوانی)
         self.link_imgs = []        # همهٔ عکس‌های لینک‌های خوانده‌شده (برای look_at_image)
         self.tg_imgs = None        # عکس‌های تلگرامی (تنبل دانلود می‌شود)
+        self.session_images = []   # استخر مشترکِ عکس‌های همین نشست: [{"id": 1.., "src": "telegram"|"link", "url", "img": {"mime","b64"}}]
+        self.sel_desc = ""         # توصیفِ منبعِ عکس‌هایی که به edit_image رفتند (برای نویسندهٔ پرامپت)
         self.link_done = {}        # url -> متن نتیجه
         self.prefetch_used = False
         self.react_done = False    # کلید "react" مدل یک‌بار اعمال می‌شود
@@ -45507,17 +45851,189 @@ class _AgentState:
 
 
 # ---------------------------------------------------------------- ابزارها
+# ---- استخر مشترکِ عکس‌های نشست (session_images) ----
+# شماره‌گذاری: عکس ۱، عکس ۲، ... (در پرامپتِ ادیت «عکس N» = image N-1). اول عکس‌های ضمیمه/آلبوم/ریپلای (تلگرام)، بعد عکس‌هایی که
+# ابزارهای مرحلهٔ قبل (read_link / دانلود پینترست) از لینک گرفته‌اند. edit_image و look_at_image هر دو از همین استخر می‌خوانند.
+_AGENT_POOL_FA = {"1": "۱", "2": "۲", "3": "۳", "4": "۴", "5": "۵", "6": "۶", "7": "۷", "8": "۸", "9": "۹", "0": "۰"}
+_AGENT_IMG_EXT_RE = re.compile(r"\.(?:jpe?g|png|webp|gif|bmp|heic)(?:$|[?#])", re.I)
+
+
+def _agent_fa_digits(n) -> str:
+    return "".join(_AGENT_POOL_FA.get(c, c) for c in str(n))
+
+
+def _agent_url_is_picture_link(url: str) -> bool:
+    """لینک پین پینترست یا لینک مستقیم عکس (جاهایی که عکسِ لینک باید به استخر برود)."""
+    try:
+        if _lr_is_pinterest(url):
+            return True
+        return bool(_AGENT_IMG_EXT_RE.search(url or ""))
+    except Exception:
+        return False
+
+
+def _agent_pool_renumber(st: "_AgentState") -> None:
+    for i, e in enumerate(st.session_images, 1):
+        e["id"] = i
+
+
+def _agent_pool_has(st: "_AgentState", img: dict) -> bool:
+    b = str((img or {}).get("b64") or "")
+    return any(str(e["img"].get("b64") or "") == b for e in st.session_images)
+
+
+def _agent_pool_load_tg(st: "_AgentState") -> None:
+    """عکس‌های ضمیمه/آلبوم/ریپلای را یک‌بار (تنبل) می‌گیرد و در ابتدای استخر می‌گذارد (شمارهٔ ۱..)."""
+    if st.tg_imgs is not None:
+        return
+    st.tg_imgs = []
+    if st.has_img:
+        try:
+            imgs, _note = _img_prepare(st.msg, st.reply_msg)
+            st.tg_imgs = list(imgs or [])
+        except Exception as e:
+            logger.warning(f"[AGENT] img prepare failed: {_err_cause(e)}")
+    fresh = []
+    for im in st.tg_imgs:
+        if isinstance(im, dict) and im.get("b64") and not _agent_pool_has(st, im):
+            fresh.append({"id": 0, "src": "telegram", "url": "", "img": im})
+    st.session_images[0:0] = fresh        # عکس‌های تلگرام همیشه اول‌اند (حتی اگر عکسی از لینک زودتر آمده باشد)
+    _agent_pool_renumber(st)
+
+
+def _agent_pool_add_link(st: "_AgentState", url: str, imgs: list):
+    """عکس‌های دانلودشده از یک لینک را به استخر اضافه می‌کند. خروجی: (idهای تازه، توضیح اضافه‌ی استخر پر)."""
+    _agent_pool_load_tg(st)
+    ids, dropped = [], []
+    for im in imgs or []:
+        if not (isinstance(im, dict) and im.get("b64")):
+            continue
+        if _agent_pool_has(st, im):
+            for e in st.session_images:
+                if str(e["img"].get("b64") or "") == str(im.get("b64") or ""):
+                    ids.append(e["id"])
+                    break
+            continue
+        if len(st.session_images) >= IMG_MAX_COUNT:
+            # استخر پر است: عکسِ لینک جا را از آخرین عکسِ تلگرامی می‌گیرد (عکسِ لینک نباید بی‌صدا جا بماند)
+            idx = next((k for k in range(len(st.session_images) - 1, -1, -1) if st.session_images[k]["src"] == "telegram"), None)
+            if idx is None:
+                continue
+            dropped.append(st.session_images[idx]["id"])
+            del st.session_images[idx]
+            _agent_pool_renumber(st)
+        st.session_images.append({"id": 0, "src": "link", "url": url, "img": im})
+        _agent_pool_renumber(st)
+        ids.append(st.session_images[-1]["id"])
+        st.link_imgs.append(im)
+    return ids, dropped
+
+
+def _agent_pool_lines(st: "_AgentState") -> str:
+    out = []
+    for e in st.session_images:
+        what = ("the user's own attached / replied-to picture" if e["src"] == "telegram"
+                else "downloaded from the link " + str(e.get("url") or "")[:90])
+        out.append(f"  • عکس {_agent_fa_digits(e['id'])} (number {e['id']}; image {e['id'] - 1} in edit prompts): {what}")
+    return "\n".join(out)
+
+
+def _agent_pool_ids(raw) -> list:
+    """args.images → فهرست شماره‌های ۱-مبنا. خالی = «همهٔ استخر»."""
+    if raw is None or raw == "":
+        return []
+    if isinstance(raw, (list, tuple)):
+        parts = [str(x) for x in raw]
+    else:
+        parts = [str(raw)]
+    txt = " ".join(parts).translate(str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789"))
+    if re.search(r"\ball\b|همه", txt, re.I):
+        return []
+    out = []
+    for m_ in re.findall(r"\d+", txt):
+        n = int(m_)
+        if n not in out:
+            out.append(n)
+    return out
+
+
+def _agent_pool_select(st: "_AgentState", raw=None) -> list:
+    """عکس‌هایی که edit_image باید بفرستد: args.images اگر داده شده (به همان ترتیب)، وگرنه همهٔ استخر؛ حداکثر ۴ عکس
+    (اگر بیشتر بود عکس‌های لینک اولویت دارند، بعد قدیمی‌ترین عکس‌های تلگرام)."""
+    pool = list(st.session_images)
+    want = _agent_pool_ids(raw)
+    chosen = []
+    if want:
+        by_id = {e["id"]: e for e in pool}
+        chosen = [by_id[n] for n in want if n in by_id]
+    if not chosen:
+        chosen = pool
+    if len(chosen) > 4:
+        links = [e for e in chosen if e["src"] == "link"][:4]
+        others = [e for e in chosen if e["src"] != "link"][:max(0, 4 - len(links))]
+        keep = {id(e) for e in links + others}
+        chosen = [e for e in chosen if id(e) in keep]
+    return chosen
+
+
 def _agent_images(st: "_AgentState") -> list:
-    """همهٔ عکس‌های در دسترس: عکس‌های پیام/ریپلای (دانلود تنبل از تلگرام) + عکسِ لینک‌های خوانده‌شده."""
-    if st.tg_imgs is None:
-        st.tg_imgs = []
-        if st.has_img:
-            try:
-                imgs, _note = _img_prepare(st.msg, st.reply_msg)
-                st.tg_imgs = list(imgs or [])
-            except Exception as e:
-                logger.warning(f"[AGENT] img prepare failed: {_err_cause(e)}")
-    return (list(st.tg_imgs) + list(st.link_imgs))[:IMG_MAX_COUNT]
+    """همهٔ عکس‌های در دسترس = استخر مشترک: عکس‌های پیام/ریپلای/آلبوم (دانلود تنبل از تلگرام) + عکسِ لینک‌های خوانده‌شده."""
+    _agent_pool_load_tg(st)
+    return [e["img"] for e in st.session_images][:IMG_MAX_COUNT]
+
+
+def _agent_autoread_pic_links(st: "_AgentState") -> None:
+    """شبکهٔ ایمنی: لینکِ عکس (پین پینترست / لینک مستقیم عکس) که کاربر در همین پیام آورده ولی مدل read_link نزده، پیش از ادیت
+    دانلود و به استخر اضافه می‌شود تا هرگز لازم نباشد کاربر «هر دو عکس را با هم بفرستد»."""
+    if not LINK_READ_ENABLED:
+        return
+    try:
+        own = set(u.rstrip("/").lower() for u in _lr_extract_urls(st.msg, None))
+    except Exception:
+        own = set()
+    t = _pin_norm(st.question or "")
+    cue = bool(_AGENT_LINKPIC_CUE_RE.search(t)) and not _AGENT_LINKPIC_NOT_RE.search(t)
+    for u in list(st.urls or []):
+        if u in st.link_done or not _agent_url_is_picture_link(u):
+            continue
+        if not (u.rstrip("/").lower() in own or cue):
+            continue
+        try:
+            _agent_t_read_link(st, {"url": u})
+        except Exception as e:
+            logger.warning(f"[AGENT] auto read_link failed: {_err_cause(e)}")
+
+
+# کلیدواژه‌های «عکسِ لینک را با عکس‌های دیگر به‌کار ببر» (دانلود کن، منو ببر توش، بذارش کنار، ترکیب کن، ...)
+_AGENT_LINKPIC_CUE_RE = re.compile(
+    r"دانلود|بگیر|بیار|ببر|بذار|بزار|بچسبون|ترکیب|کنار|توی|تو\s|داخل|ادیت|ویرایش|عوض|جایگزین|اضافه|بنداز|بکشون|بنشون|منو\b|منم\b|خودم|"
+    r"merge|combine|edit|put\s+me|add\s+me")
+_AGENT_LINKPIC_NOT_RE = re.compile(
+    r"ترجمه|تحلیل|توضیح|بخون|بخوان|خلاصه|معرفی|کیه|چیه|کیست|چیست|کجاست|چطوره|آهنگ|ocr|\bwho\b|\bwhat\b|\bwhere\b", re.I)
+_AGENT_LINKPIC_NUDGE = ("YOUR LAST OUTPUT WAS REJECTED: the user attached / replied to picture(s) AND shared a picture link (Pinterest pin or image URL) and wants "
+                        "them used together (put the person into the linked picture, merge, edit). NEVER ask the user to send the pictures themselves: read_link "
+                        "DOWNLOADS the link's picture into the shared picture pool and edit_image uses every picture of that pool. Call read_link on the link "
+                        "(if it is not read yet), then edit_image with args.prompt = the user's real order. Do NOT answer or finish before that.")
+
+
+def _agent_linkpic_pending(st: "_AgentState", tools: dict) -> bool:
+    """True = کاربر عکس + لینکِ عکس داده و می‌خواهد با هم ادیت/ترکیب شوند، ولی هنوز edit_image اجرا نشده."""
+    if "edit_image" not in tools or st.made_picture:
+        return False
+    if st.calls.get("edit_image", 0) or st.calls.get("make_image", 0):
+        return False
+    if not st.has_img:
+        return False
+    pic_links = [u for u in (st.urls or []) if _agent_url_is_picture_link(u)]
+    if not pic_links:
+        return False
+    read = [u for u in pic_links if u in st.link_done]
+    if len(read) == len(pic_links) and not any(e["src"] == "link" for e in st.session_images):
+        return False        # لینک‌ها خوانده شد ولی عکسی نداشت (مثلاً پینِ ویدیویی): جواب صادقانه درست است
+    t = _pin_norm(st.question or "")
+    if not t or len(t) > 600 or _AGENT_LINKPIC_NOT_RE.search(t):
+        return False
+    return bool(_AGENT_LINKPIC_CUE_RE.search(t))
 
 
 def _agent_match_url(st: "_AgentState", url: str) -> str:
@@ -45549,17 +46065,40 @@ def _agent_t_read_link(st: "_AgentState", args: dict) -> str:
         except Exception as e:
             logger.warning(f"[AGENT] prefetch wait failed: {_err_cause(e)}")
             note, imgs, ok = "", [], False
+        if imgs and len(st.urls) > 1:
+            try:     # پیش‌خوانی عکسِ همهٔ لینک‌ها را یک‌جا می‌دهد؛ برای شماره‌گذاری درست، عکسِ همین لینک از کش گرفته می‌شود
+                _n1, _i1, _o1 = _lr_context([url])
+                if _i1:
+                    imgs = _i1
+            except Exception as e:
+                logger.info(f"[AGENT] per-link image refine failed: {_err_cause(e)}")
     if not note:
         note, imgs, ok = _lr_context([url])
         if note:
             st.extra_ctx.append(note)
         if imgs:
             st.extra_imgs.extend(imgs)
+    added, dropped = [], []
     if imgs:
-        st.link_imgs.extend(imgs)
+        try:
+            added, dropped = _agent_pool_add_link(st, url, imgs)      # عکسِ دانلودشده مستقیم به استخرِ مشترکِ نشست می‌رود
+        except Exception as e:
+            logger.warning(f"[AGENT] pool add failed: {_err_cause(e)}")
+            st.link_imgs.extend(imgs)
     out = (note or "")[:_AGENT_OBS_MAX]
-    if imgs:
-        out += f"\n[{len(imgs)} picture(s) from this page are now available to look_at_image]"
+    if added:
+        _nums = ", ".join(f"عکس {_agent_fa_digits(n)} (number {n})" for n in added)
+        out += (f"\n[PICTURE DOWNLOADED: عکس دانلود شد و با شماره {_nums} به لیست عکس‌های آماده برای ویرایش/ترکیب اضافه شد. "
+                "It is ready RIGHT NOW for edit_image (edit / merge / put a person into it; edit_image uses every picture of the pool by default) "
+                "and for look_at_image. The user does NOT have to send the linked picture again: never ask for that.\n"
+                "Pictures ready now:\n" + _agent_pool_lines(st) + "]")
+        if dropped:
+            out += f"\n[The pool was full: the user's attached picture number(s) {', '.join(str(x) for x in dropped)} were left out to make room.]"
+    elif imgs:
+        out += "\n[The picture of this link is already in the shared picture pool.\nPictures ready now:\n" + _agent_pool_lines(st) + "]"
+    elif _agent_url_is_picture_link(url):
+        out += ("\n[No picture could be downloaded from this link (for example a video pin or an unreadable page), so there is nothing from it to edit "
+                "or combine. Tell the user honestly, in one short line.]")
     if not ok:
         out += "\n[The page could NOT be read. Do not guess its content.]"
     st.link_done[url] = out
@@ -46200,6 +46739,8 @@ _AGENT_PW_SYS_EDIT = (
     "Do NOT describe the whole picture, do NOT re-describe parts that stay the same, do NOT add changes the user did not ask for, and do NOT add "
     "quality words. With several pictures refer to them as 'image 0', 'image 1' and give each its role according to the user's words; when unclear, "
     "image 0 is the picture to modify and the others are references.\n"
+    "If the user's message is only a short hand-over («بیا», «بفرما», «ایناها», «اینا», «درستش کن») or empty, the real instruction is the earlier order in CONTEXT "
+    "(replied-to message, HAND-OVER MESSAGE line, recent chat): write the instruction from that order and never output not_edit while CONTEXT holds an edit / combine order.\n"
     'If the message is NOT a request to change a picture (the user only asks a question or reacts), output {"prompt": "", "reason": "not_edit"}.\n'
     'Output exactly one raw JSON object: {"prompt": "<english instruction>", "reason": ""} and nothing else.'
 )
@@ -46278,19 +46819,25 @@ def _agent_pw_vision_json(system: str, user_txt: str, imgs: list, timeout: float
 
 
 def _agent_pw_context(st: "_AgentState", mode: str, draft: str, n_imgs: int) -> str:
-    parts = ["USER'S EXACT MESSAGE (Persian):\n" + re.sub(r"\s+", " ", st.question or "").strip()[:700]]
+    _short = _agent_msg_is_short(st.question)
+    _q_shown = re.sub(r"\s+", " ", st.question or "").strip()[:700]
+    if _short:
+        parts = ["USER'S EXACT MESSAGE (Persian; it is ONLY a short hand-over" + (" or empty" if not _q_shown or _q_shown == _IMG_DEFAULT_PROMPT else "")
+                 + ", the real instruction is in CONTEXT below):\n" + ("" if _q_shown == _IMG_DEFAULT_PROMPT else _q_shown)]
+    else:
+        parts = ["USER'S EXACT MESSAGE (Persian):\n" + _q_shown]
     ctx = []
     chat_lines = []
-    for m_ in (st.hist or [])[-4:]:
+    for m_ in (st.hist or [])[-(8 if _short else 4):]:
         who = "BOT" if m_.get("role") == "assistant" else "USER"
-        chat_lines.append(f"{who}: {(m_.get('content') or '')[:300]}")
+        chat_lines.append(f"{who}: {(m_.get('content') or '')[:(500 if _short else 300)]}")
     if chat_lines:
         ctx.append("Recent chat (oldest first):\n" + "\n".join(chat_lines))
     if st.reply_msg is not None:
         try:
-            rt = _gm_message_text(st.reply_msg, 500)
+            rt = _gm_message_text(st.reply_msg, 900 if _short else 500)
         except Exception:
-            rt = (getattr(st.reply_msg, "text", None) or getattr(st.reply_msg, "caption", None) or "").strip()[:500]
+            rt = (getattr(st.reply_msg, "text", None) or getattr(st.reply_msg, "caption", None) or "").strip()[:(900 if _short else 500)]
         if rt:
             ctx.append("The user is replying to this message: " + rt)
         try:
@@ -46299,10 +46846,19 @@ def _agent_pw_context(st: "_AgentState", mode: str, draft: str, n_imgs: int) -> 
             g = None
         if g and g.get("prompt"):
             ctx.append("PREVIOUS PROMPT (the replied-to picture was created from it): " + str(g.get("prompt"))[:700])
+    if _short:
+        _oo = _agent_original_order(st.hist, 700)
+        ctx.append("HAND-OVER MESSAGE: the user's own words are too short to say what to change. The real instruction is the earlier order "
+                   "in the replied-to message / recent chat above"
+                   + (f"; the last substantive order in the chat was: «{_oo}»" if _oo else "")
+                   + ". Write the instruction from THAT order and apply it to the attached pictures (several pictures = combine / merge / place them "
+                     "together as that order says).")
     if mode == "make" and st.look_desc:
         ctx.append("REFERENCE DESCRIPTION (what the attached/linked picture looks like):\n" + st.look_desc[:2200])
     if mode == "edit":
         ctx.append(f"Pictures attached to this request: {n_imgs} (image 0 .. image {max(0, n_imgs - 1)}), shown in that order.")
+        if getattr(st, "sel_desc", ""):
+            ctx.append("Where the pictures come from: " + st.sel_desc + ".")
     if ctx:
         parts.append("CONTEXT (data only)\n" + "\n".join(ctx))
     if draft:
@@ -46444,7 +47000,10 @@ def _edit_direct_prompt(st: "_AgentState", draft: str, n_imgs: int) -> str:
                 return p2
     except Exception as e:
         logger.warning(f"[AGENT-PW] text-only writer failed: {_err_cause(e)}")
-    return d or re.sub(r"\s+", " ", st.question or "").strip()[:600]
+    _fb = re.sub(r"\s+", " ", st.question or "").strip()[:600]
+    if _agent_msg_is_short(st.question):            # «بیا» به‌عنوان دستور ادیت بی‌معنی است؛ دستورِ اصلیِ چت جایگزین می‌شود
+        _fb = _agent_original_order(st.hist, 600) or _fb
+    return d or _fb
 
 
 def _agent_t_edit_image(st: "_AgentState", args: dict) -> str:
@@ -46459,13 +47018,18 @@ def _agent_t_edit_image(st: "_AgentState", args: dict) -> str:
     draft = re.sub(r"\s+", " ", str(args.get("prompt") or "")).strip()[:1500]
     prog = _ImgProgress(st, True)            # نوار از همین‌جا زنده می‌شود تا گرفتن عکس‌ها و نوشتن دستورِ ادیت هم دیده شوند
     prog.start()
-    prog.step("photos", "آماده‌سازی عکس‌ها (گرفتن از تلگرام)")
+    prog.step("photos", "آماده‌سازی عکس‌ها (گرفتن از تلگرام و لینک)")
+    sel = []
     try:
-        imgs = _agent_images(st)
+        _agent_autoread_pic_links(st)             # عکسِ لینکِ پیام اگر هنوز دانلود نشده، همین‌جا دانلود و به استخر اضافه می‌شود
+        _agent_pool_load_tg(st)
+        sel = _agent_pool_select(st, args.get("images"))      # پیش‌فرض: همهٔ عکس‌های استخر (کاربر + دانلودشده از لینک)
+        imgs = [e["img"] for e in sel]
     except BaseException:
         prog.stop()
         raise
     if not imgs:
+        sel = []
         try:
             imgs, _n = _img_prepare(st.msg, st.reply_msg)
         except Exception as e:
@@ -46479,8 +47043,16 @@ def _agent_t_edit_image(st: "_AgentState", args: dict) -> str:
             ok_imgs.append(im)          # ترتیبِ همین لیست = شمارهٔ image 0, 1, ... در پرامپت
     if not refs:
         prog.stop()
-        return ("ERROR: there is no usable picture to edit. Tell the user (Persian, one short line) to reply to the picture "
-                "or attach it together with the change they want.")
+        return ("ERROR: there is no usable picture to edit. If the user shared a picture link (Pinterest pin / image URL) that is not read yet, "
+                "call read_link on it first (it downloads the picture into the shared pool) and then edit_image. Otherwise tell the user "
+                "(Persian, one short line) to reply to the picture or attach it together with the change they want.")
+    try:
+        st.sel_desc = "; ".join(
+            f"image {i} = " + ("the user's own attached / replied-to picture" if e["src"] == "telegram"
+                               else "a picture the bot DOWNLOADED from the link " + str(e.get("url") or "")[:80])
+            for i, e in enumerate(sel[:len(ok_imgs)]))
+    except Exception:
+        st.sel_desc = ""
     _t_pw = time.time()
     if not args.get("raw"):
         prog.step("prompt", "دیدن عکس‌ها و نوشتن دستور ادیت" if _EDIT_PROMPT_MODE == "vision" else "نوشتن دستور ادیت")
@@ -53952,7 +54524,8 @@ def _agent_tool_table() -> dict:
     if LINK_READ_ENABLED:
         t["read_link"] = (_agent_t_read_link, True,
             '{"url": "<one of the links listed under ENVIRONMENT>"}  Open a web link and read its title, description, text '
-            'and main picture (Pinterest pins, articles, products, social posts, direct image links).')
+            'and main picture (Pinterest pins, articles, products, social posts, direct image links). The picture of the link (Pinterest pin / image URL) '
+            'is DOWNLOADED and added to the shared picture pool (عکس 1, عکس 2, ...), where edit_image and look_at_image use it together with the pictures the user attached.')
     if _AGENT_WEB and _web_search_available():
         t["web_search"] = (_agent_t_web_search, True,
             '{"query": "<3-8 words, subject name kept, Latin spelling next to Persian names>", "fresh": false}  Search the internet '
@@ -53976,12 +54549,15 @@ def _agent_tool_table() -> dict:
         t["edit_image"] = (_agent_t_edit_image, True,
             '{"prompt": "<English draft of ONLY the change(s) the user asked for, e.g. \"change the dress to red; replace the background with a beach\". Include EVERY change the user listed, in their order; do not describe the rest of the picture and do not add changes. '
             'Refer to pictures by index: image 0 = the first (normally the replied-to one), image 1 = the next. Do NOT look at the picture first and do not guess what is in it: a dedicated prompt writer LOOKS at the pictures together with the exact user message and finalizes the instruction>", '
-            '"size": "<optional: square|portrait|landscape; leave out to keep the original shape>"}  EDIT / MODIFY an existing picture with an AI image model and SEND '
+            '"size": "<optional: square|portrait|landscape; leave out to keep the original shape>", "images": "<optional: numbers of the pool pictures to use, e.g. [1, 2]; leave out to use ALL pictures of the shared pool>"}  EDIT / MODIFY an existing picture with an AI image model and SEND '
             'the result. Use it whenever the user wants a change made to a picture that is attached or replied to - including pictures YOU created earlier and pictures other people posted: '
             'change colours / clothes / hair / background / weather / time of day, add or remove an object or person, change or add TEXT written on the picture, make it cartoon / anime / painting / '
             'black-and-white / older / younger / smiling, fix, clean up or restyle it, merge two pictures (\"عکس اول رو بذار تو محیط عکس دوم\"), \"فلان کارش کن\", '
             '\"اینو ... کن\", \"ادیتش کن\", \"قشنگش کن\". Even a vague or half-sentence change request is an edit: call it with your best reading and do not ask the user. '
-            'Works with up to 4 pictures. If the user only asks what is in the picture, that is answer, not edit_image. '
+            'Works with up to 4 pictures taken from the shared picture pool (عکس 1, عکس 2, ...): the attached / replied-to pictures AND the pictures downloaded by read_link from a link. '
+            'By default ALL pool pictures are sent together (so it can merge / combine them); args.images picks some (numbers as announced; in args.prompt the first sent picture is image 0, the next image 1). '
+            'A picture from a link (Pinterest pin / image URL) joins the pool by read_link (if you forget, it is downloaded automatically); NEVER ask the user to send the pictures together themselves. '
+            'If the user only asks what is in the picture, that is answer, not edit_image. '
             'It sends the picture itself and ends the job.')
     if IMG_AI_ENABLED:
         t["look_at_image"] = (_agent_t_look_at_image, True,
@@ -54646,8 +55222,13 @@ _AGENT_PLAN_THINK = (os.environ.get("AGENT_PLAN_THINK", "") or "medium").strip()
 if _AGENT_PLAN_THINK not in ("off", "minimal", "low", "medium", "high"):
     _AGENT_PLAN_THINK = "medium"
 try:    # تنظیمات «مؤثر» عامل (بعد از اعمال .env) — اگر .env مقادیر کد را بازنویسی کرده باشد همین‌جا دیده می‌شود
-    logger.info(f"[AGENT-CFG] gemini_models={list(GEMINI_MODELS)[:3]} step_timeout={_AGENT_STEP_TIMEOUT}s "
+    logger.info(f"[AGENT-CFG] gemini_models(agent order)={_agent_gemini_models()} step_timeout={_AGENT_STEP_TIMEOUT}s "
+                f"primary_timeout={_AGENT_PRIMARY_TIMEOUT}s min_think={_AGENT_MIN_THINK} timeout_cooldown={_AGENT_TIMEOUT_CD_SEC}s "
                 f"total={_AGENT_TOTAL_SEC}s plan_think={_AGENT_PLAN_THINK} think={_AGENT_THINK} max_steps={_AGENT_MAX_STEPS}")
+    _gm = list(GEMINI_MODELS)
+    if _gm and "lite" in _gm[0].lower():
+        logger.warning(f"[AGENT-CFG] مدلِ اولِ لیستِ جمینی lite است ({_gm}) — چتِ عادی/نویسنده اول به lite می‌رود؛ "
+                       f"عامل (ابزار) با ترتیبِ جدا از مدل‌های کامل شروع می‌کند. GEMINI_MODEL / GEMINI_MODEL_FALLBACKS را در .env بررسی کن.")
 except Exception:
     pass
 
@@ -54775,6 +55356,18 @@ def _agent_prompt_filter(base: str, tools: dict) -> str:
     return "\n".join(out)
 
 
+_AGENT_NOACT_NOTE = """
+NO EMPTY PROMISES + SHORT MESSAGES (highest priority; if it clashes with anything above, THIS wins)
+1. You can only DO something by calling a tool in the SAME turn. Words alone do nothing. Never write, in `finish`, in `answer` or anywhere else, that you are about to do it: «الان ترکیب می‌کنم», «الان می‌سازم», «الان ادیت می‌کنم», «دارم انجامش می‌دم», «الان می‌ذارمت کنارش», «در حال ترکیب». A text like that with no tool run produces NOTHING and leaves the user waiting for a picture that never comes.
+2. If a picture is to be made, edited or combined, you MUST call the picture tool in THIS turn, with the exact instruction in args.prompt. The job is not done until the tool has run.
+3. Pictures that already exist (attached, replied-to, or taken from a link) = edit_image. This includes combining two pictures, putting a person or object of one into the other, «ترکیبشون کن», «منو بذار کنارش», «اینو بچسبون به اون».
+4. A brand-new picture made from words only = make_image.
+5. SHORT OR EMPTY MESSAGES. When the user's last message is short or empty («بیا», «بفرما», «ایناها», «اینا», «اینم», «بگیر», «همینا», «درستش کن», or only pictures) and it is a reply to a message (yours or someone else's) or follows a recent order in the chat, the REAL order is NOT in those words. Take it from the REPLY text, the Recent chat and the «Last substantive order» line shown to you, and run the tool that order needs at step 1. Pictures that arrive with such a message are the INPUT the earlier order was waiting for (e.g. you asked for two pictures to combine and now they are here). Do not answer «چی کار کنم؟», «گرفتم» or «الان انجام می‌دم». Ask a question only when no order exists anywhere in REPLY / chat memory.
+6. PICTURE + LINK TOGETHER: when the user gave picture(s) AND a link whose picture matters (Pinterest pin, image URL), YOU call read_link first and in the next step edit_image (image 0 = attached or replied-to, image 1 = from the link). Never ask the user to send the linked picture themselves.
+7. After a tool reports success the job is done; never add a text that promises more work.
+"""
+
+
 def _agent_system_prompt_v2(tools: dict) -> str:
     key = tuple(sorted(tools))
     p = _AGENT_PROMPT_CACHE2.get(key)
@@ -54783,7 +55376,8 @@ def _agent_system_prompt_v2(tools: dict) -> str:
         p = _agent_prompt_filter(base, tools)
         have = set(tools)
         router = "\n".join(l for l in _AGENT_ROUTER_NOTE.split("\n") if not (_agent_line_refs(l) - have))
-        p = p + router + _AGENT_MULTI_NOTE + _AGENT_CAP_NOTE + "\n" + _capability_digest_en(tools) + "\n"
+        noact = "\n".join(l for l in _AGENT_NOACT_NOTE.split("\n") if not (_agent_line_refs(l) - have))
+        p = p + router + _AGENT_MULTI_NOTE + noact + _AGENT_CAP_NOTE + "\n" + _capability_digest_en(tools) + "\n"
         _AGENT_PROMPT_CACHE2[key] = p
     return p
 
@@ -54846,9 +55440,9 @@ def _agent_block(st: "_AgentState", step: int, force_final: bool, tools: dict) -
             env.append(f"  [{i}] {u}  ({'already read' if u in st.link_done else 'not read yet'})")
     else:
         env.append("- Links the user shared: none")
-    n_link_imgs = len(st.link_imgs)
-    if n_link_imgs:
-        env.append(f"- Pictures from links you already read (available to look_at_image): {n_link_imgs}")
+    if st.session_images:
+        env.append("- SHARED PICTURE POOL (ready right now for edit_image and look_at_image; edit_image uses ALL of them unless args.images picks some):\n"
+                   + _agent_pool_lines(st))
     for _lbl, _m in (("the message they replied to", st.reply_msg), ("the user's own message", st.msg)):
         try:
             _mi = _mkf_media_of(_m)
@@ -54871,6 +55465,22 @@ def _agent_block(st: "_AgentState", step: int, force_final: bool, tools: dict) -
             env.append("- The user attached picture(s) AND shared link(s) that are not read yet. If the request uses the linked picture "
                        "(download it, put / merge / replace something using it, 'like that one'), call read_link FIRST so the link's picture joins the attached ones "
                        "(image 0 = attached or replied-to, image 1 = from the link), then edit_image or look_at_image.")
+        _unread_pic = [u for u in st.urls if u not in st.link_done and _agent_url_is_picture_link(u)]
+        if _unread_pic and "read_link" in tools and ("edit_image" in tools or "look_at_image" in tools):
+            env.append("- Picture link(s) NOT downloaded yet: " + ", ".join(_unread_pic[:3]) + ". read_link DOWNLOADS the link's picture into the shared "
+                       "picture pool, where edit_image can use it together with the attached / replied-to pictures. If the user wants that picture "
+                       "downloaded, used, merged or edited, call read_link first. NEVER tell the user to send the linked picture or both pictures themselves.")
+    except Exception:
+        pass
+    try:
+        if _agent_msg_is_short(st.question) and (st.reply_msg is not None or st.hist):
+            _oo = _agent_original_order(st.hist)
+            env.append("- The user's last message is SHORT or EMPTY: the real order is in the REPLY text / Recent chat, not in its words"
+                       + (f". Last substantive order seen in the chat: «{_oo}»" if _oo else "")
+                       + (". Picture(s) came with it: they are the INPUT that order was waiting for." if st.has_img else "."))
+            if st.has_img and ("edit_image" in tools or "make_image" in tools):
+                env.append("- If that order is to edit / combine / put pictures together, call edit_image NOW (at this step) with the order in args.prompt; "
+                           "never reply with words that only promise the work.")
     except Exception:
         pass
     try:
@@ -55195,6 +55805,66 @@ def _agent_done_note(st: "_AgentState") -> str:
     return "\n".join(lines)
 
 
+# ── شبکهٔ ایمنیِ «توهم عمل» ─────────────────────────────────────────────────────────────────────────
+# مدل‌های سبک گاهی به‌جای صدا زدنِ ابزار فقط می‌نویسند «عکس‌ها رو گرفتم و الان ترکیبشون می‌کنم…» (finish/answer) و حلقه همان
+# متن را به‌عنوان جواب می‌فرستاد و هیچ عکسی ساخته نمی‌شد. اگر عکسی در دسترس است و هیچ ابزار عکسی اجرا نشده، چنین متنی
+# به کاربر نمی‌رود: یک‌بار تذکرِ داخلی به مدل، و اگر باز تکرار شد خودِ ابزار ادیت با دستورِ اصلیِ چت اجرا می‌شود.
+_AGENT_PROMISE_RE = re.compile(
+    r"(?:الان|الآن|همین\s*الان|اکنون|فوراً|فورا)\s*[^\n.!؟?]{0,45}?"
+    r"(?:ترکیب|ادیت|ویرایش|می\s?ساز|می\s?ذار|می\s?زار|بساز|بذار|بزار|می\s?کش|درست\s*می|انجام|اعمال|می\s?چسبون|می\s?کنم|می\s?کنیم)"
+    r"|(?:در\s*حال|دارم)\s*[^\n.!؟?]{0,25}?(?:ترکیب|ادیت|ویرایش|ساخت|ساختن|می\s?ساز|انجام|پردازش)"
+    r"|(?:بذار|بزار|می\s?ذار|می\s?زار)مت(?:ون)?"
+    r"|(?:ترکیب|ادیت|ویرایش)(?:ش|شون|شو|شان)?\s*(?:رو\s*)?می\s?(?:کنم|کنیم)"
+    r"|انجام(?:ش|شون|شو)\s*می\s?د(?:م|یم)"
+    r"|چند\s*(?:لحظه|ثانیه)\s*(?:دیگه\s*)?(?:صبر|حاضر|آماده)")
+_AGENT_PROMISE_NEG_RE = re.compile(
+    r"نمی\s?(?:تونم|شه|تونه|توانم|تونیم)|نتونستم|نشد\b|نیست|ممکن\s*نیست|متاسف|متأسف|ببخشید|خطا|قادر\s*نیستم|مشکل")
+_AGENT_PROMISE_NUDGE = ("YOUR LAST OUTPUT WAS REJECTED: you wrote text that only PROMISES to make / edit / combine a picture («{frag}»), but you did NOT call "
+                        "any tool, so nothing was made and nothing will be made. Picture(s) ARE available. Call edit_image NOW (pictures that exist: attached / "
+                        "replied-to / from a link, image 0, image 1, ...) or make_image (brand-new picture), with args.prompt = the user's real order. When the "
+                        "user's message is short («بیا», «اینا»), take that order from REPLY / Recent chat / the last substantive order shown to you. "
+                        "Do NOT write another promise and do NOT use finish or answer for this.")
+_AGENT_NOPROMISE_CTX = ("(یادداشت سیستم) برای این پیام هیچ ساخت، ویرایش یا ترکیب عکسی اجرا یا شروع نشده و چیزی هم در جریان نیست؛ "
+                        "پس در جواب هرگز نگو «الان ترکیب می‌کنم / می‌سازم / ادیت می‌کنم». اگر کاربر چنین کاری خواسته بود، صادقانه بگو انجام نشد "
+                        "و فقط بگو برای انجامش دقیقاً چه چیزی لازم است.")
+
+
+def _agent_pool_has_images(st: "_AgentState") -> bool:
+    return bool(st.has_img or st.session_images or st.link_imgs or st.extra_imgs or st.tg_imgs)
+
+
+def _agent_promise_text(act: str, args: dict, d: dict) -> str:
+    """متنی که مدل برای کاربر نوشته (متن finish، یا فیلدهای متنیِ answer) + فکرِ مدل؛ برای تشخیص وعدهٔ کار."""
+    parts = []
+    for k, v in (args or {}).items():
+        if isinstance(v, str) and k not in ("who", "url", "title", "artist", "lyric", "mood", "keywords"):
+            parts.append(v)
+    try:
+        parts.append(str((d or {}).get("thought") or ""))
+    except Exception:
+        pass
+    return " ".join(x for x in parts if x).strip()[:1500]
+
+
+def _agent_promise_hit(st: "_AgentState", tools: dict, text: str) -> bool:
+    """True = متن وعدهٔ ساخت/ادیت/ترکیب می‌دهد، عکسی در دسترس است و هیچ ابزار عکسی اجرا نشده."""
+    if not ("edit_image" in tools or "make_image" in tools):
+        return False
+    if st.made_picture or st.calls.get("edit_image", 0) or st.calls.get("make_image", 0):
+        return False
+    if not _agent_pool_has_images(st):
+        return False
+    t = _ai_norm_fa(text)
+    if not t or _AGENT_PROMISE_NEG_RE.search(t):
+        return False
+    for m in _AGENT_PROMISE_RE.finditer(t):
+        end = re.search(r"[.!؟?\n]", t[m.end():])
+        if end is not None and end.group(0) in ("؟", "?"):
+            continue                    # «الان ادیت کنم؟» پرسش است نه وعده
+        return True
+    return False
+
+
 def _agent_run(msg, reply_msg, question, hist, wait_msg, uid, urls, lr_fut, has_img, own_img=False, force_note: str = ""):
     """حلقهٔ عامل. None = مدل در دسترس نبود (مسیر قدیمی ادامه می‌دهد)؛ وگرنه _AgentOutcome."""
     global _AGENT_BACKOFF_UNTIL
@@ -55230,7 +55900,7 @@ def _agent_run(msg, reply_msg, question, hist, wait_msg, uid, urls, lr_fut, has_
         if st.trace is not None and st.trace.cancelled:
             return _AgentOutcome(handled=True)
         if d is None and step == 1 and _AGENT_RETRY_ON and not force_note:
-            d = _ai_light_json(system, _blk, 9.0, max_tokens=1800, think="minimal", quality=True)     # v5.0.7: یک تلاشِ دوم قبل از کنار گذاشتنِ عامل
+            d = _ai_light_json(system, _blk, 9.0, max_tokens=1800, think="low", quality=True)     # v5.0.7: یک تلاشِ دوم قبل از کنار گذاشتنِ عامل (تفکر low؛ minimal در انتخابِ ابزار خطا می‌کرد)
             if d is not None:
                 logger.info("[AGENT] قدم ۱ با تلاشِ دوم جواب داد")
             if st.trace is not None and st.trace.cancelled:
@@ -55240,9 +55910,10 @@ def _agent_run(msg, reply_msg, question, hist, wait_msg, uid, urls, lr_fut, has_
                 if st.trace is not None:
                     st.trace.release()            # مسیر قدیمی ادامه می‌دهد؛ کارت بدون دکمهٔ لغو می‌ماند
                 _AGENT_BACKOFF_UNTIL = time.time() + _AGENT_BACKOFF_SEC     # v5.0.7: بک‌آفِ مستقل (قبلاً مشترک با مسیریاب: ۲۰ تا ۳۰ ثانیه)
-                logger.warning("[AGENT] مدل تصمیم‌گیر در دسترس نبود — مسیر قدیمی برای ۲۰ ثانیه")
+                logger.warning(f"[AGENT] مدل تصمیم‌گیر در دسترس نبود — مسیر قدیمی (بدون ابزار؛ جواب‌دهنده ممکن است lite باشد) "
+                               f"برای {_AGENT_BACKOFF_SEC:.0f} ثانیه :: دلیل: {getattr(_AI_LIGHT_TL, 'why', '') or 'نامشخص'}")
                 return None
-            logger.warning(f"[AGENT] مدل در قدم {step} جواب نداد؛ جواب با داده‌های جمع‌شده")
+            logger.warning(f"[AGENT] مدل در قدم {step} جواب نداد؛ جواب با داده‌های جمع‌شده :: دلیل: {getattr(_AI_LIGHT_TL, 'why', '') or 'نامشخص'}")
             break
         act, args, _bad = _agent_norm2(d, tools)
         if _bad:
@@ -55271,6 +55942,46 @@ def _agent_run(msg, reply_msg, question, hist, wait_msg, uid, urls, lr_fut, has_
                 logger.debug(f"[REACT] hint failed: {_err_cause(e)}")
         if act == "finish" and not str(args.get("text") or "").strip():
             act, args = "answer", {}                    # finish بدون متن = سکوتِ بی‌دلیل؛ نویسنده جواب بدهد
+        # ── شبکهٔ ایمنیِ «توهم عمل»: متنِ وعده («الان ترکیب می‌کنم…») بدون اجرای ابزارِ عکس هرگز به کاربر نمی‌رود ──
+        if act in _AGENT_END_TOOLS:
+            try:
+                _pt = _agent_promise_text(act, args, d)
+                _hit = bool(_pt) and _agent_promise_hit(st, tools, _pt)
+            except Exception as e:
+                logger.warning(f"[AGENT] promise check failed: {_err_cause(e)}")
+                _pt, _hit = "", False
+            if _hit:
+                if not st.__dict__.get("promise_nudged") and not force_final:
+                    st.__dict__["promise_nudged"] = True
+                    st.sysnotes.append((step, _AGENT_PROMISE_NUDGE.replace("{frag}", _agent_short(_pt, 80))))
+                    logger.info(f"[AGENT] قدم {step}: وعدهٔ کار بدون ابزار ({act}) رد شد → تذکر به مدل و تلاش دوباره | {_agent_short(_pt, 80)!r}")
+                    continue
+                if "edit_image" in tools:
+                    logger.info(f"[AGENT] قدم {step}: مدل باز هم فقط وعده داد؛ edit_image مستقیم اجرا شد | {_agent_short(_pt, 80)!r}")
+                    act, args = "edit_image", {"prompt": ""}
+                else:
+                    logger.info(f"[AGENT] قدم {step}: وعدهٔ کار بدون ابزار؛ ابزار ادیت در دسترس نیست → پیام صادقانه")
+                    act, args = "finish", {"text": "نتونستم این درخواست رو انجام بدم؛ یه بار دیگه کامل‌تر بفرستش."}
+            elif (act == "answer" and not st.__dict__.get("noprom_ctx")
+                  and ("edit_image" in tools or "make_image" in tools) and _agent_pool_has_images(st)
+                  and not (st.made_picture or st.calls.get("edit_image", 0) or st.calls.get("make_image", 0))):
+                st.__dict__["noprom_ctx"] = True
+                st.extra_ctx.append(_AGENT_NOPROMISE_CTX)      # نویسندهٔ جواب هم وعدهٔ الکیِ ساخت/ادیت ندهد
+        # ── شبکهٔ ایمنیِ «عکس + لینک»: مدل به‌جای دانلودِ لینک و ادیت، از کاربر می‌خواهد «هر دو عکس را خودت با هم بفرست» ──
+        if act in _AGENT_END_TOOLS:
+            try:
+                _lp = _agent_linkpic_pending(st, tools)
+            except Exception as e:
+                logger.warning(f"[AGENT] linkpic check failed: {_err_cause(e)}")
+                _lp = False
+            if _lp:
+                if not st.__dict__.get("linkpic_nudged") and not force_final:
+                    st.__dict__["linkpic_nudged"] = True
+                    st.sysnotes.append((step, _AGENT_LINKPIC_NUDGE))
+                    logger.info(f"[AGENT] قدم {step}: عکس + لینکِ عکس بدون edit_image ({act}) رد شد → تذکر به مدل و تلاش دوباره")
+                    continue
+                logger.info(f"[AGENT] قدم {step}: مدل باز هم عکسِ لینک را به کار نبرد؛ edit_image مستقیم (دانلود خودکارِ لینک + ادیت) اجرا شد")
+                act, args = "edit_image", {"prompt": ""}
         more_flag = _agent_flag(d.get("more")) or _agent_flag((args or {}).get("more"))
         args = _agent_fix_args(st, act, args)
         _pl = d.get("plan")
@@ -55489,6 +56200,13 @@ def _preagent_intents(question: str, has_pic: bool, has_doc: bool, has_reply: bo
 def handle_group_ai(msg: types.Message):
     """هوش مصنوعی در گروه — با «نخود » یا منشن ربات اول جمله، یا ریپلای روی پیام ربات.
     عکس هم پشتیبانی می‌شود (کپشن، ریپلای روی عکس، پیگیری روی جواب قبلی دربارهٔ عکس) — بخش «تحلیل تصویر»."""
+    # آلبوم (media_group_id مشترک): هر عضو فقط وارد بافر می‌شود؛ بعد از debounce یک پیامِ ادغام‌شده همین تابع را یک‌بار صدا می‌زند
+    # (قبل از محدودیت نرخ، پیام انتظار («دارم عکس رو نگاه می‌کنم…») و Agent ⇒ عکسِ دوم دیگر مسیر جدا نمی‌سازد).
+    try:
+        if _mg_enqueue(msg):
+            return
+    except Exception as e:
+        logger.warning(f"[ALBUM] buffer failed: {_err_cause(e)}")
     if _gr_msg_locked(msg):
         return                      # پیام به‌خاطر قفلِ گروه حذف شده ⇒ جوابی داده نشود
     if _gp_off(msg.chat.id, "ai_off"):
