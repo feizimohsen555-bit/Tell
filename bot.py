@@ -5474,8 +5474,8 @@ def _fam_web_candidates(query: str, titles: list, artists: list, deadline: float
 def _fam_ddg(q: str, limit: int = 8):
     """جستجوی DDG (اگر پکیج نصب باشد) → [(لینک, عنوان)]
 
-    نکته: بک‌اندِ «lite/auto» لینک‌های ریدایرکتِ /go/ می‌دهد که بدون کوکی باز نمی‌شوند
-    ⇒ اول «html» امتحان می‌شود که لینکِ واقعی می‌دهد."""
+    نکته: فقط بک‌اندِ «duckduckgo,yahoo» صدا زده می‌شود؛ «html/auto» موتورهای خراب و کپچاداری
+    (startpage, brave, mojeek, wikipedia, grokipedia) را هم می‌زد."""
     try:
         try:
             from ddgs import DDGS
@@ -5486,7 +5486,7 @@ def _fam_ddg(q: str, limit: int = 8):
             if attempt:
                 time.sleep(1.2)
             with DDGS(timeout=8) as d:
-                for be in ("html", "auto"):
+                for be in ("duckduckgo,yahoo",):    # بدون startpage/brave/mojeek/wikipedia/grokipedia (خراب/کپچادار)
                     try:
                         rows = d.text(q, max_results=limit, backend=be)
                     except TypeError:
@@ -5727,11 +5727,9 @@ def _fam_web_queries(title: str, artist: str, extra: list = None) -> list:
     t, a = (title or "").strip(), (artist or "").strip()
     q = []
     if t and a:
-        q.append(f'filetype:mp3 "{t}" "{a}"')       # نتیجه‌ها مستقیم لینکِ فایل‌اند
         q.append(f'"{t}" "{a}" دانلود mp3')
         q.append(f"{t} {a} دانلود آهنگ")
     elif t:
-        q.append(f'filetype:mp3 "{t}"')
         q.append(f'"{t}" دانلود آهنگ mp3')
     for x in (extra or []):
         x = (x or "").strip()
@@ -27909,7 +27907,7 @@ def _song_gemini_ask(prompt: str, search_web: bool = False, max_tokens: int = 60
         return None
     messages = [{"role": "user", "content": prompt}]
     models = list(GEMINI_MODELS) or ["gemini-2.5-flash", "gemini-1.5-flash"]
-    deadline = time.time() + _SONG_GEMINI_BUDGET
+    deadline = time.time() + min(_SONG_GEMINI_BUDGET, 14)        # سقفِ کلِ تابع: حداکثر ۱۴ ثانیه
     _cdp = "gemini-search" if search_web else "gemini-song"     # کول‌دان جدا از چت عادی
     for _ in range(len(keys)):
         slot = _next_ai_slot("gemini")
@@ -27922,11 +27920,12 @@ def _song_gemini_ask(prompt: str, search_web: bool = False, max_tokens: int = 60
             if time.time() > deadline:
                 logger.warning("[SONG-GEMINI] بودجهٔ زمانی تمام شد")
                 return None
-            if max(_AI_MODEL_COOLDOWN.get((_cdp, model), 0), _AI_MODEL_COOLDOWN.get((_cdp, model, key), 0)) > time.time():
-                continue
+            if max(_AI_MODEL_COOLDOWN.get((_cdp, model), 0), _AI_MODEL_COOLDOWN.get((_cdp, model, key), 0),
+                   _AI_MODEL_COOLDOWN.get(("gemini", model), 0)) > time.time():
+                continue                                        # مدلِ در کول‌داون (از جمله Timeout/503 اخیر) رد می‌شود
             try:
                 r = _ai_http_post("gemini", key, model, messages, max_tokens, 0.1,   # دمای پایین = کمتر توهم
-                                  (10, max(_AI_GEMINI_TIMEOUT, 25)), vision=False, search_web=search_web)
+                                  (10, 8), vision=False, search_web=search_web)
                 if r.status_code == 200:
                     data = r.json() or {}
                     content = (((data.get("choices") or [{}])[0].get("message") or {}).get("content") or "").strip()
@@ -27945,6 +27944,9 @@ def _song_gemini_ask(prompt: str, search_web: bool = False, max_tokens: int = 60
                     _AI_MODEL_COOLDOWN[(_cdp, model)] = time.time() + _AI_MODELGONE_SEC
                 elif r.status_code == 429:
                     _AI_MODEL_COOLDOWN[(_cdp, model, key)] = time.time() + _AI_RATELIMIT_SEC
+                elif r.status_code == 503:
+                    _AI_MODEL_COOLDOWN[("gemini", model)] = time.time() + 45
+                    _AI_MODEL_COOLDOWN[(_cdp, model)] = time.time() + _AI_BUSY_SEC
                 else:
                     _AI_MODEL_COOLDOWN[(_cdp, model)] = time.time() + _AI_BUSY_SEC
                 logger.warning(f"[SONG-GEMINI] {model} {r.status_code} :: {_err_brief(r.text, 300)}")
@@ -27952,6 +27954,7 @@ def _song_gemini_ask(prompt: str, search_web: bool = False, max_tokens: int = 60
                 logger.warning(f"[SONG-GEMINI] خطای شبکه :: {_err_cause(e)}")
                 return None
             except requests.exceptions.Timeout:
+                _AI_MODEL_COOLDOWN[("gemini", model)] = time.time() + 45
                 _AI_MODEL_COOLDOWN[(_cdp, model)] = time.time() + _AI_BUSY_SEC
                 logger.warning(f"[SONG-GEMINI] {model} timeout")
             except Exception as e:
@@ -55692,15 +55695,20 @@ def _song_artist_match(want_artists, got_artist: str) -> bool:
 
 
 def _songsend_itunes_pick(title: str, artist: str):
-    """(اسم، خواننده) ← بهترین ردیف iTunes (با previewUrl/لینک) یا None؛ تطابق فازی روی «اسم + خواننده»."""
+    """(اسم، خواننده) ← بهترین ردیف iTunes (با previewUrl/لینک) یا None؛ امتیازِ عنوان و خواننده جدا حساب می‌شود
+    (عنوان ≥ 0.72 یا تطابقِ کاملِ کلمات؛ و اگر خواننده داده شده، شباهتِ خواننده ≥ 0.65)."""
     lt, la = _song_latinize(title, artist) if title else (title, artist)
     terms = []
     for tt, aa in ((lt, la), (title, artist)):
         term = f"{aa} {tt}".strip()
         if term and term not in terms:
             terms.append(term)
-    want = _song_norm(f"{lt} {la}")
-    tnorm = _song_norm(lt or "")
+    title_norms = []                                      # عنوان جدا از خواننده مقایسه می‌شود (قبلاً «اسم+خواننده» یک‌جا ⇒ ترکِ اشتباهِ هم‌خواننده انتخاب می‌شد)
+    for _x in (lt, title):
+        _n = _song_norm(_x or "")
+        if _n and _n not in title_norms:
+            title_norms.append(_n)
+    has_artist = bool(artist and str(artist).strip())
     want_artists = [x for x in (la, artist) if x and str(x).strip()]
     try:                                                  # املای فارسیِ خواننده (اگر ثبت شده) هم برای تطبیق
         _fa = _SONG_FA_NAMES.get(_song_fa_key(lt or "", la or "")) or {}
@@ -55719,12 +55727,33 @@ def _songsend_itunes_pick(title: str, artist: str):
                 for it in (r.json().get("results") or []):
                     if not it.get("trackName") or not (it.get("previewUrl") or it.get("trackViewUrl")):
                         continue
-                    got = _song_norm(f"{it.get('trackName', '')} {it.get('artistName', '')}")
-                    sc = difflib.SequenceMatcher(None, want, got).ratio()
-                    if tnorm and len(tnorm) >= 3 and tnorm in got:
-                        # زیررشته‌ی اسم فقط وقتی امتیاز می‌دهد که خواننده هم واقعاً بخواند (وگرنه ترک/کاورِ دیگران انتخاب می‌شد)
-                        if not want_artists or _song_artist_match(want_artists, it.get("artistName") or ""):
-                            sc = max(sc, 0.75)
+                    got_t = _song_norm(it.get("trackName") or "")
+                    got_a = _song_norm(it.get("artistName") or "")
+                    # عنوان (trackName ↔ lt/title): شباهتِ مستقل ≥ 0.72 یا تطابقِ کاملِ کلماتِ عنوان
+                    t_sc, words_ok = 0.0, False
+                    for tn in title_norms:
+                        t_sc = max(t_sc, difflib.SequenceMatcher(None, tn, got_t).ratio())
+                        if tn.split() and set(tn.split()) <= set(got_t.split()):
+                            words_ok = True
+                    if title_norms and not (t_sc >= 0.72 or words_ok):
+                        continue
+                    # خواننده (artistName ↔ la/artist): اگر artist خالی نیست، شباهتِ مستقل ≥ 0.65
+                    a_sc = 1.0
+                    if has_artist:
+                        a_sc = 0.0
+                        for wa in want_artists:
+                            wn = _song_norm(str(wa))
+                            if wn:
+                                a_sc = max(a_sc, difflib.SequenceMatcher(None, wn, got_a).ratio())
+                        try:
+                            if _song_artist_match(want_artists, it.get("artistName") or ""):
+                                a_sc = max(a_sc, 0.9)    # همکاری/feat: «A & B» هم خوانندهٔ درست حساب شود
+                        except Exception:
+                            pass
+                        if a_sc < 0.65:
+                            continue
+                    t_rank = max(t_sc, 0.8) if words_ok else t_sc
+                    sc = (0.6 * t_rank + 0.4 * a_sc) if has_artist else t_rank
                     if it.get("previewUrl"):
                         sc += 0.01                       # با برابری، ردیفِ دارای پیش‌نمایش
                     if sc > best_s:
@@ -56451,9 +56480,12 @@ def _songsend_user_wants_song(st: "_AgentState"):
 def _agent_t_send_song_guarded(st: "_AgentState", args: dict) -> str:
     """قبل از فرستادنِ آهنگ، یک بار «معنیِ» پیام در متنِ گفتگو سنجیده می‌شود؛ ذکرِ اسمِ آهنگ = درخواست نیست."""
     # «chat/question» قفلِ سخت نیست (ممکن است اشتباه فهمیده شده باشد)؛ سنجشِ مستقلِ معنیِ پیام همیشه تصمیم می‌گیرد
+    _q = _ai_norm_fa(getattr(st, "question", "") or "")
+    if _SONGSEND_ASK_RE.search(_q):                     # درخواستِ صریح ← بدون تماسِ اضافهٔ LLM مستقیم می‌فرستیم
+        return _agent_t_send_song(st, args)
     wants = _songsend_user_wants_song(st)
     if wants is None:                                   # هوش مصنوعی در دسترس نبود ← پشتیبانِ سخت‌گیرانه
-        wants = bool(_SONGSEND_ASK_RE.search(_ai_norm_fa(getattr(st, "question", "") or "")))
+        wants = bool(_SONGSEND_ASK_RE.search(_q))
     if not wants:
         return ("ERROR: the user did NOT ask you to send a song; they only mentioned or reacted to it. "
                 "Do NOT send any song, audio or preview. Reply with a short normal `answer` (or just `finish` if no reply is needed).")
@@ -56512,27 +56544,34 @@ def _agent_t_send_song(st: "_AgentState", args: dict) -> str:
         _full = None
         _hit = picked_hit
         _links = ""
+        _links_late = False                                     # لینک‌ها به موقع نرسیدند ← بعد از ارسال، دکمه‌ها با ویرایش پیام اضافه می‌شوند
+        f_lnk = None
         _ex = ThreadPoolExecutor(max_workers=3)
         try:
+            from concurrent.futures import TimeoutError as _FutTimeout
             f_it = None if picked_hit else _ex.submit(_songsend_itunes_pick, title, artist)
             f_full = _ex.submit(_fullsong_fetch, _names, _fa_req) if _FULLSONG_ON else None
             f_lnk = _ex.submit(_music_link_request, "لینک apple music spotify soundcloud رو بده", head, st.uid, None)
-            if f_it is not None:
-                try:
-                    _hit = f_it.result()
-                except Exception as e:
-                    logger.warning(f"[SONG-SEND] itunes failed: {_err_cause(e)}")
-            try:
-                _la = f_lnk.result()
-                if _la and "http" in _la:
-                    _links = _la.strip()
-            except Exception as e:
-                logger.warning(f"[SONG-SEND] links failed: {_err_cause(e)}")
+            # ارسالِ آهنگِ آماده نباید منتظرِ لینک‌ها بماند: اول نسخهٔ کامل، بعد اپل (حداکثر ۵ ثانیه)، بعد لینک‌ها (حداکثر ۲ ثانیه)
             if f_full is not None:
                 try:
                     _full = f_full.result()
                 except Exception as e:
                     logger.warning(f"[SONG-SEND] full failed: {_err_cause(e)}")
+            if f_it is not None:
+                try:
+                    _hit = f_it.result(timeout=5)
+                except Exception as e:
+                    logger.warning(f"[SONG-SEND] itunes failed: {_err_cause(e)}")
+            try:
+                _la = f_lnk.result(timeout=2)
+                if _la and "http" in _la:
+                    _links = _la.strip()
+            except _FutTimeout:
+                _links_late = True
+                logger.info("[SONG-SEND] links not ready in 2s ← send without buttons, add them later")
+            except Exception as e:
+                logger.warning(f"[SONG-SEND] links failed: {_err_cause(e)}")
         finally:
             _ex.shutdown(wait=False)
         hit = _hit
@@ -56611,6 +56650,24 @@ def _agent_t_send_song(st: "_AgentState", args: dict) -> str:
         if sent is not None:
             _agent_drop_wait(st)
             st.done, st.handled = True, True
+            if _links_late and f_lnk is not None and not kb:   # آهنگ فوری رفت؛ دکمه‌های لینک بعداً روی همان پیام اضافه می‌شوند
+                import threading as _th
+
+                def _late_link_buttons(_f=f_lnk, _cid=st.msg.chat.id, _mid=sent.message_id, _hd=head):
+                    try:
+                        _la = _f.result(timeout=15)
+                        if not (_la and "http" in _la):
+                            return
+                        _lt, _kb = link_buttons_for(html.escape(_la.strip(), quote=False))
+                        if _kb:
+                            bot.edit_message_reply_markup(chat_id=_cid, message_id=_mid, reply_markup=_kb)
+                    except Exception as e:
+                        logger.warning(f"[SONG-SEND] late link buttons failed: {_err_cause(e)}")
+
+                try:
+                    _th.Thread(target=_late_link_buttons, daemon=True, name="song-late-links").start()
+                except Exception as e:
+                    logger.warning(f"[SONG-SEND] late link thread failed: {_err_cause(e)}")
             try:
                 group_mem_add(st.msg.chat.id, sent.message_id, GROUP_AI_BOT_NAME, f"[موزیک] {head}",
                               reply_to=st.msg.message_id, is_bot=True)
@@ -58400,7 +58457,8 @@ _SONGFULL_RE = re.compile(
     r"نسخه[\s\u200c]*(?:ی[\s\u200c]*|ٔ)?کامل|کامل(?:ش|شو|شون)(?:\s|$)|(?:آهنگ|اهنگ|موزیک|ترانه)[\s\u200c]*کامل"
     r"|(?:^|\s)فول(?:\s|$)|full[\s_-]*(?:version|song|track|mp3)|\bmp3\b|فایل[\s\u200c]*(?:آهنگ|اهنگ|صوتی)", re.I)
 _SONGBARE_RE = re.compile(
-    r"^\s*(?:بفرست(?:ش|شو|ه|ید)?|بفرس|بده(?:ش|شو)?|بیار(?:ش|شو)?|میدی|می[\u200c ]?دی|ارسال[\u200c ]?کن|دانلود[\u200c ]?کن)\s*[.!؟?،]*\s*$")
+    r"^\s*(?:بفرست(?:ش|شو|ه|ید)?|بفرس|بده(?:ش|شو)?|بیار(?:ش|شو)?|میدی|می[\u200c ]?دی|ارسال[\u200c ]?کن|دانلود[\u200c ]?کن)"
+    r"(?:[\s\u200c]+(?:خو|دیگه|دیگ|لطفاً|لطفا|بابا|پلیز))*\s*[.!؟?،]*\s*$")
 _SONGFULL_NOTE = ("نسخهٔ کامل آهنگ رو نمی‌تونم بفرستم؛ فقط پیش‌نمایش رسمی 30 ثانیه‌ای و لینک اسپاتیفای/اپل‌موزیک/ساوندکلود رو می‌دم. "
                   "اینم 👇")
 
