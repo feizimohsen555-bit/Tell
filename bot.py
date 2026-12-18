@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-NOKHOD BOT v5.0.7  (نخود)
+NOKHOD BOT v5.0.8  (نخود)
 دستیار هوش مصنوعی گروه‌های تلگرام — AI assistant bot for Telegram groups.
 
 توجه برای هر کسی (یا هوش مصنوعی‌ای) که این فایل را می‌خواند:
@@ -72,6 +72,9 @@ NOKHOD BOT v5.0.7  (نخود)
   ایموجی، نظرسنجی، لوکیشن، دکمهٔ شیشه‌ای، فوروارد، دستورها، ربات‌ها، پیام ناشناس و …) + سکوت/بن/اخطار/کاربر ویژه/فیلتر کلمه
   + خوشامد با تگ زنده + قوانین + پاسخ خودکار + گزارش به ادمین‌ها + کارت کاربر + آمار گروه + گاردها (ضد رگبار، حالت سخت‌گیرانه،
   قفل شب، قفل ربات، احراز هویت، عضویت اجباریِ گروه)؛ همه از پنلِ گروه و با دستورهای فارسی («قفل عکس»، «سکوت …»)
+— 🧪 گروه دولوپر (v5.0.8): مالک در یک گروه می‌نویسد /dev ← برای هر درخواست به نخود، گزارشِ کامل (درخواست، جواب‌ها،
+  زمانِ اولین/آخرین جواب، هندلرها، خطاها با traceback و همهٔ لاگ‌های همان درخواست حتی از تردهای جانبی) به آن گروه می‌رود؛
+  طولانی ⇒ فایل .txt. /dev ai|all|errors|off و /devstats (میانگین، میانه، p95 و کندترین درخواست‌ها). BOT_THREADS تعداد ترد.
 — «📖 راهنمای مدیریت گروه» در پنلِ گروه: فهرستِ دکمه‌ایِ همهٔ قابلیت‌ها و دستورهای مدیریتِ گروه با راهنمای کاملِ هر بخش
 — پنلِ گروه (قفل‌ها، امنیت، اعضا، خوشامد، امکانات ربات): همهٔ تنظیماتِ مخصوصِ همان گروه از یک‌جا (هوش مصنوعی، گیف، ری‌اکشن، دانلود اینستاگرام/پینترست،
   قیمت‌ها، ترجمه، راهنما، پیام خوش‌آمدِ سفارشی، حالت ضد اسپم، امنیت فایل‌ها، روزنامهٔ شبانه، تگ اعضا، وضعیت گروه و پاک‌کردن حافظه)
@@ -9076,7 +9079,7 @@ class ChandBotExceptionHandler(telebot.ExceptionHandler):
 # Bot instance
 # ============================================================
 # num_threads فقط در نسخه‌های جدیدتر pyTelegramBotAPI پشتیبانی می‌شود
-_BOT_NUM_THREADS_REQUESTED = 20
+_BOT_NUM_THREADS_REQUESTED = max(2, int(os.environ.get("BOT_THREADS", "20") or 20))   # .env: BOT_THREADS
 _BOT_NUM_THREADS_ACTIVE = _BOT_NUM_THREADS_REQUESTED
 try:
     bot = telebot.TeleBot(
@@ -67220,6 +67223,645 @@ def setup_scheduler():
 # Main
 # ============================================================
 
+# ============================================================
+# 🧪 گروه دولوپر (DEV LOG) — v5.0.8
+# ------------------------------------------------------------
+# مالک ربات (ADMIN_ID) توی یک گروه بنویسد /dev ← همان گروه «گروه دولوپر» می‌شود.
+# از آن به بعد برای هر درخواستی که به نخود داده می‌شود یک گزارش کامل به آن گروه می‌رود:
+#   درخواست، جوابِ ربات (همهٔ پیام‌ها/ویرایش‌ها/فایل‌ها)، زمانِ اولین و آخرین جواب، کل زمان پردازش،
+#   هندلرهایی که اجرا شدند، خطاها (با traceback) و همهٔ لاگ‌هایی که در طولِ همان درخواست نوشته شد
+#   (حتی لاگِ تردهای جانبی و ThreadPoolExecutor — با contextvars دنبال می‌شود، لاگِ درخواست‌های دیگر قاطی نمی‌شود).
+# اگر گزارش از 3900 کاراکتر بیشتر شد ← یک خلاصهٔ کوتاه + فایل .txt کامل.
+# دستورها (فقط مالک):
+#   /dev                 همین گروه را گروه دولوپر کن (در گروه) / وضعیت (در پیوی)
+#   /dev off             خاموش
+#   /dev ai | /dev all   فقط درخواست‌های هوش مصنوعی (پیش‌فرض) | هر پیامی که ربات به آن جواب داد
+#   /dev errors          فقط درخواست‌هایی که خطا یا ERROR/WARNING داشتند
+#   /devstats            آمار سرعت (میانگین، میانه، p95، کندترین‌ها) از آخرین درخواست‌ها
+# .env: DEV_TRACE_MAX_SEC=600 ، DEV_IDLE_SEC=15 ، DEV_MAX_LOG_LINES=4000
+# ============================================================
+import contextvars as _dev_cv
+import queue as _dev_queue
+import traceback as _dev_tb
+import concurrent.futures as _dev_cf
+from collections import deque as _dev_deque
+
+_DEV_CUR = _dev_cv.ContextVar("dev_trace", default=None)
+_DEV_MAX_SEC = float(os.environ.get("DEV_TRACE_MAX_SEC", "600") or 600)
+_DEV_IDLE_SEC = float(os.environ.get("DEV_IDLE_SEC", "15") or 15)
+_DEV_MAX_LINES = int(os.environ.get("DEV_MAX_LOG_LINES", "4000") or 4000)
+_DEV_MSG_LIMIT = 3900
+_DEV_SEQ = [0]
+_DEV_SEQ_LOCK = threading.Lock()
+_DEV_ACTIVE = set()
+_DEV_ACTIVE_LOCK = threading.Lock()
+_DEV_STATS = _dev_deque(maxlen=500)
+_DEV_OUT_Q = _dev_queue.Queue()
+_DEV_INSTALLED = [False]
+_DEV_API_METHODS = (
+    "send_message", "reply_to", "edit_message_text", "edit_message_caption", "edit_message_media",
+    "edit_message_reply_markup", "send_photo", "send_video", "send_audio", "send_voice", "send_document",
+    "send_animation", "send_media_group", "send_sticker", "send_video_note", "send_location", "send_poll",
+    "set_message_reaction", "delete_message", "pin_chat_message", "unpin_chat_message",
+    "restrict_chat_member", "ban_chat_member", "unban_chat_member", "answer_callback_query", "copy_message",
+    "forward_message",
+)
+_DEV_AI_FUNCS = ("handle_group_ai", "handle_pv_ai")
+
+
+def _dev_group_id():
+    try:
+        v = (get_setting("dev_group_id", "") or "").strip()
+        return int(v) if v else None
+    except Exception:
+        return None
+
+
+def _dev_scope() -> str:
+    try:
+        s = (get_setting("dev_scope", "ai") or "ai").strip().lower()
+    except Exception:
+        s = "ai"
+    return s if s in ("ai", "all", "errors") else "ai"
+
+
+class _DevTrace:
+    __slots__ = ("id", "t0", "wall0", "kind", "chat", "user", "req", "msg_link", "is_ai", "handlers",
+                 "outs", "errors", "logs", "refs", "root_done", "done", "last", "lock", "warn", "dropped")
+
+    def __init__(self, upd, kind):
+        with _DEV_SEQ_LOCK:
+            _DEV_SEQ[0] += 1
+            self.id = _DEV_SEQ[0]
+        self.t0 = time.perf_counter()
+        self.wall0 = time.time()
+        self.kind = kind
+        self.is_ai = False
+        self.handlers = []
+        self.outs = []
+        self.errors = []
+        self.logs = []
+        self.refs = 0
+        self.root_done = False
+        self.done = False
+        self.last = self.t0
+        self.lock = threading.Lock()
+        self.warn = False
+        self.dropped = 0
+        self.chat = self.user = self.req = self.msg_link = None
+        try:
+            m = upd.message if kind == "callback" else upd
+            u = upd.from_user
+            if kind == "callback":
+                self.req = f"[دکمه] {getattr(upd, 'data', '')}"
+            else:
+                self.req = (getattr(m, "text", None) or getattr(m, "caption", None)
+                            or f"[{getattr(m, 'content_type', '?')}]")
+                if getattr(m, "content_type", "text") not in ("text",):
+                    self.req = f"[{m.content_type}] " + (getattr(m, "caption", None) or "")
+            if m is not None and getattr(m, "chat", None) is not None:
+                ch = m.chat
+                self.chat = (ch.id, ch.type, getattr(ch, "title", None) or "پیوی", getattr(ch, "username", None))
+                if getattr(ch, "username", None) and getattr(m, "message_id", None):
+                    self.msg_link = f"https://t.me/{ch.username}/{m.message_id}"
+                elif str(ch.id).startswith("-100") and getattr(m, "message_id", None):
+                    self.msg_link = f"https://t.me/c/{str(ch.id)[4:]}/{m.message_id}"
+            if u is not None:
+                nm = " ".join(x for x in (u.first_name, getattr(u, "last_name", None)) if x)
+                self.user = (u.id, nm, getattr(u, "username", None))
+        except Exception:
+            pass
+
+    def off(self) -> float:
+        return time.perf_counter() - self.t0
+
+    def ref(self):
+        with self.lock:
+            self.refs += 1
+            self.last = time.perf_counter()
+
+    def unref(self):
+        with self.lock:
+            self.refs = max(0, self.refs - 1)
+            self.last = time.perf_counter()
+
+    def add_log(self, line: str, levelno: int):
+        if self.done:
+            return
+        with self.lock:
+            if len(self.logs) >= _DEV_MAX_LINES:
+                self.dropped += 1
+                return
+            self.logs.append((self.off(), line))
+            self.last = time.perf_counter()
+            if levelno >= logging.WARNING:
+                self.warn = True
+
+    def add_out(self, method, text, chat_id, dt, err=None):
+        if self.done:
+            return
+        with self.lock:
+            self.outs.append((self.off(), method, text, chat_id, dt, err))
+            self.last = time.perf_counter()
+            if err:
+                self.warn = True
+
+    def add_err(self, where, exc):
+        with self.lock:
+            self.errors.append((self.off(), where, "".join(_dev_tb.format_exception(type(exc), exc, exc.__traceback__))))
+            self.warn = True
+            self.last = time.perf_counter()
+
+
+class _DevLogHandler(logging.Handler):
+    def emit(self, record):
+        tr = _DEV_CUR.get()
+        if tr is None or tr.done:
+            return
+        try:
+            tr.add_log(self.format(record), record.levelno)
+        except Exception:
+            pass
+
+
+def _dev_text_of(method, a, k):
+    for key in ("text", "caption"):
+        if isinstance(k.get(key), str):
+            return k[key]
+    if method == "edit_message_text" and a and isinstance(a[0], str):
+        return a[0]
+    if method in ("send_message", "reply_to") and len(a) > 1 and isinstance(a[1], str):
+        return a[1]
+    if method == "set_message_reaction":
+        r = k.get("reaction") or (a[2] if len(a) > 2 else None)
+        try:
+            return "ری‌اکشن: " + " ".join(getattr(x, "emoji", "") or str(x) for x in (r or []))
+        except Exception:
+            return "ری‌اکشن"
+    if method == "send_media_group":
+        med = k.get("media") or (a[1] if len(a) > 1 else [])
+        try:
+            return f"آلبوم {len(med)} تایی" + "".join(f" | {x.caption}" for x in med if getattr(x, "caption", None))
+        except Exception:
+            return "آلبوم"
+    return ""
+
+
+def _dev_chat_of(method, a, k):
+    if "chat_id" in k:
+        return k["chat_id"]
+    if method == "reply_to" and a:
+        try:
+            return a[0].chat.id
+        except Exception:
+            return None
+    if method == "edit_message_text" and len(a) > 1:
+        return a[1]
+    return a[0] if a and isinstance(a[0], (int, str)) else None
+
+
+def _dev_wrap_api(name):
+    orig = getattr(bot, name, None)
+    if orig is None or getattr(orig, "_dev_wrapped", False):
+        return
+
+    def w(*a, **k):
+        tr = _DEV_CUR.get()
+        if tr is None or tr.done:
+            return orig(*a, **k)
+        t = time.perf_counter()
+        try:
+            r = orig(*a, **k)
+        except Exception as e:
+            try:
+                tr.add_out(name, _dev_text_of(name, a, k), _dev_chat_of(name, a, k), time.perf_counter() - t, err=_err_s(e))
+            except Exception:
+                pass
+            raise
+        try:
+            tr.add_out(name, _dev_text_of(name, a, k), _dev_chat_of(name, a, k), time.perf_counter() - t)
+        except Exception:
+            pass
+        return r
+    w._dev_wrapped = True
+    w.__name__ = name
+    setattr(bot, name, w)
+
+
+def _err_s(e) -> str:
+    s = f"{type(e).__name__}: {e}"
+    return s[:500]
+
+
+def _dev_wrap_handler(fn, ai=False):
+    if getattr(fn, "_dev_wrapped", False):
+        return fn
+    hname = getattr(fn, "__name__", "?")
+
+    def w(*a, **k):
+        tr = _DEV_CUR.get()
+        if tr is not None and not tr.done:
+            with tr.lock:
+                if not tr.handlers or tr.handlers[-1][1] != hname:
+                    tr.handlers.append((tr.off(), hname))
+            if ai or hname in _DEV_AI_FUNCS:
+                tr.is_ai = True
+        return fn(*a, **k)
+    w._dev_wrapped = True
+    w.__name__ = hname
+    w.__doc__ = fn.__doc__
+    w.__wrapped__ = fn
+    return w
+
+
+def _dev_install():
+    """نصب ردگیری؛ درست قبل از polling صدا زده می‌شود (بعد از ثبتِ همهٔ هندلرها)."""
+    if _DEV_INSTALLED[0]:
+        return
+    _DEV_INSTALLED[0] = True
+    try:
+        h = _DevLogHandler(level=logging.DEBUG)
+        try:
+            h.setFormatter(_RedactFormatter("%(asctime)s [%(levelname)s] %(threadName)s: %(message)s"))
+            h.formatter.converter = _log_formatter.converter
+        except Exception:
+            h.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(threadName)s: %(message)s"))
+        logging.getLogger().addHandler(h)
+
+        # --- انتشار کانتکست به تردها و ThreadPoolExecutor ---
+        _orig_start = threading.Thread.start
+
+        def _start(self):
+            tr = _DEV_CUR.get()
+            if tr is not None and not tr.done and not getattr(self, "_dev_wrapped", False):
+                self._dev_wrapped = True
+                ctx = _dev_cv.copy_context()
+                counted = not isinstance(self, threading.Timer)
+                orig_run = self.run
+                if counted:
+                    tr.ref()
+
+                def run():
+                    try:
+                        ctx.run(orig_run)
+                    finally:
+                        if counted:
+                            tr.unref()
+                self.run = run
+            return _orig_start(self)
+        threading.Thread.start = _start
+
+        _orig_submit = _dev_cf.ThreadPoolExecutor.submit
+
+        def _submit(self, fn, *a, **k):
+            tr = _DEV_CUR.get()
+            if tr is None or tr.done:
+                return _orig_submit(self, fn, *a, **k)
+            ctx = _dev_cv.copy_context()
+            tr.ref()
+
+            def job(*aa, **kk):
+                try:
+                    return ctx.run(fn, *aa, **kk)
+                finally:
+                    tr.unref()
+            tok = _DEV_CUR.set(None)        # تردهای کارگرِ تازهٔ اکزکیوتر نباید کانتکستِ این درخواست را ارث ببرند
+            try:
+                return _orig_submit(self, job, *a, **k)
+            except Exception:
+                tr.unref()
+                raise
+            finally:
+                _DEV_CUR.reset(tok)
+        _dev_cf.ThreadPoolExecutor.submit = _submit
+
+        # --- ریشهٔ هر آپدیت: پیام / کالبک ---
+        _orig_exec = bot._exec_task
+
+        def _exec(task, *a, **k):
+            upd = a[0] if a else None
+            kind = None
+            if isinstance(upd, types.Message):
+                kind = "message"
+            elif isinstance(upd, types.CallbackQuery):
+                kind = "callback"
+            if kind is None or _DEV_CUR.get() is not None or _dev_group_id() is None:
+                return _orig_exec(task, *a, **k)
+            tr = _DevTrace(upd, kind)
+            tr.ref()
+            with _DEV_ACTIVE_LOCK:
+                _DEV_ACTIVE.add(tr)
+            ctx = _dev_cv.copy_context()
+            ctx.run(_DEV_CUR.set, tr)
+
+            def root(*aa, **kk):
+                try:
+                    return ctx.run(task, *aa, **kk)
+                except Exception as e:
+                    tr.add_err(getattr(task, "__name__", "handler"), e)
+                    raise
+                finally:
+                    tr.root_done = True
+                    tr.unref()
+            root.__name__ = getattr(task, "__name__", "task")
+            return _orig_exec(root, *a, **k)
+        bot._exec_task = _exec
+
+        # --- API ربات و هندلرها ---
+        for n in _DEV_API_METHODS:
+            _dev_wrap_api(n)
+        for lst_name in ("message_handlers", "callback_query_handlers", "edited_message_handlers"):
+            for hd in getattr(bot, lst_name, []) or []:
+                try:
+                    hd["function"] = _dev_wrap_handler(hd["function"])
+                except Exception:
+                    pass
+        g = globals()
+        for fn_name in _DEV_AI_FUNCS:
+            if fn_name in g and callable(g[fn_name]):
+                g[fn_name] = _dev_wrap_handler(g[fn_name], ai=True)
+
+        # /dev باید قبل از هر هندلرِ دیگری چک شود
+        for lst in (bot.message_handlers,):
+            for i, hd in enumerate(lst):
+                if getattr(hd.get("function"), "__name__", "") == "_dev_cmd":
+                    lst.insert(0, lst.pop(i))
+                    break
+        threading.Thread(target=_dev_watchdog, name="dev-watchdog", daemon=True).start()
+        threading.Thread(target=_dev_sender, name="dev-sender", daemon=True).start()
+        logger.info(f"[DEV] ردگیری درخواست‌ها نصب شد (گروه دولوپر: {_dev_group_id() or 'تنظیم نشده'}، حالت: {_dev_scope()})")
+    except Exception as e:
+        logger.error(f"[DEV] نصب ردگیری شکست خورد (ربات بدون آن ادامه می‌دهد): {e}", exc_info=True)
+
+
+def _dev_watchdog():
+    while True:
+        time.sleep(1.0)
+        now = time.perf_counter()
+        fin = []
+        with _DEV_ACTIVE_LOCK:
+            for tr in list(_DEV_ACTIVE):
+                age = now - tr.t0
+                idle = now - tr.last
+                if (tr.root_done and (tr.refs <= 0 or idle > _DEV_IDLE_SEC)) or age > _DEV_MAX_SEC:
+                    tr.done = True
+                    _DEV_ACTIVE.discard(tr)
+                    fin.append(tr)
+        for tr in fin:
+            try:
+                _dev_finalize(tr)
+            except Exception as e:
+                logger.warning(f"[DEV] ساخت گزارش #{tr.id} شکست خورد: {e}")
+
+
+def _dev_finalize(tr: "_DevTrace"):
+    gid = _dev_group_id()
+    if gid is None:
+        return
+    scope = _dev_scope()
+    # پیام‌هایی که ربات هیچ کاری رویشان نکرد گزارش نمی‌شوند
+    if not tr.outs and not tr.errors and not tr.is_ai:
+        return
+    if scope == "ai" and not tr.is_ai:
+        return
+    if scope == "errors" and not (tr.errors or tr.warn):
+        return
+    if tr.chat and tr.chat[0] == gid and not tr.is_ai and not tr.errors:
+        return  # کارهای معمولیِ داخلِ خودِ گروه دولوپر (مثل /dev) گزارش نمی‌شود
+    first = next((o[0] for o in tr.outs if o[1] not in ("delete_message", "answer_callback_query") and not o[5]), None)
+    last = max((o[0] for o in tr.outs), default=None)
+    total = max(tr.last - tr.t0, last or 0)
+    if tr.is_ai:
+        _DEV_STATS.append((tr.wall0, first, total, bool(tr.errors), (tr.req or "")[:80], tr.id))
+    _DEV_OUT_Q.put(_dev_render(tr, first, last, total))
+
+
+def _dev_fmt_s(x):
+    return "—" if x is None else (f"{x*1000:.0f}ms" if x < 1 else f"{x:.2f}s")
+
+
+def _dev_render(tr, first, last, total):
+    esc = html.escape
+    when = datetime.fromtimestamp(tr.wall0, TEHRAN_TZ).strftime("%Y-%m-%d %H:%M:%S")
+    status = "❌ خطا" if tr.errors else ("⚠️ هشدار" if tr.warn else "✅ موفق")
+    who = "—"
+    if tr.user:
+        who = f"{tr.user[1]} (<code>{tr.user[0]}</code>)" + (f" @{tr.user[2]}" if tr.user[2] else "")
+    where = "—"
+    if tr.chat:
+        where = f"{esc(str(tr.chat[2]))} (<code>{tr.chat[0]}</code>)"
+    hnames = " → ".join(h[1] for h in tr.handlers) or "—"
+
+    # ---- متن کامل (فایل) ----
+    P = []
+    P.append(f"NOKHOD DEV TRACE #{tr.id}   [{status}]")
+    P.append(f"زمان: {when} (تهران)")
+    P.append(f"نوع: {tr.kind}{' / AI' if tr.is_ai else ''}")
+    if tr.user:
+        P.append(f"کاربر: {tr.user[1]} | id={tr.user[0]} | @{tr.user[2] or '-'}")
+    if tr.chat:
+        P.append(f"چت: {tr.chat[2]} | id={tr.chat[0]} | type={tr.chat[1]}")
+    if tr.msg_link:
+        P.append(f"لینک پیام: {tr.msg_link}")
+    P.append(f"هندلرها: {hnames}")
+    P.append(f"اولین جواب: {_dev_fmt_s(first)} | آخرین جواب: {_dev_fmt_s(last)} | کل پردازش: {_dev_fmt_s(total)}")
+    P.append("")
+    P.append("── درخواست ──")
+    P.append(tr.req or "")
+    P.append("")
+    P.append(f"── جواب‌ها و کارهای ربات ({len(tr.outs)}) ──")
+    for (t, m, txt, cid, dt, err) in tr.outs:
+        P.append(f"[+{t:.3f}s] {m} → chat {cid} ({_dev_fmt_s(dt)}){'  ❌ ' + err if err else ''}")
+        if txt:
+            P.append("    " + str(txt).replace("\n", "\n    "))
+    if tr.errors:
+        P.append("")
+        P.append(f"── خطاها ({len(tr.errors)}) ──")
+        for (t, wh, tb) in tr.errors:
+            P.append(f"[+{t:.3f}s] {wh}\n{tb}")
+    P.append("")
+    P.append(f"── لاگ کامل ({len(tr.logs)} خط{f'، {tr.dropped} خط اضافه حذف شد' if tr.dropped else ''}) ──")
+    for (t, line) in tr.logs:
+        P.append(f"[+{t:.3f}s] {line}")
+    full = "\n".join(P)
+
+    # ---- پیام HTML ----
+    H = []
+    H.append(f"🧪 <b>گزارش #{tr.id}</b> — {status}")
+    H.append(f"👤 {who}")
+    H.append(f"💬 {where}" + (f" — <a href=\"{esc(tr.msg_link)}\">پیام</a>" if tr.msg_link else ""))
+    H.append(f"🕒 {when}")
+    H.append(f"⏱ اولین جواب: <b>{_dev_fmt_s(first)}</b> | آخرین: {_dev_fmt_s(last)} | کل: {_dev_fmt_s(total)}")
+    H.append(f"🧩 {esc(hnames)}")
+    H.append("")
+    H.append("📝 <b>درخواست:</b>")
+    H.append(f"<blockquote expandable>{esc(tr.req or '')}</blockquote>")
+    if tr.outs:
+        H.append(f"🤖 <b>جواب‌ها ({len(tr.outs)}):</b>")
+        lines = []
+        for (t, m, txt, cid, dt, err) in tr.outs:
+            lines.append(f"+{t:.2f}s {m} ({_dev_fmt_s(dt)}){' ❌ ' + err if err else ''}" + (f"\n{txt}" if txt else ""))
+        H.append(f"<blockquote expandable>{esc(chr(10).join(lines))}</blockquote>")
+    if tr.errors:
+        H.append(f"❌ <b>خطاها:</b>")
+        H.append(f"<pre>{esc(chr(10).join(e[2] for e in tr.errors))}</pre>")
+    if tr.logs:
+        H.append(f"📜 <b>لاگ ({len(tr.logs)} خط):</b>")
+        H.append(f"<pre>{esc(chr(10).join(f'+{t:.2f}s {ln}' for t, ln in tr.logs))}</pre>")
+    msg = "\n".join(H)
+    if len(msg) <= _DEV_MSG_LIMIT:
+        return ("msg", msg, None, tr.id)
+    # خیلی طولانی ⇒ خلاصه + فایل کامل
+    short = H[:6]
+    short.append("")
+    short.append(f"📝 <b>درخواست:</b> {esc((tr.req or '')[:200])}")
+    if tr.outs:
+        o = next((x for x in tr.outs if x[2]), tr.outs[0])
+        short.append(f"🤖 <b>جواب:</b> {esc(str(o[2] or o[1])[:350])}")
+    if tr.errors:
+        short.append(f"❌ {len(tr.errors)} خطا — {esc(tr.errors[-1][2].strip().splitlines()[-1][:200])}")
+    short.append(f"📎 گزارش کامل ({len(tr.logs)} خط لاگ) توی فایل")
+    return ("file", "\n".join(short), full, tr.id)
+
+
+def _dev_sender():
+    """ارسالِ گزارش‌ها با فاصله (محدودیت تلگرام ~20 پیام در دقیقه برای هر گروه)."""
+    while True:
+        item = _DEV_OUT_Q.get()
+        gid = _dev_group_id()
+        if gid is None:
+            continue
+        # صف شلوغ شد ⇒ بقیه یک‌جا در یک فایل
+        backlog = []
+        while _DEV_OUT_Q.qsize() > 15 and len(backlog) < 200:
+            try:
+                backlog.append(_DEV_OUT_Q.get_nowait())
+            except Exception:
+                break
+        tok = _DEV_CUR.set(None)
+        try:
+            _dev_send_one(gid, item)
+            if backlog:
+                big = "\n\n".join((b[2] or re.sub(r"<[^>]+>", "", b[1])) for b in backlog)
+                time.sleep(1.5)
+                _dev_send_one(gid, ("file", f"📦 {len(backlog)} گزارش عقب‌افتاده یک‌جا", big, f"batch_{backlog[0][3]}-{backlog[-1][3]}"))
+        finally:
+            _DEV_CUR.reset(tok)
+        time.sleep(1.5)
+
+
+def _dev_send_one(gid, item, _try=0):
+    kind, text, full, tid = item
+    try:
+        if kind == "msg":
+            bot.send_message(gid, text, parse_mode="HTML", disable_web_page_preview=True)
+        else:
+            bio = io.BytesIO(full.encode("utf-8"))
+            bio.name = f"nokhod_trace_{tid}.txt"
+            cap, pm = text, "HTML"
+            if len(cap) > 1024:
+                cap, pm = html.unescape(re.sub(r"<[^>]+>", "", cap))[:1020], None
+            bot.send_document(gid, bio, caption=cap, parse_mode=pm)
+    except telebot.apihelper.ApiTelegramException as e:
+        ra = None
+        try:
+            ra = int((e.result_json or {}).get("parameters", {}).get("retry_after") or 0)
+        except Exception:
+            pass
+        if ra and _try < 3:
+            time.sleep(ra + 1)
+            return _dev_send_one(gid, item, _try + 1)
+        if kind == "msg" and _try < 1:
+            # HTML شکست (مثلاً تگ نامعتبر) ⇒ همان را فایل کن
+            return _dev_send_one(gid, ("file", f"🧪 گزارش #{tid}", re.sub(r"<[^>]+>", "", html.unescape(text)), tid), _try + 1)
+        logger.warning(f"[DEV] ارسال گزارش #{tid} به گروه دولوپر نشد: {e}")
+    except Exception as e:
+        logger.warning(f"[DEV] ارسال گزارش #{tid} نشد: {e}")
+
+
+def _dev_is_owner(m) -> bool:
+    return bool(getattr(m, "from_user", None)) and m.from_user.id == ADMIN_ID
+
+
+@bot.message_handler(commands=["dev", "devstats"])
+def _dev_cmd(m: types.Message):
+    if not _dev_is_owner(m):
+        return
+    tok = _DEV_CUR.set(None)
+    try:
+        cmd = (m.text or "").split()[0].split("@")[0].lower()
+        arg = ((m.text or "").split(maxsplit=1)[1:] or [""])[0].strip().lower()
+        if cmd == "/devstats":
+            bot.reply_to(m, _dev_stats_text(), parse_mode="HTML")
+            return
+        gid = _dev_group_id()
+        if arg in ("off", "خاموش", "stop"):
+            set_setting("dev_group_id", "")
+            bot.reply_to(m, "🔕 گروه دولوپر خاموش شد. دیگه گزارشی فرستاده نمی‌شه.")
+            return
+        if arg in ("ai", "all", "errors"):
+            set_setting("dev_scope", arg)
+            lbl = {"ai": "فقط درخواست‌های هوش مصنوعی", "all": "هر پیامی که ربات بهش جواب داد",
+                   "errors": "فقط درخواست‌هایی که خطا/هشدار داشتن"}[arg]
+            bot.reply_to(m, f"🎚 حالت گزارش: <b>{lbl}</b>", parse_mode="HTML")
+            return
+        if m.chat.type in ("group", "supergroup"):
+            set_setting("dev_group_id", str(m.chat.id))
+            bot.reply_to(
+                m,
+                "🧪 <b>این گروه شد گروه دولوپر.</b>\n"
+                "از الان هر درخواستی که به نخود داده بشه (هر گروه یا پیوی) با جواب، زمان پاسخ، اتفاقات و لاگ کامل همین‌جا میاد؛ "
+                "اگه طولانی باشه به‌صورت فایل.\n\n"
+                f"حالت فعلی: <code>{_dev_scope()}</code>\n"
+                "<code>/dev ai</code> | <code>/dev all</code> | <code>/dev errors</code> | <code>/dev off</code> | <code>/devstats</code>\n\n"
+                "⚠️ لاگ‌ها شامل پیامِ کاربرهاست؛ گروه رو خصوصی نگه دار.",
+                parse_mode="HTML",
+            )
+            logger.info(f"[DEV] گروه دولوپر تنظیم شد: {m.chat.id}")
+            return
+        # پیوی ⇒ وضعیت
+        bot.reply_to(
+            m,
+            f"🧪 گروه دولوپر: <code>{gid or 'تنظیم نشده'}</code>\nحالت: <code>{_dev_scope()}</code>\n"
+            f"درخواست‌های در حال ردگیری: {len(_DEV_ACTIVE)} | گزارش در صف: {_DEV_OUT_Q.qsize()}\n\n"
+            "برای تنظیم، توی گروه مورد نظر بنویس <code>/dev</code>",
+            parse_mode="HTML",
+        )
+    except Exception as e:
+        logger.error(f"[DEV] /dev شکست خورد: {e}", exc_info=True)
+    finally:
+        _DEV_CUR.reset(tok)
+
+
+def _dev_stats_text() -> str:
+    data = list(_DEV_STATS)
+    if not data:
+        return "📊 هنوز آماری نیست (گروه دولوپر باید روشن باشه و چند درخواست هوش مصنوعی بیاد)."
+    firsts = sorted(x[1] for x in data if x[1] is not None)
+    totals = sorted(x[2] for x in data)
+
+    def pct(arr, p):
+        if not arr:
+            return None
+        return arr[min(len(arr) - 1, int(round(p / 100 * (len(arr) - 1))))]
+    errs = sum(1 for x in data if x[3])
+    slow = sorted(data, key=lambda x: x[2], reverse=True)[:3]
+    lines = [
+        f"📊 <b>آمار سرعت نخود</b> (آخرین {len(data)} درخواست AI)",
+        "",
+        f"⏱ اولین جواب — میانگین: <b>{_dev_fmt_s(sum(firsts)/len(firsts) if firsts else None)}</b> | "
+        f"میانه: {_dev_fmt_s(pct(firsts, 50))} | p95: {_dev_fmt_s(pct(firsts, 95))}",
+        f"⌛ کل پردازش — میانه: {_dev_fmt_s(pct(totals, 50))} | p95: {_dev_fmt_s(pct(totals, 95))}",
+        f"❌ خطا: {errs} ({100*errs/len(data):.0f}%) | بی‌جواب: {sum(1 for x in data if x[1] is None)}",
+        "",
+        "🐢 <b>کندترین‌ها:</b>",
+    ]
+    for x in slow:
+        lines.append(f"#{x[5]} — {_dev_fmt_s(x[2])} — {html.escape(x[4])}")
+    return "\n".join(lines)
+
+
+
 if __name__ == "__main__":
     import sys
     # هندلر اولیه: اگر وسط استارت (init_db کند است) Stop بزنی، فوراً بسته شود؛ بعداً با هندلر کامل جایگزین می‌شود
@@ -67675,6 +68317,7 @@ if __name__ == "__main__":
     threading.Thread(target=_cpu_throttle_monitor, name="cpu-throttle-mon", daemon=True).start()
     start_flow_keepalive()   # پینگ دوره‌ای سرویس Flow روی Render تا نخوابد
 
+    _dev_install()           # 🧪 ردگیری درخواست‌ها برای گروه دولوپر (/dev)
     _poll_t0 = time.time()
     try:
         while True:
