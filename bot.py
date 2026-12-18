@@ -5485,7 +5485,7 @@ def _fam_ddg(q: str, limit: int = 8):
         for attempt in (0, 1):                 # تایم‌اوتِ DDG معمولاً موقتی است ⇒ یک بارِ دیگر
             if attempt:
                 time.sleep(1.2)
-            with DDGS(timeout=8) as d:
+            with DDGS(timeout=6) as d:
                 for be in ("duckduckgo,yahoo",):    # بدون startpage/brave/mojeek/wikipedia/grokipedia (خراب/کپچادار)
                     try:
                         rows = d.text(q, max_results=limit, backend=be)
@@ -26379,9 +26379,14 @@ def _search_ddg(query: str, max_results: int = 5, news: bool = False) -> list:
         return []
     out = []
     try:
-        with _DDGS(timeout=_WEB_HTTP_TIMEOUT) as ddgs:
-            rows = (ddgs.news(query, max_results=max_results) if news
-                    else ddgs.text(query, max_results=max_results)) or []
+        with _DDGS(timeout=6) as ddgs:
+            if news:
+                rows = ddgs.news(query, max_results=max_results) or []
+            else:
+                try:                                    # فقط duckduckgo/yahoo؛ بدون wikipedia/grokipedia/brave/startpage/mojeek
+                    rows = ddgs.text(query, max_results=max_results, backend="duckduckgo,yahoo") or []
+                except TypeError:
+                    rows = ddgs.text(query, max_results=max_results) or []
             for r in rows:
                 title = (r.get("title") or "").strip()
                 body = (r.get("body") or "").strip()
@@ -26646,6 +26651,14 @@ def _search_searxng(query: str, max_results: int = 5, fresh: bool = False, timeo
             headers={"Accept": "application/json", "User-Agent": _BING_HEADERS["User-Agent"],
                      "X-Forwarded-For": "127.0.0.1", "X-Real-IP": "127.0.0.1"})
     except Exception as e:
+        _emsg = f"{e} {_err_cause(e)}".lower()
+        if isinstance(e, requests.exceptions.ConnectionError) and (
+                "refused" in _emsg or "errno 111" in _emsg or "127.0.0.1" in _SEARX_URL or "localhost" in _SEARX_URL):
+            # سرویس اصلاً روشن/نصب نیست ← یک ساعت کنار، تا در جستجوهای بعدی اصلاً امتحان نشود
+            with _WEB_ENG_LOCK:
+                _WEB_ENG_STATE["searxng"] = {"fails": 0, "until": time.time() + 3600}
+            logger.warning(f"[WEB-SEARXNG] Connection refused ({_SEARX_URL}) ← 1 ساعت کنار گذاشته شد :: {_err_cause(e)}")
+            return []
         _web_eng_report("searxng", False, type(e).__name__)
         logger.warning(f"[WEB-SEARXNG] خطا :: {_err_cause(e)}")
         return []
@@ -27921,7 +27934,8 @@ def _song_gemini_ask(prompt: str, search_web: bool = False, max_tokens: int = 60
                 logger.warning("[SONG-GEMINI] بودجهٔ زمانی تمام شد")
                 return None
             if max(_AI_MODEL_COOLDOWN.get((_cdp, model), 0), _AI_MODEL_COOLDOWN.get((_cdp, model, key), 0),
-                   _AI_MODEL_COOLDOWN.get(("gemini", model), 0)) > time.time():
+                   _AI_MODEL_COOLDOWN.get(("gemini", model), 0),
+                   _AI_MODEL_COOLDOWN.get(("gemini", model, key), 0)) > time.time():
                 continue                                        # مدلِ در کول‌داون (از جمله Timeout/503 اخیر) رد می‌شود
             try:
                 r = _ai_http_post("gemini", key, model, messages, max_tokens, 0.1,   # دمای پایین = کمتر توهم
@@ -27944,6 +27958,9 @@ def _song_gemini_ask(prompt: str, search_web: bool = False, max_tokens: int = 60
                     _AI_MODEL_COOLDOWN[(_cdp, model)] = time.time() + _AI_MODELGONE_SEC
                 elif r.status_code == 429:
                     _AI_MODEL_COOLDOWN[(_cdp, model, key)] = time.time() + _AI_RATELIMIT_SEC
+                    _AI_MODEL_COOLDOWN[("gemini", model, key)] = time.time() + 120      # همین کلید روی این مدل ۲ دقیقه کنار
+                    if "quota" in (r.text or "").lower():                              # سهمیه تمام: کلِ مدل ۶۰ ثانیه کنار
+                        _AI_MODEL_COOLDOWN[("gemini", model)] = time.time() + 60
                 elif r.status_code == 503:
                     _AI_MODEL_COOLDOWN[("gemini", model)] = time.time() + 45
                     _AI_MODEL_COOLDOWN[(_cdp, model)] = time.time() + _AI_BUSY_SEC
@@ -56237,6 +56254,10 @@ def _fullsong_fa(titles, artists, tmpd, deadline):
     want_a = [str(a).strip() for a in (artists or []) if str(a or "").strip()]
     if not want_t:
         return None
+    # سقفِ اختصاصی ≤۱۸ ثانیه: وقتی سایت‌های ایرانی روی سرور جواب نمی‌دهند کلِ بودجه را نسوزاند تا یوتیوب هم اجرا شود
+    fa_dl = min(deadline - 35, time.monotonic() + 18)
+    if fa_dl <= time.monotonic() + 3:
+        return None
     try:
         sites = _fam_set_sites(_FAMUSIC_SITES) if _FAMUSIC_SITES else None
     except Exception:
@@ -56250,7 +56271,7 @@ def _fullsong_fa(titles, artists, tmpd, deadline):
         r = _fam_find_and_download(
             want_t[0], want_a[0] if want_a else "", tmpd,
             max_bytes=min(_FULLSONG_DL_MAX_BYTES, _FULLSONG_MAX_BYTES),
-            deadline=max(time.monotonic() + 20, deadline - 12), sites=sites,
+            deadline=fa_dl, sites=sites,
             extra_queries=extra, min_score=_FAMUSIC_MIN_SCORE,
             extra_titles=want_t[1:], extra_artists=want_a[1:])
     except Exception as e:
@@ -56401,9 +56422,19 @@ def _fullsong_fetch(names, persian_hint: bool = False):
             if time.monotonic() > deadline - 15:
                 break
             try:
-                res = fn(titles, artists, tmpd, deadline)
+                if fn is _fullsong_fa:
+                    # اگر ترد داخلیِ fa_music روی شبکه/DDGS گیر کرد، بعد از ۲۰ ثانیه رها می‌شود و می‌رویم سراغ یوتیوب
+                    from concurrent.futures import ThreadPoolExecutor as _TPE
+                    _ex = _TPE(max_workers=1)
+                    try:
+                        _fut = _ex.submit(fn, titles, artists, tmpd, deadline)
+                        res = _fut.result(timeout=20)
+                    finally:
+                        _ex.shutdown(wait=False)
+                else:
+                    res = fn(titles, artists, tmpd, deadline)
             except Exception as e:
-                logger.warning(f"[FULLSONG] {label.split()[0]} خطا :: {_err_cause(e)}")
+                logger.warning(f"[FULLSONG] {label.split()[0]} خطا :: {_err_cause(e) or type(e).__name__}")
                 res = None
             if not res:
                 continue
@@ -61297,9 +61328,23 @@ def _gif_scan_job(channel_id: int, last_id: int) -> None:
     s = _GIF_SCAN
     s.update(running=True, cancel=False, cid=channel_id, done=0, total=last_id, found=0, msg="")
     prot = 0
+    pos0 = last_ok = first_hard = hard = hard_seq = ok_n = 0
+    last_err = ""
     try:
-        start = int(get_setting(f"gif_scan_pos:{channel_id}", "0") or 0) + 1
+        pos0 = int(get_setting(f"gif_scan_pos:{channel_id}", "0") or 0)
+        if pos0 > last_id:        # اشارهٔ ذخیره‌شده از آخرین پست جلوتر است (قبلاً با عدد بزرگ/خطا جلو رفته) ← از اول
+            logger.warning(f"[GIF] scan: اشارهٔ ذخیره‌شده ({pos0}) از آخرین پست ({last_id}) بیشتر بود؛ از اول اسکن می‌شود")
+            pos0 = 0
+        last_ok = pos0
+        start = pos0 + 1
         s["done"] = max(0, start - 1)
+
+        def _save_pos():
+            # اشاره فقط تا «آخرین پستی که واقعاً فوروارد شد» و قبل از اولین خطای واقعی جلو می‌رود؛
+            # پست‌هایی که با خطای شبکه/دسترسی رد شدند دفعهٔ بعد دوباره امتحان می‌شوند
+            p = min(last_ok, first_hard - 1) if first_hard else last_ok
+            if p > pos0:
+                set_setting(f"gif_scan_pos:{channel_id}", str(p))
         mid = start
         attempts = 0          # تلاش برای همین mid؛ فقط 429 واقعی دوباره تلاش می‌شود (سقف 3)
         while mid <= last_id:
@@ -61322,6 +61367,21 @@ def _gif_scan_job(channel_id: int, last_id: int) -> None:
                     if prot >= 15:
                         s["msg"] = "کانال «محتوای محافظت‌شده» دارد؛ فوروارد ممکن نیست. گیف‌ها را دسته‌جمعی به پیوی ربات فوروارد کن."
                         break
+                elif not any(k in err for k in ("message to forward not found", "message_id_invalid", "message not found")):
+                    # خطای واقعی (chat not found / forbidden / blocked / شبکه ...) ← پست «پاک‌شده» نیست؛ رد و گم نمی‌شود
+                    attempts += 1
+                    last_err = _err_cause(e)
+                    if attempts < 3:
+                        time.sleep(2)
+                        continue
+                    hard += 1
+                    hard_seq += 1
+                    if not first_hard:
+                        first_hard = mid
+                    logger.warning(f"[GIF] scan: فوروارد msg={mid} خطا :: {last_err}")
+                    if hard_seq >= 8:
+                        s["msg"] = f"فوروارد پست‌ها خطا می‌دهد: {last_err}"
+                        break
                 attempts = 0
                 s["done"] = mid
                 mid += 1
@@ -61329,6 +61389,9 @@ def _gif_scan_job(channel_id: int, last_id: int) -> None:
                 continue
             attempts = 0
             prot = 0
+            hard_seq = 0
+            last_ok = mid
+            ok_n += 1
             try:
                 info = _gif_info(fm)
                 if info:
@@ -61343,12 +61406,12 @@ def _gif_scan_job(channel_id: int, last_id: int) -> None:
                 pass
             s["done"] = mid
             if mid % 25 == 0:
-                set_setting(f"gif_scan_pos:{channel_id}", str(mid))
+                _save_pos()
             mid += 1
             time.sleep(1.05)       # سقف تلگرام برای یک چت ≈ 1 پیام/ثانیه
         else:
             s["msg"] = "کامل شد"
-        set_setting(f"gif_scan_pos:{channel_id}", str(s["done"]))
+        _save_pos()
     except Exception as e:
         s["msg"] = f"خطا: {_err_cause(e)}"
         logger.warning(f"[GIF] scan crashed: {_err_cause(e)}")
@@ -61356,7 +61419,12 @@ def _gif_scan_job(channel_id: int, last_id: int) -> None:
         s["running"] = False
         _gif_invalidate()
         try:
-            bot.send_message(ADMIN_ID, f"🎞 اسکن کانال تمام شد: <b>{s['found']}</b> گیف جدید پیدا شد. {html.escape(s['msg'])}",
+            extra = f"\n📊 {ok_n} پست خوانده شد" + (f"، {hard} پست با خطا رد شد (دفعهٔ بعد دوباره امتحان می‌شود)" if hard else "")
+            if hard and last_err:
+                extra += f"\nآخرین خطا: <code>{html.escape(last_err[:200])}</code>"
+            elif ok_n == 0 and not s["msg"].startswith("خطا"):
+                extra += "\n⚠️ هیچ پستی خوانده نشد؛ یا پستِ جدیدی نبود یا شمارهٔ آخرین پست از اشارهٔ ذخیره‌شده کمتر بود. «🔁 اسکن کامل از اول» رو بزن."
+            bot.send_message(ADMIN_ID, f"🎞 اسکن کانال تمام شد: <b>{s['found']}</b> گیف جدید پیدا شد. {html.escape(s['msg'])}{extra}",
                              parse_mode="HTML")
         except Exception:
             pass
@@ -61423,6 +61491,8 @@ def admin_gif_menu() -> InlineKeyboardMarkup:
     for ch in _gif_channels():
         kb.add(btn(f"🔍 اسکن: {ch['title'] or ch['channel_id']}"[:60], callback_data=f"adm:gif_scan:{ch['channel_id']}",
                    style="primary"))
+        kb.add(btn(f"🔁 اسکن کامل از اول: {ch['title'] or ch['channel_id']}"[:60],
+                   callback_data=f"adm:gif_scanall:{ch['channel_id']}", style="primary"))
         kb.add(btn(f"🗑 حذف: {ch['title'] or ch['channel_id']}"[:60], callback_data=f"adm:gif_del:{ch['channel_id']}",
                    style="danger"))
     kb.add(btn("📥 ایمپورت فورواردی", callback_data="adm:gif_import", style="primary"))
@@ -61493,7 +61563,7 @@ def gif_admin_callback(call, data: str) -> bool:
             bot.answer_callback_query(call.id, f"خطا: {_err_cause(e)}"[:100], show_alert=True)
         _gif_admin_show_menu(mid)
         return True
-    if data.startswith("adm:gif_scan:"):
+    if data.startswith(("adm:gif_scan:", "adm:gif_scanall:")):
         if _GIF_SCAN["running"]:
             bot.answer_callback_query(call.id, "یک اسکن در حال اجراست", show_alert=True)
             return True
@@ -61501,6 +61571,8 @@ def gif_admin_callback(call, data: str) -> bool:
             key = int(data.split(":", 2)[2])
         except ValueError:
             return False
+        if data.startswith("adm:gif_scanall:"):      # اشارهٔ ذخیره‌شده پاک می‌شود؛ گیف‌های تکراری با file_unique_id رد می‌شوند
+            set_setting(f"gif_scan_pos:{key}", "0")
         last = _gif_detect_last_id(key)
         if last <= 0:
             set_admin_state("gif_scan_range", {"mid": mid, "cid": key})
