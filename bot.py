@@ -53031,6 +53031,8 @@ def _ai_light_json(system_prompt: str, user_block: str, timeout: float, max_toke
                     _ai_cd_set((provider, model), _AI_MODELGONE_SEC, f"HTTP {r.status_code}")
                 elif r.status_code == 429:
                     _ai_cd_set((provider, model, key), _AI_RATELIMIT_SEC, "HTTP 429 (سهمیه/نرخ)")
+                    if "quota" in (r.text or "").lower():     # سهمیهٔ خودِ مدل تمام شده ← کلیدهای بعدی/تماس‌های بعدی هم نباید به آن بخورند
+                        _ai_cd_set((provider, model), 120, "HTTP 429 (سهمیه)")
                 elif r.status_code in (500, 502, 503, 504):
                     _ai_cd_set((provider, model), _AI_BUSY_SEC, f"HTTP {r.status_code} (شلوغ)")
                 else:
@@ -56088,7 +56090,7 @@ def _fullsong_sc(titles, artists, tmpd, deadline):
         except Exception as e:
             logger.info(f"[FULLSONG] SC search {q!r}: {_err_cause(e)}")
             continue
-        cands, seen = [], 0
+        cands, seen, dbg = [], 0, []
         for line in (p.stdout or "").splitlines():
             line = line.strip()
             if not line.startswith("{"):
@@ -56101,17 +56103,24 @@ def _fullsong_sc(titles, artists, tmpd, deadline):
             # قبلاً فقط ترک‌هایی که «download» داشتند قبول می‌شدند ⇒ خیلی‌ها حذف می‌شدند؛
             # حالان هر ترکی که فرمتِ صوتی دارد پذیرفته می‌شود (ولی «download» اولویت دارد)
             _fmts = [str(f.get("format_id") or "") for f in (d.get("formats") or [])]
+            dur = d.get("duration") or 0
+            sc = _fullsong_score(titles, artists, d.get("title"), d.get("uploader") or d.get("artist") or d.get("channel"))
+            if len(dbg) < 2:
+                dbg.append(f"{str(d.get('title') or '')[:60]!r} | "
+                           f"{str(d.get('uploader') or d.get('artist') or d.get('channel') or '')[:40]!r} | "
+                           f"dur={dur} | score={sc:.2f}" + ("" if _fmts else " | بدون-فرمت"))
             if not _fmts:
                 continue
-            dur = d.get("duration") or 0
             if dur and not (60 <= dur <= _FULLSONG_MAX_SEC):
                 continue
-            sc = _fullsong_score(titles, artists, d.get("title"), d.get("uploader") or d.get("artist") or d.get("channel"))
             if "download" in _fmts:
                 sc = min(1.0, sc + 0.03)                  # فایلِ اصلیِ آزادشده کمی بهتر است
             if sc >= _FULLSONG_MIN_SCORE:
                 cands.append((sc, d, "download" in _fmts))
-        logger.info(f"[FULLSONG] SC {q!r}: {seen} نتیجه، {len(cands)} کاندیدای هم‌خوان")
+        _extra = ""
+        if seen > 0 and not cands:
+            _extra = f" | رد‌شده‌ها (حداقل امتیاز {_FULLSONG_MIN_SCORE}، مدت ≤{_FULLSONG_MAX_SEC}s): " + " ;; ".join(dbg)
+        logger.info(f"[FULLSONG] SC {q!r}: {seen} نتیجه، {len(cands)} کاندیدای هم‌خوان{_extra}")
         cands.sort(key=lambda x: x[0], reverse=True)
         for sc, d, has_dl in cands[:2]:
             url = d.get("webpage_url") or d.get("original_url")
@@ -56333,7 +56342,7 @@ def _fullsong_yt(titles, artists, tmpd, deadline):
         except Exception as e:
             logger.info(f"[FULLSONG] yt-search {q!r}: {_err_cause(e)}")
             continue
-        cands = []
+        cands, seen, dbg = [], 0, []
         for line in (p.stdout or "").splitlines():
             line = line.strip()
             if not line.startswith("{"):
@@ -56342,16 +56351,25 @@ def _fullsong_yt(titles, artists, tmpd, deadline):
                 d = json.loads(line)
             except Exception:
                 continue
+            seen += 1
             dur = d.get("duration") or 0
-            if dur and not (60 <= dur <= _FULLSONG_MAX_SEC):
-                continue
             up = str(d.get("uploader") or d.get("channel") or d.get("artist") or "")
             ti = str(d.get("title") or "")
             sc = _fullsong_score(titles, artists, ti, up)
+            if len(dbg) < 2:
+                dbg.append(f"{ti[:60]!r} | {up[:40]!r} | dur={dur} | score={sc:.2f}")
+            if dur and not (60 <= dur <= _FULLSONG_MAX_SEC):
+                continue
             if sc >= _FULLSONG_MIN_SCORE:
                 cands.append((sc, d, ti, up))
         cands.sort(key=lambda x: -x[0])
-        logger.info(f"[FULLSONG] yt {q!r}: {len(cands)} کاندیدای هم‌خوان")
+        _extra = ""
+        if seen == 0:
+            _el = (p.stderr or "").strip().splitlines()
+            _extra = f" | rc={p.returncode} stderr={(_el[-1][:160] if _el else '')!r}"
+        elif not cands:
+            _extra = f" | رد‌شده‌ها (حداقل امتیاز {_FULLSONG_MIN_SCORE}، مدت ≤{_FULLSONG_MAX_SEC}s): " + " ;; ".join(dbg)
+        logger.info(f"[FULLSONG] yt {q!r}: {seen} نتیجه، {len(cands)} کاندیدای هم‌خوان{_extra}")
         for sc, d, ti, up in cands[:2]:
             url = d.get("url") or d.get("webpage_url") or d.get("id")
             if not url:
@@ -56397,6 +56415,28 @@ def _fullsong_fetch(names, persian_hint: bool = False):
             artists.append(a)
     if not titles:
         return None
+    # فقط لاتین/فینگلیش (مثل «Man Az Rah Oomadam / Moein»): هیچ نسخهٔ فارسی نیست ← _persian=False می‌شد و fa_music حتی
+    # با پیدا کردن صفحهٔ درست، چون مقایسه با متن لاتین بود ردش می‌کرد. یک‌بار از Gemini نام فارسی را بگیر و اول لیست بگذار.
+    import re as _re_fs
+    _fa_rx = _re_fs.compile(r"[\u0600-\u06FF]")
+    if not any(_fa_rx.search(x or "") for x in (titles + artists)):
+        try:
+            _q = (f"Song title: {titles[0]}\nArtist: {artists[0] if artists else ''}\n"
+                  "If this is a Persian (Farsi) song/artist, possibly written in Latin letters (Finglish), "
+                  "reply with ONLY the Persian-script names in exactly this format: TITLE | ARTIST\n"
+                  "If it is not a Persian song, reply with ONLY: NONE")
+            _ans = _song_gemini_ask(_q, max_tokens=80)
+            _ans = (_ans or "").strip().strip("`\"' \n")
+            _ans = _ans.splitlines()[0].strip() if _ans else ""
+            if _ans and "NONE" not in _ans.upper() and "|" in _ans:
+                _t_fa, _a_fa = [x.strip().strip("`\"' ") for x in _ans.split("|", 1)]
+                if _t_fa and _fa_rx.search(_t_fa):
+                    titles.insert(0, _t_fa)
+                    if _a_fa and _fa_rx.search(_a_fa) and _a_fa not in artists:
+                        artists.insert(0, _a_fa)
+                    logger.info(f"[FULLSONG] نام فارسی از Gemini :: {_t_fa} | {_a_fa}")
+        except Exception as _e_fs:
+            logger.info(f"[FULLSONG] نام فارسی از Gemini نشد :: {type(_e_fs).__name__}")
     try:                                                  # لاتین کنار اصلی (SoundCloud/IA/YouTube بیشتر لاتین‌اند) + فارسی کنار لاتین
         bi = _song_bilingual(titles[0], artists[0] if artists else "", fa_hint=persian_hint)
         if bi["title"] and bi["title"] not in titles:
