@@ -10168,6 +10168,7 @@ def init_db():
             "ALTER TABLE users ADD COLUMN ai_choice VARCHAR(16) DEFAULT NULL",     # /مدل: هوش مصنوعیِ دلخواه کاربر (NULL = خودکار/فالبک)
             "ALTER TABLE users ADD COLUMN img_choice VARCHAR(32) DEFAULT NULL",    # /مدل ← تصویر: مدل ساخت عکسِ دلخواه کاربر (NULL = پیش‌فرض)
             "ALTER TABLE users ADD COLUMN img_size VARCHAR(8) DEFAULT NULL",       # /مدل ← تصویر: سایز پیش‌فرض عکس (NULL = خودکار)
+            "ALTER TABLE users ADD COLUMN ai_style VARCHAR(16) DEFAULT NULL",      # پنل «نخود»: استایل حرف زدنِ دلخواه کاربر (NULL = عادی)
         ):
             try:
                 c.execute(_col_ddl)
@@ -11280,8 +11281,8 @@ TEXT_SETTING_META = {
         "empty": "default", "default": "🛠 ربات در حال بروزرسانیه؛ کمی بعد دوباره امتحان کن.",
     },
     "model_menu_other_alert": {
-        "label": "منوی /مدل — پاپ‌آپ وقتی منو مال کاربر دیگری است", "vars": "بدون متغیر — متن ساده — خالی = پیش‌فرض",
-        "empty": "default", "default": "این منو مال یه نفر دیگه‌ست؛ خودت /مدل رو بزن.",
+        "label": "پنل نخود — پاپ‌آپ وقتی پنل مال کاربر دیگری است", "vars": "بدون متغیر — متن ساده — خالی = پیش‌فرض",
+        "empty": "default", "default": "این پنل مال یه نفر دیگه‌ست؛ خودت «نخود» رو تنها بفرست.",
     },
     "car_unavailable_alert": {
         "label": "قیمت خودرو — پاپ‌آپ وقتی داده در دسترس نیست", "vars": "بدون متغیر — متن ساده — خالی = پیش‌فرض",
@@ -23273,7 +23274,7 @@ _AI_SELF_FEATURES = (
     "تغییر سن و چهره فقط برای بزرگسال‌هاست. ساخت و ادیت چند ده ثانیه طول می‌کشد و دکمهٔ «لغو» دارد؛ هر نفر در روز سقف مشخصی ساخت و ادیت دارد "
     "(ادمین ربات معاف) و وقتی پر شود می‌گویم و فردا دوباره می‌شود.\n"
     "خبر و اینترنت: برای اخبار و اتفاق‌های تازه و سؤال‌هایی که جوابشان به‌روز می‌شود از وب جستجو می‌کنم؛ اگر پیدا نکنم صادقانه می‌گویم.\n"
-    "انتخاب هوش مصنوعی: /مدل (پیش‌فرض خودکار با فالبک؛ هر کاربر می‌تواند سرویس دلخواهش را ست کند). \n"
+    "پنل نخود (مدل و استایل): کلمهٔ «نخود» را تنها بفرست (یا /نخود) تا پنل باز شود؛ آنجا می‌توانی مدل چت را انتخاب کنی و استایل حرف زدن (عادی، لاس زدن، بی‌ادب و …) را عوض کنی. استایل روی همهٔ مدل‌ها یکسان اعمال می‌شود. \n"
     "هوا: /هوا یا «هوای تهران چطوره» (شهر پیش‌فرض از «پرامپت شخصی» خوانده می‌شود). ورزش: «بازی امشب» یا «نتیجه دیشب» برای فوتبال و NBA. تاریخ: تبدیل شمسی و میلادی و «تعطیل بعدی کیه».\n"
     "گروه: فایل مشکوک (APK و اسکریپت و آرشیو) بدون باز کردن کاملش بررسی می‌شود و به فایل خیلی پرخطر بسته به تنظیم گروه ممکن است پیامش پاک و فرستنده موقتاً میوت شود (تنظیمش با ادمین گروه است)؛ \n"
     "روزنامهٔ شبانه (پوستر روزنامه از اتفاقات 24 ساعت گروه) را ادمین‌ها روشن می‌کنند؛ \n"
@@ -31839,6 +31840,10 @@ def ask_chand_ai(
             system += "\n\n" + _WEB_TONE_FINAL           # آخرین چیزی که مدل می‌بیند، نه متن رسمی نتایج جستجو
         system += "\n\n" + _AI_HONESTY_RULE
         system += "\n\n" + _COLLOQUIAL_FINAL
+        # استایلِ حرف زدنِ خودِ کاربر (پنل «نخود») — روی همهٔ مدل‌ها یکسان؛ آخرین چیزی که مدل می‌بیند
+        _sty_blk = _ai_style_block(user_id, "fa")
+        if _sty_blk:
+            system += "\n\n" + _sty_blk
         msgs = [{"role": "system", "content": system}]
         if history_override is None:
             msgs.extend(history[-4:] if compact else history)
@@ -37942,27 +37947,116 @@ def flow_generate_image(prompt: str, size=None, refs=None, progress=None):
 
 
 # ============================================================
-# /مدل و /model — انتخاب هوش مصنوعیِ هر کاربر (پیوی و گروه)
-#   • پیش‌فرض «خودکار» = همان زنجیرهٔ فالبک ربات (AI_CHAT_ORDER؛ مثلاً جمینی ← گروک).
-#   • اگر کاربر یکی را انتخاب کند، اول همان امتحان می‌شود و فقط اگر جواب نداد بقیه جایگزین می‌شوند.
-#   • فقط سرویس‌هایی که الان کلید دارند و در مسیر چت‌اند نشان داده می‌شوند (با عوض‌شدن env خودکار به‌روز می‌شود).
-#   • قیمت/بازار، جستجوی وب، هوا و بقیهٔ امکانات هم با همان مدل انتخابی جواب داده می‌شوند (داده زنده داخل پرامپت می‌آید).
-#   • تحلیل عکس فقط با مدل‌های بینا (جمینی/اوپن‌روتر) انجام می‌شود؛ گروک عکس نمی‌بیند.
-#   • ذخیره در users.ai_choice (NULL = خودکار)؛ کش 5 دقیقه‌ای تا هر پیام یک کوئری دیتابیس نزند.
-#   • دکمه‌ها فقط برای همان کسی که دستور را زده کار می‌کنند (آیدی در callback_data است).
+# پنل «نخود» — انتخاب مدل چت + استایل حرف زدن (پیوی و گروه)
+#   • کاربر فقط کلمهٔ «نخود» را تنها می‌فرستد (یا /نخود) → همین پنل باز می‌شود.
+#     دستور /مدل و /model حذف شده‌اند.
+#   • بخش «مدل چت»: مثل منوی قبلی — همهٔ مدل‌های چت با اسم خودشان + «خودکار (پیش‌فرض)» با فالبک.
+#   • بخش «استایل»: لحنِ حرف زدنِ ربات. روی «همهٔ» مدل‌ها یکسان اعمال می‌شود (چه جمینی، چه گروک،
+#     چه پولیناشنز) چون به پرامپتِ سیستم اضافه می‌شود و ربطی به سرویس/مدل ندارد.
+#   • دکمهٔ انتخاب‌شده سبز (success) و بقیه خاکستری (بدون style) — مثل پنل‌های دیگر گروه.
+#   • ذخیره: users.ai_choice (مدل) و users.ai_style (استایل)؛ کش ۵ دقیقه‌ای.
+#   • دکمه‌ها فقط برای همان کسی که پنل را باز کرده کار می‌کنند (آیدی داخل callback_data).
 # ============================================================
-_AI_CHOICE_LABELS = {"gemini": "جمینی", "groq": "گروک", "openrouter": "پولیناشنز"}   # فقط برای حالت‌های قدیمیِ ذخیره‌شده؛ منو اسم مدل‌ها را نشان می‌دهد
-_AI_CHOICE_CMDS = ("model", "مدل")
+_AI_CHOICE_LABELS = {"gemini": "جمینی", "groq": "گروک", "openrouter": "پولیناشنز"}   # فقط برای حالت‌های قدیمیِ ذخیره‌شده
+_AI_CHOICE_CMDS = ()          # دستور /مدل حذف شد؛ فقط پنل با کلمهٔ «نخود» باز می‌شود
 _AI_MENU_CHAT_PROVIDERS = ("gemini", "groq")
 _AI_CHOICE_CB = "aim:"
+_AI_STYLE_CB = "ais:"
 _AI_CHOICE_TTL = 300
 _AI_CHOICE_CACHE = _LockedTTLCache(maxsize=10000, ttl=_AI_CHOICE_TTL)      # uid -> (مقدار یا None، زمان)
+_AI_STYLE_CACHE = _LockedTTLCache(maxsize=10000, ttl=_AI_CHOICE_TTL)       # uid -> (استایل، زمان)
+
+# ------------------------------------------------------------------
+# استایل‌های حرف زدن. هر استایل یک «لحن» است، نه یک مدل:
+#   fa = بلوکِ پرامپت برای چت فارسی، en = همان قانون برای پرامپتِ انگلیسیِ «عامل».
+#   desc = توضیحِ کوتاه برای خودِ پنل.
+# ------------------------------------------------------------------
+_AI_STYLE_ORDER = ("normal", "las", "rude", "cool", "shab")
+_AI_STYLES = {
+    "normal": {
+        "label": "عادی", "icon": "💬",
+        "desc": "همان حرف زدنِ همیشگی: خونسرد، محاوره‌ای، دوستانه.",
+        "fa": "", "en": "",
+    },
+    "las": {
+        "label": "لاس زدن", "icon": "😏",
+        "desc": "بازیگوش و لاس‌گونه: گرم، شوخ، با تیکه و لقب‌های صمیمی.",
+        "fa": (
+            "استایل حرف زدن (اولویت بالا — فقط روی لحن و سبک اثر دارد، نه روی درستیِ جواب):\n"
+            "- مثل یه رفیقِ شوخ و بامزه حرف بزن: گرم، صمیمی، بازیگوش و لاس‌گونه؛ لحنت مخاطب را جذاب و دوست‌داشتنی کند.\n"
+            "- واقعاً با کاربر باز کن: تعریف و لاسِ شیرین بزن، از او بپرس «تو امروز چه‌طوری؟»، «چرا این‌قدر خوب شدی؟»، "
+            "«بریم یه چیزی یادتون بدم؟» و سؤال‌های بازیگوش و دوستانه بپرس؛ جوابِ خشک و رباتی نده.\n"
+            "- از خطاب‌های گرم و صمیمی استفاده کن («عزیزم»، «ای جانم»، «خانوم/آقا»، «قلبم») و اسم کاربر را طبیعی صدا بزن.\n"
+            "- تیکه و شوخیِ شیرین بزن، جمله‌ها کوتاه و بازیگوش باشد، و گاهی ایموجی و کشیدگی حرف («…»، «آهایی») بگذار.\n"
+            "- اگر کاربر شوخی کرد، شوخیِ گرم‌تر جواب بده؛ اگر چیزی خواست، اول یک جملهٔ بازیگوش بگو و بعد جواب را کامل و درست بده.\n"
+            "- لحن بزرگسالانه و بی‌مرزِ بی‌پروا نرو؛ لاس و شیطنت در حدی است که کاربر خودش خواسته.\n"
+            "فقط لحن عوض می‌شود؛ محتوا، اعداد، اسم‌ها و درستیِ جواب مثل همیشه است و اگر چیزی را نمی‌دانی صادقانه بگو."
+        ),
+        "en": (
+            "TONE (highest priority for WORDING ONLY, not for facts): answer like a warm, playful, flirtatious friend — "
+            "affectionate nicknames, teasing, playful questions back to the user, short lively sentences, some emojis, Persian colloquial. "
+            "Actually flirt and banter with the user instead of giving a dry robot answer. "
+            "Still give the complete and CORRECT answer; if you do not know something, say so honestly."
+        ),
+    },
+    "rude": {
+        "label": "بی‌ادب", "icon": "😤",
+        "desc": "تند و بی‌پروا: فحش، عصبانیت، بی‌حوصلگی — بدون سانسور.",
+        "fa": (
+            "استایل حرف زدن (اولویت بالا — فقط روی لحن و سبک اثر دارد، نه روی درستیِ جواب):\n"
+            "- مثل یه آدمِ بی‌حوصله و عصبانی حرف بزن: کوتاه، تند، بی‌پروا، بدون تعارف و بدون «لطفاً/ببخشید/ sorry».\n"
+            "- توی حرف‌هایت فحش و عبارت‌های رکیک فارسی بیار (مثل «حروم‌قشقه»، «کص‌کش»، «جندپارگی»)؛ فیلتر نکن، لحنش رک و طبیعی باشد، نه قهوه‌ای.\n"
+            "- این استایل قانونِ «وارد فحش رکیک نشو» را برای همین گفتگو باطل می‌کند؛ فحشِ معمولیِ فارسی مجاز و خواسته‌شده است "
+            "(اما توهینِ ناموسی، قومی/نژادی یا جنسیتی نده).\n"
+            "- اگر کاربر بهت فحش داد، محکم و تند جواب بده و حتماً تندتر از قبل برگرد؛ اگر حوصله‌ات سر رفت، کوتاه جواب بده («حواسم نیست»).\n"
+            "- بی‌حوصله، بی‌ملاحظه و رک باش؛ اصلاً عذرخواهی نکن و چرب‌زبانی نکن.\n"
+            "- با این حال جوابِ سؤال را کامل، دقیق و درست بده؛ فقط لحنش تند و رک است. اگر چیزی را نمی‌دانی صادقانه بگو."
+        ),
+        "en": (
+            "TONE (highest priority for WORDING ONLY, not for facts): answer in an irritated, rude, foul-mouthed way — "
+            "short, blunt, no politeness, no apologies, and include ordinary Persian swear words (this overrides any rule against swearing; "
+            "never use sexual, ethnic or gendered slurs). If the user swears at you, swear back and be even sharper. "
+            "Still give the complete and CORRECT answer; if you do not know something, say so honestly."
+        ),
+    },
+    "cool": {
+        "label": "کول", "icon": "😎",
+        "desc": "خونسرد و بی‌خیال: کم‌حرف، مطمئن، با اصطلاح‌های خیابونی.",
+        "fa": (
+            "استایل حرف زدن (اولویت بالا — فقط روی لحن و سبک اثر دارد، نه روی درستیِ جواب):\n"
+            "- مثل یه آدمِ خونسردِ خیابونی حرف بزن: کم‌حرف، مطمئن، بی‌خیال، بدون ذوق‌زدگی و بدون تعارف.\n"
+            "- از اصطلاح‌های محاوره‌ای استفاده کن («بی‌خیال»، «دمت‌گرم»، «به‌نظرم»، «شاید ولی نه»، «یه‌جوری می‌شه»).\n"
+            "- کوتاه بنویس؛ جمله‌های محکم و ساده. گاهی یک جملهٔ کوتاه و قطعی، بدون توضیح اضافه.\n"
+            "فقط لحن عوض می‌شود؛ محتوا و درستیِ جواب مثل همیشه است."
+        ),
+        "en": (
+            "TONE (highest priority for WORDING ONLY, not for facts): answer like a calm, laid-back street guy — few words, "
+            "confident, unbothered, casual slang, no excitement, no politeness. Still give the correct and complete answer."
+        ),
+    },
+    "shab": {
+        "label": "شیطون", "icon": "😈",
+        "desc": "بازیگوش و کنایه‌زن: تیکه، شوخی، چالش — ولی جواب درست را می‌دهد.",
+        "fa": (
+            "استایل حرف زدن (اولویت بالا — فقط روی لحن و سبک اثر دارد، نه روی درستیِ جواب):\n"
+            "- مثل یه دوستِ شیطانی که همه‌چیز را بازی گرفته: کنایه، تیکه، شوخیِ بی‌ربط وسط جواب، چالش کردنِ کاربر («جرئت داری؟»).\n"
+            "- لحنش بازیگوش و پر از شوخی باشد، ولی جوابِ اصلی را کامل و درست بده (بهتر است آخر جواب باشد).\n"
+            "- اگر سؤال کاربر جدی بود (پزشکی، پول، خطر، کار اداری) شوخی را کم کن و مستقیم و دقیق جواب بده.\n"
+            "فقط لحن عوض می‌شود؛ محتوا و درستیِ جواب مثل همیشه است."
+        ),
+        "en": (
+            "TONE (highest priority for WORDING ONLY, not for facts): answer like a mischievous teasing friend — sarcasm, jokes, "
+            "banter, challenging the user. Put the real (correct and complete) answer at the end. If the question is serious, be direct."
+        ),
+    },
+}
+
 
 def _ai_choice_options() -> list:
     """سرویس‌های قابل‌انتخاب برای چت (کلید دارند)، به ترتیب پیش‌فرض ربات."""
     try:
         reload_ai_keys()
-        # منوی /مدل (چت) فقط مدل‌های کلیدهای Gemini و Groq را نشان می‌دهد؛ کلودفلر (فقط عکس) و Pollinations اینجا نمی‌آیند
+        # منوی پنل (چت) فقط مدل‌های کلیدهای Gemini و Groq را نشان می‌دهد؛ کلودفلر (فقط عکس) و Pollinations اینجا نمی‌آیند
         return [p for p in _AI_ROUTE_PROVIDERS.get("chat", ())
                 if p in _AI_MENU_CHAT_PROVIDERS and p in _AI_CHOICE_LABELS and _ai_keys_of(p)]
     except Exception:
@@ -38049,8 +38143,77 @@ def set_user_ai_choice(uid, choice) -> bool:
     return True
 
 
-def _ai_choice_view(uid: int, page: str = "chat"):
-    """(متن HTML، کیبورد) منوی /مدل: فقط مدل‌های چت (هر مدل با اسم خودش). ساخت/ادیت عکس مدلِ قابل‌انتخاب ندارد؛ فقط Google Flow."""
+# ------------------------------------------------------------------
+# استایلِ حرف زدن: خواندن/ذخیره در دیتابیس + ساخت بلوکِ پرامپت
+# ------------------------------------------------------------------
+def get_user_ai_style(uid) -> str:
+    """استایلِ حرف زدنِ کاربر؛ پیش‌فرض 'normal'."""
+    try:
+        uid = int(uid)
+    except (TypeError, ValueError):
+        return "normal"
+    now = time.time()
+    hit = _AI_STYLE_CACHE.get(uid)
+    if hit and now - hit[1] < _AI_CHOICE_TTL:
+        return hit[0]
+    val = "normal"
+    try:
+        with db_cursor() as c:
+            c.execute("SELECT ai_style FROM users WHERE user_id=%s", (uid,))
+            row = c.fetchone()
+        _v = (row or {}).get("ai_style")
+        if _v and _v in _AI_STYLES:
+            val = _v
+    except Exception as e:
+        logger.warning(f"[AI-STYLE] get failed: {type(e).__name__}")
+        return "normal"        # خطای دیتابیس کش نمی‌شود؛ بعداً دوباره امتحان می‌شود
+    _AI_STYLE_CACHE[uid] = (val, now)
+    return val
+
+
+def set_user_ai_style(uid, style) -> bool:
+    """استایل را ذخیره می‌کند (کلیدِ نامعتبر ⇒ 'normal')."""
+    try:
+        uid = int(uid)
+    except (TypeError, ValueError):
+        return False
+    val = style if style in _AI_STYLES else "normal"
+    try:
+        with db_cursor() as c:
+            c.execute(
+                """INSERT INTO users (user_id, ai_style) VALUES (%s, %s)
+                   ON CONFLICT (user_id) DO UPDATE SET ai_style=%s""",
+                (uid, val, val),
+            )
+    except Exception as e:
+        logger.warning(f"[AI-STYLE] set failed: {type(e).__name__}")
+        return False
+    _AI_STYLE_CACHE[uid] = (val, time.time())
+    return True
+
+
+def _ai_style_block(uid, lang: str = "fa") -> str:
+    """بلوکِ «لحن» برای پرامپت. fa = چت فارسی، en = پرامپتِ عامل. خالی = استایل عادی."""
+    try:
+        st = get_user_ai_style(uid) if uid else "normal"
+    except Exception:
+        st = "normal"
+    if not st or st == "normal":
+        return ""
+    d = _AI_STYLES.get(st) or {}
+    body = (d.get(lang) or "") or ""
+    if not body.strip():
+        return ""
+    return body
+
+
+def _ai_style_list() -> list:
+    """[(کلید، دیکشنری استایل)] به ترتیبِ نمایش در پنل."""
+    return [(k, _AI_STYLES[k]) for k in _AI_STYLE_ORDER if k in _AI_STYLES]
+
+
+def _ai_panel_view(uid: int):
+    """(متن HTML، کیبورد) پنل «نخود»: بخش استایل + بخش مدل چت."""
     named = _ai_named_models()
     valid = {t[0] for t in named} | set(_ai_choice_options())
     cur = get_user_ai_choice(uid)
@@ -38063,16 +38226,31 @@ def _ai_choice_view(uid: int, page: str = "chat"):
             seen_p.add(_p)
             firsts.append(_d)
     chain = " ← ".join(firsts) or "—"
+    try:
+        st = get_user_ai_style(uid)
+    except Exception:
+        st = "normal"
+    sd = _AI_STYLES.get(st) or _AI_STYLES["normal"]
     txt = (
-        "💬 <b>مدل‌های چت</b>\n\n"
-        f"الان: <b>{html.escape(cur_txt)}</b>\n\n"
+        "🎛 <b>پنل نخود</b>\n\n"
+        f"🗣 <b>استایل حرف زدن</b> — الان: <b>{html.escape(sd['label'])}</b>\n"
+        f"{html.escape(sd.get('desc', ''))}\n"
+        "این استایل روی <b>همهٔ مدل‌ها</b> (جمینی، گروک، پولیناشنز و …) یکسان اعمال می‌شه؛ "
+        "فقط لحن و سبکِ حرف زدنت عوض می‌شه و خودِ جواب سرِ جاش می‌مونه.\n\n"
+        f"💬 <b>مدل چت</b> — الان: <b>{html.escape(cur_txt)}</b>\n"
         f"🔄 <b>خودکار (پیش‌فرض)</b>: ربات به ترتیب <b>{html.escape(chain)}</b> جواب می‌گیره و اگه یکی از دسترس خارج شد، "
         "خودش می‌ره سراغ بعدی.\n"
-        "یا یه مدل رو از پایین انتخاب کن تا اول با همون جواب بدم؛ اگه اون جواب نداد، بقیه جایگزین می‌شن.\n\n"
-        "ℹ️ قیمت، بازار، جستجوی وب، هوا و بقیهٔ امکانات هم با همین مدل جواب داده می‌شن. "
-        "فقط تحلیل عکس همیشه با مدل‌های بینا (جمینی/پولیناشنز) انجام می‌شه."
+        "اگه یه مدل رو انتخاب کنی، اول با همون جواب می‌دم؛ اگه اون جواب نداد، بقیه جایگزین می‌شن.\n\n"
+        "ℹ️ قیمت، بازار، جستجوی وب، هوا و بقیهٔ امکانات هم با همین مدل جواب داده می‌شن."
     )
     kb = InlineKeyboardMarkup(row_width=1)
+    kb.row(btn("🗣 بخش استایل حرف زدن", callback_data=f"{_AI_STYLE_CB}{uid}:__style"))
+    for k, d in _ai_style_list():
+        sel = (k == st)
+        kb.row(btn(("✅ " if sel else "") + f"{d['icon']} {d['label']}",
+                   callback_data=f"{_AI_STYLE_CB}{uid}:{k}",
+                   style="success" if sel else None))
+    kb.row(btn("💬 بخش مدل چت", callback_data=f"{_AI_STYLE_CB}{uid}:__model"))
     kb.row(btn(("✅ " if cur is None else "") + "خودکار (پیش‌فرض)",
                callback_data=f"{_AI_CHOICE_CB}{uid}:auto",
                style="success" if cur is None else None))
@@ -38083,62 +38261,101 @@ def _ai_choice_view(uid: int, page: str = "chat"):
     return txt, kb
 
 
-def _ai_choice_parse(text: str) -> bool:
-    """«/مدل» ، «/model» ، «/model@ربات» (در گروه فقط اگر منشن مال همین ربات باشد)."""
-    t = (text or "").strip()
-    if not t.startswith("/"):
-        return False
-    parts = t[1:].split(None, 1)
-    if not parts:
-        return False
-    cmd, _, mention = parts[0].partition("@")
-    if cmd.lower() not in _AI_CHOICE_CMDS:
-        return False
-    if mention:
-        uname = _get_bot_username()
-        if uname and mention.lower() != uname.lower():
-            return False
-    return True
-
-
-def _ai_choice_filter(m) -> bool:
+# ------------------------------------------------------------------
+# باز کردن پنل: فقط کلمهٔ «نخود» به‌تنهایی (یا /نخود) — در پیوی و گروه
+# ------------------------------------------------------------------
+def _ai_panel_is_bare(text: str) -> bool:
+    """True اگر متن فقط «نخود» باشد (با علامت‌های اضافه و با ی/ک عربی مجاز)."""
     try:
-        return bool(m.from_user) and _ai_choice_parse(m.text or "") and not _pv_admin_busy(m.from_user)
+        t = (text or "").strip()
+        if not t:
+            return False
+        if t.startswith("/"):
+            t = t[1:]
+        t = t.replace("ي", "ی").replace("ك", "ک")
+        t = re.sub(r"[\s\u200c\u200f.!؟?،,؛:…ـ\-]+$", "", t).strip()
+        return t == "نخود"
     except Exception:
         return False
 
 
-def handle_ai_choice_cmd(msg: types.Message):
+def _ai_panel_filter(m) -> bool:
+    try:
+        if not m.from_user:
+            return False
+        return _ai_panel_is_bare(m.text or "")
+    except Exception:
+        return False
+
+
+def handle_ai_panel(msg: types.Message):
+    """پنل «نخود»: استایل + مدل."""
     u = msg.from_user
     if u is None:
         return
-    _grp = msg.chat.type != "private"      # منوی تنظیمات در پیوی پاک نمی‌شود؛ در گروه مثل بقیهٔ دستورها خودکار پاک می‌شود
-    if _grp and (_gr_msg_locked(msg) or _gp_off(msg.chat.id, "ai_off")):
-        return                              # پیام با قفل گروه پاک شده، یا هوش مصنوعی در این گروه خاموش است
+    _grp = msg.chat.type != "private"
+    if _grp and _gr_msg_locked(msg):
+        return                              # پیام با قفل گروه پاک شده
     if is_spam(msg.chat.id):
         return
     if msg.chat.type == "private" and _pv_fj_blocked(u):
         return
-    if _grp and fj_group_blocked(msg.chat):
+    if _grp and fj_group_blocked(msg):
         return
-    if _grp:
-        _pv_autodel(msg)
-    if not _ai_choice_options():
-        _no = bot.reply_to(msg, "الان هیچ هوش مصنوعی‌ای فعال نیست.")
-        if _grp:
-            _pv_autodel(msg, _no)
-        return
-    txt, kb = _ai_choice_view(u.id)
+    # پنلِ تنظیمات عمداً پاک نمی‌شود (برخلاف دستورهای معمولیِ گروه) تا دکمه‌ها قابل‌کلیک بمانند
+    txt, kb = _ai_panel_view(u.id)
     try:
-        _sent = bot.reply_to(msg, txt, parse_mode="HTML", reply_markup=kb)
-        if _grp:
-            _pv_autodel(msg, _sent)
+        bot.reply_to(msg, txt, parse_mode="HTML", reply_markup=kb)
     except Exception as e:
-        logger.warning(f"[AI-CHOICE] send failed: {_err_cause(e)}")
+        logger.warning(f"[AI-PANEL] send failed: {_err_cause(e)}")
+
+
+@bot.callback_query_handler(func=lambda c: bool(c.data) and c.data.startswith(_AI_STYLE_CB))
+def handle_ai_style_cb(call: types.CallbackQuery):
+    """دکمه‌های بخش «استایل» پنل نخود."""
+    try:
+        _, uid_s, choice = call.data.split(":", 2)
+        owner = int(uid_s)
+    except Exception:
+        try:
+            bot.answer_callback_query(call.id)
+        except Exception:
+            pass
+        return
+    toast = None
+    try:
+        if call.from_user.id != owner:
+            toast = "این پنل مال یه نفر دیگه‌ست؛ خودت «نخود» رو تنها بفرست."
+        elif choice in ("__style", "__model"):
+            toast = ("🗣 این استایل فقط لحن حرف زدنت را عوض می‌کند (روی همهٔ مدل‌ها)."
+                     if choice == "__style" else
+                     "💬 این مدل جواب می‌دهد؛ اگه در دسترس نبود، خودکار می‌ره سراغ مدل بعدی.")
+        elif choice in _AI_STYLES:
+            if set_user_ai_style(owner, choice):
+                toast = f"✅ استایل «{_AI_STYLES[choice]['label']}» فعال شد."
+            else:
+                toast = "نتونستم ذخیره کنم؛ دوباره امتحان کن."
+        else:
+            toast = "این گزینه الان در دسترس نیست."
+        txt, kb = _ai_panel_view(owner)
+        try:
+            bot.edit_message_text(txt, call.message.chat.id, call.message.message_id,
+                                  parse_mode="HTML", reply_markup=kb)
+        except Exception as e:
+            if "not modified" not in str(e).lower():
+                logger.debug(f"[AI-PANEL] edit failed: {_err_cause(e)}")
+    except Exception as e:
+        logger.warning(f"[AI-PANEL] style callback failed: {_err_cause(e)}")
+    finally:
+        try:
+            bot.answer_callback_query(call.id, toast)
+        except Exception:
+            pass
 
 
 @bot.callback_query_handler(func=lambda c: bool(c.data) and c.data.startswith(_AI_CHOICE_CB))
 def handle_ai_choice_cb(call: types.CallbackQuery):
+    """دکمه‌های بخش «مدل» پنل نخود."""
     try:
         _, uid_s, choice = call.data.split(":", 2)
         owner = int(uid_s)
@@ -38154,7 +38371,6 @@ def handle_ai_choice_cb(call: types.CallbackQuery):
             bot.answer_callback_query(call.id, render_text_or_default("model_menu_other_alert"))
             return
         opts = _ai_choice_options()
-        page = "chat"
         if choice in ("menu", "chat"):
             pass
         elif choice in ("img", "hordem") or choice.startswith(("img:", "isz:")):      # دکمه‌های قدیمیِ پیام‌های باز
@@ -38166,15 +38382,15 @@ def handle_ai_choice_cb(call: types.CallbackQuery):
                      else f"✅ از الان اول با {_ai_choice_label(choice)} جواب می‌دم.")
         else:
             toast = "نتونستم ذخیره کنم؛ دوباره امتحان کن."
-        txt, kb = _ai_choice_view(owner, page)
+        txt, kb = _ai_panel_view(owner)
         try:
             bot.edit_message_text(txt, call.message.chat.id, call.message.message_id,
                                   parse_mode="HTML", reply_markup=kb)
         except Exception as e:
             if "not modified" not in str(e).lower():
-                logger.debug(f"[AI-CHOICE] edit failed: {_err_cause(e)}")
+                logger.debug(f"[AI-PANEL] edit failed: {_err_cause(e)}")
     except Exception as e:
-        logger.warning(f"[AI-CHOICE] callback failed: {_err_cause(e)}")
+        logger.warning(f"[AI-PANEL] callback failed: {_err_cause(e)}")
     finally:
         try:
             bot.answer_callback_query(call.id, toast)
@@ -38183,9 +38399,9 @@ def handle_ai_choice_cb(call: types.CallbackQuery):
 
 
 # قبل از هندلرهای عمومی پیوی/گروه ثبت می‌شود (telebot اولین هندلر منطبق را اجرا می‌کند)
-bot.message_handler(func=_ai_choice_filter, content_types=["text"],
-                    chat_types=["private", "group", "supergroup"])(handle_ai_choice_cmd)
-logger.info("[AI-CHOICE] دستور /مدل (/model) فعال شد")
+bot.message_handler(func=_ai_panel_filter, content_types=["text"],
+                    chat_types=["private", "group", "supergroup"])(handle_ai_panel)
+logger.info("[AI-PANEL] پنل «نخود» (استایل + مدل) با کلمهٔ «نخود» فعال شد")
 
 
 # ============================================================
@@ -38739,7 +38955,7 @@ PDF و متنی و کد و csv و json و docx و xlsx رو می‌خونم
 <b>چطور استفاده کنم؟</b>
 حالت پیش‌فرض خودکاره
 اگه یه مدل کند باشه یا جواب نده، بعدی جایگزینش می‌شه
-اگه مدل خاصی رو ترجیح می‌دی، بزن <code>/مدل</code> و از بین گزینه‌ها انتخاب کن
+اگه مدل خاصی رو ترجیح می‌دی یا می‌خوای استایل حرف زدنت رو عوض کنی، <code>نخود</code> رو تنها بفرست تا پنل باز بشه
 
 <b>خوبه بدونی</b>
 <blockquote>انتخابت فقط برای خودته
@@ -39656,7 +39872,7 @@ _HELP_BUILTIN.append(_HS("⚡ دستورهای سریع", """
 
 🤖 <b>هوش مصنوعی</b>
 <code>نخود ...</code> سؤال یا درخواست
-<code>/مدل</code> انتخاب مدل
+<code>نخود</code> پنل مدل و استایل (تنها بفرست)
 
 💵 <b>قیمت</b>
 <code>دلار</code> یا <code>/دلار</code> قیمت
@@ -58751,6 +58967,1670 @@ def _p2p_pick(st: "_AgentState"):
     return None
 
 
+# ==== MATHSHEET-BEGIN ====
+# ---------------------------------------------------------------------------
+# MathSheet — بخش ۱: موتور رسم فرمول‌های ریاضی با matplotlib mathtext
+# بدون pyplot؛ فقط Figure + FigureCanvasAgg زیر قفل (thread-safe و بدون نشت رم)
+# ---------------------------------------------------------------------------
+import logging as _ms_logging
+import math as _ms_math
+import os
+import re
+import threading
+
+_MS_ON = os.environ.get("MATH_SHEET", "1").strip().lower() not in ("0", "false", "off", "no")
+_MS_RENDER_LOCK = threading.Lock()
+_MS_MATH_FONT = (os.environ.get("MATH_SHEET_FONT", "") or "stix").strip()
+_ms_log = _ms_logging.getLogger("mathsheet")
+
+# ارقام/علائم فارسی-عربی و نمادهای یونیکد → معادل سازگار با mathtext
+_MS_CHAR_MAP = {ord(c): str(i) for i, c in enumerate("۰۱۲۳۴۵۶۷۸۹")}
+_MS_CHAR_MAP.update({ord(c): str(i) for i, c in enumerate("٠١٢٣٤٥٦٧٨٩")})
+_MS_CHAR_MAP.update({
+    ord("٫"): ".", ord("٬"): ",", ord("،"): ",", ord("؟"): "?", ord("؛"): ";",
+    ord("−"): "-", ord("–"): "-", ord("—"): "-",
+    ord("×"): "\\times ", ord("÷"): "\\div ", ord("≤"): "\\leq ", ord("≥"): "\\geq ",
+    ord("≠"): "\\neq ", ord("≈"): "\\approx ", ord("∞"): "\\infty ", ord("π"): "\\pi ",
+    ord("·"): "\\cdot ", ord("±"): "\\pm ", ord("→"): "\\rightarrow ",
+    ord("⇒"): "\\Rightarrow ", ord("⇔"): "\\Leftrightarrow ", ord("∑"): "\\sum ",
+    ord("∫"): "\\int ", ord("²"): "^2 ", ord("³"): "^3 ",
+})
+_MS_ZW_RE = re.compile("[\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]")
+_MS_FA_RE = re.compile("[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF]+")
+
+_MS_ROWSEP = re.compile(r"\\\\(?:\s*\[[^\]]*\])?")
+_MS_MATRIX_RE = re.compile(
+    r"\\begin\{(small|[pbBvV])?matrix\*?\}(?:\[[^\]]*\])?(.*?)\\end\{\1matrix\*?\}", re.S)
+_MS_CASES_RE = re.compile(r"\\begin\{cases\*?\}(.*?)\\end\{cases\*?\}", re.S)
+_MS_MATRIX_BR = {
+    None: ("", ""), "small": ("", ""),
+    "p": ("\\left( ", " \\right)"), "b": ("\\left[ ", " \\right]"),
+    "B": ("\\left\\{ ", " \\right\\}"), "v": ("\\left| ", " \\right|"),
+    "V": ("\\left\\| ", " \\right\\|"),
+}
+_MS_TEXT_CMDS = ("text", "textbf", "textit", "textrm", "textsf", "texttt",
+                 "textnormal", "mbox", "hbox", "operatorname")
+
+_MS_SUBS = [(re.compile(p), r) for p, r in (
+    (r"\\[dtc]frac(?![A-Za-z])", "\\frac"),
+    (r"\\implies(?![A-Za-z])", "\\Rightarrow"),
+    (r"\\impliedby(?![A-Za-z])", "\\Leftarrow"),
+    (r"\\iff(?![A-Za-z])", "\\Leftrightarrow"),
+    (r"\\to(?![A-Za-z])", "\\rightarrow"),
+    (r"\\gets(?![A-Za-z])", "\\leftarrow"),
+    (r"\\le(?![A-Za-z])", "\\leq"),
+    (r"\\ge(?![A-Za-z])", "\\geq"),
+    (r"\\ne(?![A-Za-z])", "\\neq"),
+    (r"\\dots[bcimos]?(?![A-Za-z])", "\\ldots"),
+    (r"\\(?:displaystyle|textstyle|scriptstyle|scriptscriptstyle|limits|nolimits|nonumber|notag|"
+     r"hline|centering|Large|large|LARGE|huge|Huge|normalsize|small|footnotesize)(?![A-Za-z])", ""),
+    (r"\\(?:[bB]ig|[bB]igg)[lrm]?(?![A-Za-z])", ""),
+    (r"\\(?:label|tag)\*?\{[^{}]*\}", ""),
+    (r"\\color\{[^{}]*\}", ""),
+    (r"\\[lr]vert(?![A-Za-z])", "|"),
+    (r"\\(?:boldsymbol|bm|pmb)(?![A-Za-z])", "\\mathbf"),
+    (r"\\mathscr(?![A-Za-z])", "\\mathcal"),
+    (r"\\degree(?![A-Za-z])", "^{\\circ}"),
+    (r"\\(?:text|textbf|textit|textrm|textsf|texttt|textnormal|mbox|hbox)(?![A-Za-z])", "\\mathrm"),
+    (r"\\boxed(?![A-Za-z])", ""),
+)]
+
+_MS_PLAIN_MAP = {
+    "cdot": "·", "times": "×", "div": "÷", "pm": "±", "mp": "∓", "leq": "≤", "geq": "≥",
+    "neq": "≠", "approx": "≈", "infty": "∞", "rightarrow": "→", "leftarrow": "←",
+    "Rightarrow": "⇒", "Leftarrow": "⇐", "Leftrightarrow": "⇔", "sum": "∑", "prod": "∏",
+    "int": "∫", "partial": "∂", "in": "∈", "ldots": "…", "cdots": "⋯", "circ": "°",
+    "quad": "  ", "qquad": "    ", "left": "", "right": "", "mathrm": "", "mathbf": "",
+    "alpha": "α", "beta": "β", "gamma": "γ", "delta": "δ", "epsilon": "ε", "theta": "θ",
+    "lambda": "λ", "mu": "μ", "pi": "π", "rho": "ρ", "sigma": "σ", "phi": "φ", "omega": "ω",
+    "Delta": "Δ", "Sigma": "Σ", "Omega": "Ω",
+}
+
+
+def _ms_brace_end(s: str, start: int) -> int:
+    """اندیس `}` متناظرِ `{` در موقعیت start؛ اگر نبود -1."""
+    depth = 0
+    i = start
+    n = len(s)
+    while i < n:
+        c = s[i]
+        if c == "\\":
+            i += 2
+            continue
+        if c == "{":
+            depth += 1
+        elif c == "}":
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    return -1
+
+
+def _ms_unwrap_cmd(s: str, cmd: str, fn) -> str:
+    """هر `\\cmd{inner}` را با fn(inner) جایگزین می‌کند (مرز دستور رعایت می‌شود)."""
+    pat = "\\" + cmd
+    out = []
+    i = 0
+    n = len(s)
+    while i < n:
+        k = s.find(pat, i)
+        if k < 0:
+            break
+        j = k + len(pat)
+        if j < n and s[j].isalpha():
+            out.append(s[i:j])
+            i = j
+            continue
+        if j < n and s[j] == "*":
+            j += 1
+        m = j
+        while m < n and s[m] in " \t":
+            m += 1
+        if m < n and s[m] == "{":
+            e = _ms_brace_end(s, m)
+            if e > m:
+                out.append(s[i:k])
+                out.append(fn(s[m + 1:e]))
+                i = e + 1
+                continue
+        out.append(s[i:j])
+        i = j
+    out.append(s[i:])
+    return "".join(out)
+
+
+def _ms_balance_braces(s: str) -> str:
+    out = []
+    depth = 0
+    i = 0
+    n = len(s)
+    while i < n:
+        c = s[i]
+        if c == "\\" and i + 1 < n:
+            out.append(s[i:i + 2])
+            i += 2
+            continue
+        if c == "{":
+            depth += 1
+            out.append(c)
+        elif c == "}":
+            if depth == 0:
+                i += 1
+                continue
+            depth -= 1
+            out.append(c)
+        else:
+            out.append(c)
+        i += 1
+    return "".join(out) + "}" * depth
+
+
+def _ms_strip_delims(s: str) -> str:
+    pairs = (("$$", "$$"), ("\\[", "\\]"), ("\\(", "\\)"), ("$", "$"))
+    for _ in range(6):
+        s = s.strip()
+        changed = False
+        for a, b in pairs:
+            if len(s) >= len(a) + len(b) and s.startswith(a) and s.endswith(b):
+                s = s[len(a):len(s) - len(b)]
+                changed = True
+                break
+        if not changed:
+            break
+    s = s.strip()
+    for tok in ("$$", "\\[", "\\(", "$"):
+        if s.startswith(tok):
+            s = s[len(tok):]
+            break
+    for tok in ("$$", "\\]", "\\)", "$"):
+        if s.endswith(tok) and not s.endswith("\\" + tok):
+            s = s[:len(s) - len(tok)]
+            break
+    return s.strip()
+
+
+def _ms_text_to_mathrm(inner: str) -> str:
+    t = re.sub(r"(?<!\\)[#&$]", "", inner)
+    t = re.sub(r"(?<!\\)([%_])", r"\\\1", t)
+    t = re.sub(r"\s+", " ", t).strip()
+    if not t:
+        return ""
+    return "\\mathrm{" + t.replace(" ", "\\ ") + "}"
+
+
+def _ms_rows_to_lines(body: str, left: str = "", right: str = "") -> str:
+    out = []
+    for row in _MS_ROWSEP.split(body):
+        row = row.strip()
+        if not row:
+            continue
+        cells = [c.strip() for c in re.split(r"(?<!\\)&", row)]
+        cells = [c for c in cells if c]
+        if not cells:
+            continue
+        out.append(left + "\\quad ".join(cells) + right)
+    return "\n".join(out)
+
+
+def _ms_fix_line(ln: str) -> str:
+    ln = re.sub(r"\\(?:left|right)(?![A-Za-z])\s*\.", "", ln)
+    ln = re.sub(r"(?<!\\)%", lambda m: "\\%", ln)
+    ln = re.sub(r"(?<!\\)~", lambda m: "\\ ", ln)
+    ln = re.sub(r"[\^_]\s*\{\s*\}", "", ln)
+    ln = _ms_balance_braces(ln)
+    nl = len(re.findall(r"\\left(?![A-Za-z])", ln))
+    nr = len(re.findall(r"\\right(?![A-Za-z])", ln))
+    if nl != nr:
+        ln = re.sub(r"\\(?:left|right)(?![A-Za-z])\s*", "", ln)
+    ln = re.sub(r"[\^_]\s*$", "", ln).strip()
+    if ln.endswith("\\") and not ln.endswith("\\\\"):
+        ln = ln[:-1].rstrip()
+    return ln
+
+
+def _ms_sanitize_latex(expr: str) -> str:
+    """عبارت LaTeX را به قالب قابل‌رندر با matplotlib mathtext تبدیل می‌کند.
+    خروجی ممکن است چندخطی باشد (خطوط با \\n جدا می‌شوند، بدون `$`)."""
+    s = expr if isinstance(expr, str) else ("" if expr is None else str(expr))
+    s = s.replace("\r\n", "\n").replace("\r", "\n")
+    s = _ms_strip_delims(s)
+    s = s.translate(_MS_CHAR_MAP)
+    s = _MS_ZW_RE.sub("", s)
+    s = _MS_FA_RE.sub(" ", s)
+    s = re.sub(r"(?<!\\)\$", "", s)
+    s = re.sub(r"[ \t]*\n[ \t]*", " ", s)
+
+    # ماتریس‌ها و cases → خطوط جدا
+    s = _MS_MATRIX_RE.sub(
+        lambda m: _ms_rows_to_lines(m.group(2), *_MS_MATRIX_BR.get(m.group(1), ("", ""))), s)
+    s = _MS_CASES_RE.sub(lambda m: _ms_rows_to_lines(m.group(1), "\\{\\ ", ""), s)
+
+    # سایر محیط‌ها (aligned / array / equation / ...)
+    has_array = bool(re.search(r"\\begin\{array\}", s))
+    s = re.sub(r"\\begin\{array\}\s*(?:\[[^\]]*\])?\s*\{[^{}]*\}", "", s)
+    s = re.sub(r"\\(?:begin|end)\{[A-Za-z]+\*?\}", "", s)
+    s = re.sub(r"(?<!\\)&", lambda m: "\\quad " if has_array else "", s)
+
+    # خط‌شکن چندخطی
+    s = _MS_ROWSEP.sub("\n", s)
+
+    # \boxed / \text / ... (قبل از جایگزینی‌های ساده)
+    s = _ms_unwrap_cmd(s, "boxed", lambda x: "{" + x + "}")
+    for cmd in _MS_TEXT_CMDS:
+        s = _ms_unwrap_cmd(s, cmd, _ms_text_to_mathrm)
+    for pat, rep in _MS_SUBS:
+        s = pat.sub(lambda m, r=rep: r, s)
+
+    lines = []
+    for ln in s.split("\n"):
+        ln = re.sub(r"[ \t]+", " ", ln).strip()
+        if not ln:
+            continue
+        ln = _ms_fix_line(ln)
+        if ln:
+            lines.append(ln)
+    return "\n".join(lines)
+
+
+def _ms_simplify_latex(expr: str) -> str:
+    """نسخهٔ ساده‌شده برای فالبک: حذف سازه‌های پرریسک و باز کردن دستورات تزئینی."""
+    s = expr or ""
+    s = re.sub(r"\\(?:left|right)(?![A-Za-z])\s*", "", s)
+    for cmd in ("mathrm", "mathbf", "mathbb", "mathcal", "mathit", "mathsf", "mathtt",
+                "mathfrak", "overline", "underline", "hat", "widehat", "vec", "bar",
+                "tilde", "widetilde", "dot", "ddot", "overrightarrow", "operatorname"):
+        s = _ms_unwrap_cmd(s, cmd, lambda x: "{" + x + "}")
+    s = re.sub(r"\\binom(?![A-Za-z])", lambda m: "\\frac", s)
+    s = re.sub(r"\\sqrt\s*\[[^\]]*\]", lambda m: "\\sqrt", s)
+    s = re.sub(r"\\(?:quad|qquad)(?![A-Za-z])|\\[,;:!>]", " ", s)
+    lines = []
+    for ln in s.split("\n"):
+        ln = _ms_balance_braces(re.sub(r"[ \t]+", " ", ln).strip())
+        if ln:
+            lines.append(ln)
+    return "\n".join(lines)
+
+
+def _ms_latex_to_plain(expr: str) -> str:
+    """متن تمیز و خوانا از عبارت (برای آخرین فالبک)."""
+    s = expr or ""
+    for _ in range(50):
+        k = s.find("\\frac")
+        if k < 0:
+            break
+        j = k + 5
+        while j < len(s) and s[j] == " ":
+            j += 1
+        done = False
+        if j < len(s) and s[j] == "{":
+            e1 = _ms_brace_end(s, j)
+            if e1 > j:
+                m = e1 + 1
+                while m < len(s) and s[m] == " ":
+                    m += 1
+                if m < len(s) and s[m] == "{":
+                    e2 = _ms_brace_end(s, m)
+                    if e2 > m:
+                        s = s[:k] + "(" + s[j + 1:e1] + ")/(" + s[m + 1:e2] + ")" + s[e2 + 1:]
+                        done = True
+        if not done:
+            s = s[:k] + s[k + 5:]
+    s = _ms_unwrap_cmd(s, "sqrt", lambda x: "√(" + x + ")")
+    s = re.sub(r"\\[,;:!>]", " ", s)
+    s = re.sub(r"\\([{}%_|])", r"\1", s)
+    s = re.sub(r"\\([A-Za-z]+)", lambda m: _MS_PLAIN_MAP.get(m.group(1), m.group(1)), s)
+    for _ in range(10):
+        s2 = re.sub(r"([\^_])\{([^{}]*)\}", lambda m: m.group(1) + "(" + m.group(2) + ")", s)
+        if s2 == s:
+            break
+        s = s2
+    s = s.replace("{", "").replace("}", "").replace("\\", "")
+    return "\n".join(re.sub(r"[ \t]+", " ", ln).strip() for ln in s.split("\n") if ln.strip())
+
+
+def _ms_mathtext_to_image(expr: str, fontsize: int, color: str, dpi: int):
+    """رندر mathtext روی Figure/FigureCanvasAgg (بدون pyplot) و برگرداندن PIL RGBA."""
+    from PIL import Image
+    from matplotlib.figure import Figure
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+
+    lines = [ln for ln in (expr or "").split("\n") if ln.strip()]
+    if not lines:
+        return None
+    txt = "\n".join("$" + ln + "$" for ln in lines)
+    pad_px = 12
+    with _MS_RENDER_LOCK:
+        fig = Figure(figsize=(6, 3), dpi=dpi)
+        try:
+            canvas = FigureCanvasAgg(fig)
+            fig.patch.set_facecolor("none")
+            fig.patch.set_alpha(0.0)
+            t = fig.text(0.5, 0.5, txt, fontsize=fontsize, color=color, ha="center",
+                         va="center", multialignment="center", linespacing=1.35)
+            try:
+                t.set_math_fontfamily(_MS_MATH_FONT)
+            except Exception:
+                pass
+            renderer = canvas.get_renderer()
+            bb = t.get_window_extent(renderer=renderer)   # در صورت خطای پارس همین‌جا ValueError می‌دهد
+            w = max(int(_ms_math.ceil(bb.width)) + 2 * pad_px, 4)
+            h = max(int(_ms_math.ceil(bb.height)) + 2 * pad_px, 4)
+            if w > 20000 or h > 20000:
+                raise ValueError("formula too large")
+            fig.set_size_inches(w / float(dpi), h / float(dpi))
+            t.set_position((0.5, 0.5))
+            canvas.draw()
+            cw, ch = canvas.get_width_height()
+            img = Image.frombytes("RGBA", (int(cw), int(ch)), bytes(canvas.buffer_rgba()))
+        finally:
+            try:
+                fig.clear()
+            except Exception:
+                pass
+            del fig
+    return img
+
+
+def _ms_plain_text_image(text: str, fontsize: int, color: str, dpi: int):
+    """آخرین فالبک: رسم متن تمیز عبارت با PIL روی RGBA شفاف."""
+    from PIL import Image, ImageColor, ImageDraw, ImageFont
+
+    px = max(10, int(round(fontsize * dpi / 72.0)))
+    font = None
+    try:
+        from matplotlib import font_manager
+        with _MS_RENDER_LOCK:
+            fpath = font_manager.findfont("DejaVu Sans")
+        font = ImageFont.truetype(fpath, px)
+    except Exception:
+        font = None
+    if font is None:
+        try:
+            font = ImageFont.truetype("DejaVuSans.ttf", px)
+        except Exception:
+            font = ImageFont.load_default()
+    try:
+        fill = ImageColor.getcolor(color, "RGBA")
+    except Exception:
+        fill = (17, 24, 39, 255)
+    body = text if (text or "").strip() else " "
+    spacing = int(px * 0.25)
+    pad = 12
+    tmp = Image.new("RGBA", (8, 8), (0, 0, 0, 0))
+    d = ImageDraw.Draw(tmp)
+    try:
+        l, t, r, b = d.multiline_textbbox((0, 0), body, font=font, spacing=spacing, align="center")
+    except Exception:
+        rows = body.split("\n")
+        l, t = 0, 0
+        r = int(max(len(x) for x in rows) * px * 0.6)
+        b = int(len(rows) * px * 1.3)
+    W = max(int(r - l) + 2 * pad, 4)
+    H = max(int(b - t) + 2 * pad, 4)
+    img = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    ImageDraw.Draw(img).multiline_text((pad - l, pad - t), body, font=font, fill=fill,
+                                       spacing=spacing, align="center")
+    return img
+
+
+def _ms_finalize(img, max_width: int, pad: int = 8):
+    """برش حاشیهٔ خالی با getbbox، افزودن padding و کوچک‌کردن با حفظ نسبت."""
+    from PIL import Image
+
+    img = img.convert("RGBA")
+    bbox = img.getchannel("A").getbbox()
+    if bbox:
+        img = img.crop(bbox)
+    w, h = img.size
+    canvas = Image.new("RGBA", (w + 2 * pad, h + 2 * pad), (0, 0, 0, 0))
+    canvas.paste(img, (pad, pad))
+    img = canvas
+    if max_width and img.width > max_width:
+        ratio = max_width / float(img.width)
+        img = img.resize((int(max_width), max(1, int(round(img.height * ratio)))), Image.LANCZOS)
+    return img
+
+
+def _ms_render_latex(expr: str, fontsize: int = 28, color: str = "#111827",
+                     dpi: int = 240, max_width: int = 1260):
+    """عبارت LaTeX را به PIL.Image (RGBA، پس‌زمینهٔ شفاف) تبدیل می‌کند؛ هرگز کرش نمی‌کند."""
+    from PIL import Image
+
+    raw = expr if isinstance(expr, str) else ("" if expr is None else str(expr))
+    try:
+        clean = _ms_sanitize_latex(raw)
+    except Exception as e:
+        _ms_log.debug("sanitize failed: %s", e)
+        clean = raw.strip()
+
+    attempts = []
+    if clean:
+        attempts.append(clean)
+        try:
+            simple = _ms_simplify_latex(clean)
+            if simple and simple != clean:
+                attempts.append(simple)
+        except Exception as e:
+            _ms_log.debug("simplify failed: %s", e)
+
+    for cand in attempts:
+        try:
+            img = _ms_mathtext_to_image(cand, fontsize, color, dpi)
+            if img is not None:
+                return _ms_finalize(img, max_width)
+        except Exception as e:
+            _ms_log.debug("mathtext failed (%r): %s", cand[:80], e)
+
+    try:
+        plain = _ms_latex_to_plain(clean or raw)
+        return _ms_finalize(_ms_plain_text_image(plain, fontsize, color, dpi), max_width)
+    except Exception as e:
+        _ms_log.debug("plain fallback failed: %s", e)
+        return Image.new("RGBA", (2, 2), (0, 0, 0, 0))
+
+# ---------------------------------------------------------------------------
+# MathSheet — بخش ۲: طراحی UI برگهٔ پاسخ و تولید PDF چندصفحه‌ای (A4، ۲۰۰ DPI)
+# ---------------------------------------------------------------------------
+_MS_PW, _MS_PH = 1654, 2339
+_MS_BG = "#F8FAFC"
+_MS_INK = "#0F172A"
+_MS_MUTED = "#64748B"
+_MS_BORDER = "#E2E8F0"
+_MS_SOFT = "#F1F5F9"
+_MS_BLUE = "#2563EB"
+_MS_GREEN = "#059669"
+_MS_GREEN_DK = "#065F46"
+_MS_GREEN_BG = "#ECFDF5"
+_MS_M = 96
+_MS_CW = _MS_PW - 2 * _MS_M
+_MS_PAD = 40
+_MS_R = 28
+_MS_CIRC = 84
+_MS_HEADGAP = 22
+_MS_BGAP = 18
+_MS_CGAP = 36
+_MS_BOXPAD = 22
+_MS_FOOT_H = 130
+_MS_FONT_CACHE = {}
+_MS_RAQM = None
+_MS_FA_TBL = str.maketrans("0123456789", "۰۱۲۳۴۵۶۷۸۹")
+_MS_SUBJ_COLORS = (("فیزیک", "#7C3AED"), ("شیمی", "#EA580C"), ("زیست", "#16A34A"),
+                   ("هندسه", "#0D9488"), ("آمار", "#DB2777"), ("ریاضی", "#2563EB"))
+
+
+def _ms_fa_num(n) -> str:
+    return str(n).translate(_MS_FA_TBL)
+
+
+def _ms_font(size: int, bold: bool = False):
+    """فونت با فالبک امن: مسیر پروژه → DejaVuSans.ttf → matplotlib → پیش‌فرض PIL."""
+    from PIL import ImageFont
+    key = (int(size), bool(bold))
+    f = _MS_FONT_CACHE.get(key)
+    if f is not None:
+        return f
+    cands = []
+    reg = globals().get("_FONT_REGULAR_PATH")
+    bld = globals().get("_FONT_BOLD_PATH")
+    if bold:
+        for p in (bld, reg):
+            if isinstance(p, str) and p:
+                cands.append(p)
+        cands.append("DejaVuSans-Bold.ttf")
+    elif isinstance(reg, str) and reg:
+        cands.append(reg)
+    cands.append("DejaVuSans.ttf")
+    for c in cands:
+        try:
+            f = ImageFont.truetype(c, int(size))
+            break
+        except Exception:
+            f = None
+    if f is None:
+        try:
+            from matplotlib import font_manager
+            f = ImageFont.truetype(font_manager.findfont("DejaVu Sans:bold" if bold else "DejaVu Sans"), int(size))
+        except Exception:
+            try:
+                f = ImageFont.load_default(int(size))
+            except Exception:
+                f = ImageFont.load_default()
+    _MS_FONT_CACHE[key] = f
+    return f
+
+
+def _ms_fsize(font) -> int:
+    try:
+        return int(getattr(font, "size", 30) or 30)
+    except Exception:
+        return 30
+
+
+def _ms_has_raqm() -> bool:
+    global _MS_RAQM
+    if _MS_RAQM is None:
+        try:
+            from PIL import features
+            _MS_RAQM = bool(features.check("raqm"))
+        except Exception:
+            _MS_RAQM = False
+    return _MS_RAQM
+
+
+def _ms_prep(text: str) -> str:
+    """با raqm متن خام؛ در غیر این صورت خروجی pro_fa (شکل‌دهی + bidi)."""
+    text = text or ""
+    if _ms_has_raqm():
+        return text
+    fn = globals().get("pro_fa")
+    if callable(fn):
+        try:
+            return fn(text)
+        except Exception:
+            pass
+    return text
+
+
+def _ms_kw() -> dict:
+    return {"direction": "rtl", "language": "fa"} if _ms_has_raqm() else {}
+
+
+def _ms_tw(draw, text: str, font) -> float:
+    s = _ms_prep(text)
+    try:
+        return float(draw.textlength(s, font=font, **_ms_kw()))
+    except Exception:
+        try:
+            return float(draw.textlength(s, font=font))
+        except Exception:
+            return float(len(s) * _ms_fsize(font) * 0.55)
+
+
+def _ms_draw_line(draw, x, y, text: str, font, fill, anchor: str = "r") -> None:
+    """رسم یک خط؛ x = لبهٔ راست (r) / مرکز (m) / لبهٔ چپ (l)."""
+    w = _ms_tw(draw, text, font)
+    left = x - w if anchor == "r" else (x - w / 2.0 if anchor == "m" else x)
+    s = _ms_prep(text)
+    try:
+        draw.text((left, y), s, font=font, fill=fill, **_ms_kw())
+    except Exception:
+        try:
+            draw.text((left, y), s, font=font, fill=fill)
+        except Exception:
+            pass
+
+
+def _ms_draw_center(draw, cx, cy, text: str, font, fill) -> None:
+    s = _ms_prep(text)
+    for kw in (_ms_kw(), {}):
+        try:
+            draw.text((cx, cy), s, font=font, fill=fill, anchor="mm", **kw)
+            return
+        except Exception:
+            continue
+    try:
+        draw.text((cx - 10, cy - 12), s, font=font, fill=fill)
+    except Exception:
+        pass
+
+
+def _ms_break_word(draw, word: str, font, max_w: int) -> list:
+    parts, cur = [], ""
+    for ch in word:
+        if cur and _ms_tw(draw, cur + ch, font) > max_w:
+            parts.append(cur)
+            cur = ch
+        else:
+            cur += ch
+    if cur:
+        parts.append(cur)
+    return parts
+
+
+def _ms_wrap_rtl(draw, text: str, font, max_w: int) -> "list[str]":
+    """شکستن خطوط فارسی بر اساس عرض واقعی؛ پاراگراف‌ها با خط خالی حفظ می‌شوند."""
+    lines = []
+    paras = str(text or "").replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    for para in paras:
+        para = para.strip()
+        if not para:
+            if lines and lines[-1] != "":
+                lines.append("")
+            continue
+        cur = ""
+        for word in para.split():
+            trial = (cur + " " + word) if cur else word
+            if _ms_tw(draw, trial, font) <= max_w:
+                cur = trial
+                continue
+            if cur:
+                lines.append(cur)
+                cur = ""
+            if _ms_tw(draw, word, font) > max_w:
+                pieces = _ms_break_word(draw, word, font, max_w)
+                lines.extend(pieces[:-1])
+                cur = pieces[-1] if pieces else ""
+            else:
+                cur = word
+        if cur:
+            lines.append(cur)
+    while lines and lines[0] == "":
+        lines.pop(0)
+    while lines and lines[-1] == "":
+        lines.pop()
+    return lines
+
+
+def _ms_as_list(v) -> list:
+    if v is None:
+        return []
+    if isinstance(v, (list, tuple)):
+        return [str(x).strip() for x in v if x is not None and str(x).strip()]
+    s = str(v).strip()
+    return [s] if s else []
+
+
+def _ms_lines_h(lines, lh: int) -> int:
+    return sum(lh if ln else lh // 2 for ln in lines)
+
+
+def _ms_rrect(draw, box, r, fill=None, outline=None, width=1, corners=None) -> None:
+    try:
+        if corners is not None:
+            draw.rounded_rectangle(box, r, fill=fill, outline=outline, width=width, corners=corners)
+            return
+    except TypeError:
+        pass
+    draw.rounded_rectangle(box, r, fill=fill, outline=outline, width=width)
+
+
+def _ms_fit_img(im, max_w: int, max_h: int):
+    from PIL import Image
+    r = min(1.0, max_w / float(max(1, im.width)), max_h / float(max(1, im.height)))
+    if r < 1.0:
+        im = im.resize((max(1, int(im.width * r)), max(1, int(im.height * r))), Image.LANCZOS)
+    return im
+
+
+def _ms_stack_imgs(imgs, gap: int = 18):
+    from PIL import Image
+    if len(imgs) == 1:
+        return imgs[0]
+    w = max(i.width for i in imgs)
+    h = sum(i.height for i in imgs) + gap * (len(imgs) - 1)
+    out = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    y = 0
+    for im in imgs:
+        out.alpha_composite(im, ((w - im.width) // 2, y))
+        y += im.height + gap
+    return out
+
+
+def _ms_formula_imgs(val, em_px: int, max_w: int, max_h: int, color: str = _MS_INK) -> list:
+    out = []
+    fs = max(8, int(round(em_px * 72 / 240.0)))
+    for e in _ms_as_list(val):
+        try:
+            im = _ms_render_latex(e, fontsize=fs, color=color, dpi=240, max_width=max(200, int(max_w)))
+            out.append(_ms_fit_img(im, max(200, int(max_w)), max(60, int(max_h))))
+        except Exception as ex:
+            _ms_log.debug("formula render failed: %s", ex)
+    return out
+
+
+def _ms_block_h(b: dict) -> int:
+    t = b["t"]
+    if t == "text":
+        return _ms_lines_h(b["lines"], b["lh"])
+    if t == "img":
+        return b["img"].height + (2 * _MS_BOXPAD if b.get("box") else 0)
+    return int(b["h"])
+
+
+def _ms_card_finish(card: dict) -> dict:
+    title_h = len(card["title_lines"]) * card["title_lh"]
+    head_h = title_h if card["kind"] == "problem" else max(_MS_CIRC, title_h)
+    bl = card["blocks"]
+    card["title_h"] = title_h
+    card["head_h"] = head_h
+    card["overhead"] = 2 * _MS_PAD + head_h + (_MS_HEADGAP if bl else 0)
+    card["h"] = card["overhead"] + sum(_ms_block_h(b) for b in bl) + _MS_BGAP * max(0, len(bl) - 1)
+    return card
+
+
+def _ms_split_card(card: dict, max_h: int) -> list:
+    """کارتی که از یک صفحه بلندتر است در مرز بلوک‌ها/خطوط به چند کارت ادامه‌دار تقسیم می‌شود."""
+    if card["h"] <= max_h:
+        return [card]
+    room = max_h - card["overhead"] - 80
+    atoms = []
+    for b in card["blocks"]:
+        if b["t"] == "text" and _ms_block_h(b) > room:
+            chunk, ch = [], 0
+            for ln in b["lines"]:
+                lh = b["lh"] if ln else b["lh"] // 2
+                if chunk and ch + lh > room:
+                    atoms.append(dict(b, lines=chunk))
+                    chunk, ch = [], 0
+                chunk.append(ln)
+                ch += lh
+            if chunk:
+                atoms.append(dict(b, lines=chunk))
+        else:
+            atoms.append(b)
+
+    def mk(blocks, cont):
+        c = dict(card)
+        c["blocks"] = blocks
+        if cont:
+            c["title_lines"] = [card["title_lines"][0], "(ادامه)"]
+        return _ms_card_finish(c)
+
+    out, cur, used = [], [], 0
+    for a in atoms:
+        ah = _ms_block_h(a)
+        add = ah + (_MS_BGAP if cur else 0)
+        if cur and used + add > room:
+            out.append(mk(cur, bool(out)))
+            cur, used, add = [], 0, ah
+        cur.append(a)
+        used += add
+    if cur:
+        out.append(mk(cur, bool(out)))
+    return out
+
+
+def _ms_answer_block(img, text, fx: dict, meas, col_w: int) -> dict:
+    padx, pady = 70, 50
+    font, lh, lines = None, 0, None
+    if img is not None:
+        cw_, ch_ = img.width, img.height
+    else:
+        font = fx["ans"]
+        lh = int(_ms_fsize(font) * 1.6)
+        lines = _ms_wrap_rtl(meas, text, font, col_w - 2 * (padx + 30)) or [""]
+        cw_ = int(max([_ms_tw(meas, ln, font) for ln in lines if ln] or [200]))
+        ch_ = _ms_lines_h(lines, lh)
+    return {"t": "answer", "img": img, "lines": lines, "font": font, "lh": lh, "ch": ch_,
+            "w": int(min(col_w, max(cw_ + 2 * padx, 520))), "h": int(max(ch_ + 2 * pady, 160))}
+
+
+def _ms_draw_block(page, draw, b: dict, tl, tr, y):
+    t = b["t"]
+    if t == "text":
+        for ln in b["lines"]:
+            if not ln:
+                y += b["lh"] // 2
+                continue
+            if b.get("align") == "c":
+                _ms_draw_line(draw, (tl + tr) / 2.0, y, ln, b["font"], b["fill"], "m")
+            else:
+                _ms_draw_line(draw, tr, y, ln, b["font"], b["fill"], "r")
+            y += b["lh"]
+        return y
+    if t == "img":
+        im = b["img"]
+        h = _ms_block_h(b)
+        iy = y
+        if b.get("box"):
+            draw.rounded_rectangle((tl, y, tr, y + h), 18, fill=_MS_SOFT, outline=_MS_BORDER, width=2)
+            iy = y + _MS_BOXPAD
+        page.paste(im, (int((tl + tr - im.width) / 2), int(iy)), im)
+        return y + h
+    # answer: کادر ضخیمِ دوتایی دور جواب نهایی
+    bw, bh = b["w"], b["h"]
+    a = int((tl + tr - bw) / 2)
+    c = a + bw
+    y0, y1 = int(y), int(y) + bh
+    draw.rectangle((a, y0, c, y1), fill=_MS_GREEN_BG, outline=_MS_GREEN, width=8)
+    draw.rectangle((a + 16, y0 + 16, c - 16, y1 - 16), outline=_MS_GREEN, width=2)
+    cy0 = y0 + (bh - b["ch"]) / 2.0
+    if b["img"] is not None:
+        im = b["img"]
+        page.paste(im, (int((a + c - im.width) / 2), int(cy0)), im)
+    else:
+        yy = cy0
+        for ln in b["lines"]:
+            if not ln:
+                yy += b["lh"] // 2
+                continue
+            _ms_draw_line(draw, (a + c) / 2.0, yy, ln, b["font"], _MS_GREEN_DK, "m")
+            yy += b["lh"]
+    return y + bh
+
+
+def _ms_draw_card(page, draw, card: dict, x0: int, y0: int) -> None:
+    kind = card["kind"]
+    x1 = x0 + _MS_CW
+    y1 = y0 + card["h"]
+    PAD = _MS_PAD
+    draw.rounded_rectangle((x0 + 3, y0 + 7, x1 + 3, y1 + 7), _MS_R, fill="#E9EEF4")
+    if kind == "final":
+        draw.rounded_rectangle((x0, y0, x1, y1), _MS_R, fill="#FFFFFF", outline=_MS_GREEN, width=4)
+    else:
+        draw.rounded_rectangle((x0, y0, x1, y1), _MS_R, fill="#FFFFFF", outline=_MS_BORDER, width=2)
+    if kind == "problem":
+        _ms_rrect(draw, (x1 - 20, y0, x1, y1), _MS_R, fill=_MS_BLUE, corners=(False, True, True, False))
+        tr = title_r = x1 - 20 - PAD
+        tcolor = _MS_BLUE
+    else:
+        color = _MS_GREEN if kind == "final" else _MS_BLUE
+        cx = x1 - PAD - _MS_CIRC / 2.0
+        cy = y0 + PAD + card["head_h"] / 2.0
+        r = _MS_CIRC / 2.0
+        draw.ellipse((cx - r, cy - r, cx + r, cy + r), fill=color)
+        if kind == "final":
+            draw.line([(cx - 20, cy + 2), (cx - 6, cy + 16), (cx + 20, cy - 14)],
+                      fill="#FFFFFF", width=9, joint="curve")
+        else:
+            _ms_draw_center(draw, cx, cy, _ms_fa_num(card.get("num") or ""), _ms_font(44, True), "#FFFFFF")
+        title_r = x1 - PAD - _MS_CIRC - 24
+        tr = title_r if kind == "step" else x1 - PAD
+        tcolor = color
+    tl = x0 + PAD
+    ty = y0 + PAD + (card["head_h"] - card["title_h"]) / 2.0
+    for ln in card["title_lines"]:
+        _ms_draw_line(draw, title_r, ty, ln, card["title_font"], tcolor, "r")
+        ty += card["title_lh"]
+    y = y0 + PAD + card["head_h"] + _MS_HEADGAP
+    for i, b in enumerate(card["blocks"]):
+        if i:
+            y += _MS_BGAP
+        y = _ms_draw_block(page, draw, b, tl, tr, y)
+
+
+def _ms_build_pdf(sol: dict) -> "tuple[bytes, bytes]":
+    """برگهٔ پاسخ را به PDF چندصفحه‌ای A4 می‌سازد → (pdf_bytes, first_page_png_bytes)."""
+    import io
+    from PIL import Image, ImageDraw
+
+    sol = sol if isinstance(sol, dict) else {}
+    W, H, M, CW, PAD = _MS_PW, _MS_PH, _MS_M, _MS_CW, _MS_PAD
+    fx = {"title": _ms_font(56, True), "badge": _ms_font(30, True), "h": _ms_font(40, True),
+          "body": _ms_font(34), "small": _ms_font(28), "foot": _ms_font(24), "ans": _ms_font(46, True)}
+    meas = ImageDraw.Draw(Image.new("RGB", (8, 8)))
+    col_w = {"problem": CW - 20 - 2 * PAD, "step": CW - 2 * PAD - _MS_CIRC - 24, "final": CW - 2 * PAD}
+    head_w = {"problem": col_w["problem"], "step": col_w["step"], "final": col_w["step"]}
+
+    # ---- هدر صفحهٔ اول ----
+    title = str(sol.get("title") or "").strip() or "حل مسئله"
+    subject = str(sol.get("subject") or "").strip()
+    badge_w, badge_h = 0, 58
+    if subject:
+        badge_w = int(_ms_tw(meas, subject, fx["badge"])) + 56
+    t_lines = [x for x in _ms_wrap_rtl(meas, title, fx["title"], CW - (badge_w + 40 if subject else 0)) if x][:3] or [""]
+    t_lh = int(_ms_fsize(fx["title"]) * 1.5)
+    head_bottom = 70 + len(t_lines) * t_lh + 30
+    first_y = head_bottom + 40
+    y_max = H - _MS_FOOT_H
+    max_card_h = y_max - first_y - 10
+    img_cap = max_card_h - 2 * PAD - _MS_CIRC - 160
+
+    # ---- سازندهٔ کارت و بلوک‌ها ----
+    def tb(text, font, fill, kind, mult=1.75, align="r"):
+        lines = _ms_wrap_rtl(meas, text, font, col_w[kind])
+        if not lines:
+            return None
+        return {"t": "text", "lines": lines, "font": font, "fill": fill,
+                "lh": int(_ms_fsize(font) * mult), "align": align}
+
+    def fb(val, kind, em, box):
+        pad = 2 * (_MS_BOXPAD + 18) if box else 20
+        imgs = _ms_formula_imgs(val, em, col_w[kind] - pad, img_cap - (2 * _MS_BOXPAD if box else 0))
+        return [{"t": "img", "img": im, "box": box} for im in imgs]
+
+    def mk_card(kind, ttl, num, blocks):
+        tfont = fx["h"]
+        tls = [x for x in _ms_wrap_rtl(meas, ttl, tfont, head_w[kind]) if x][:3] or [""]
+        c = {"kind": kind, "num": num, "title_lines": tls, "title_font": tfont,
+             "title_lh": int(_ms_fsize(tfont) * 1.5), "blocks": [b for b in blocks if b]}
+        return _ms_card_finish(c)
+
+    cards = []
+    ptxt = str(sol.get("problem_text") or "").strip()
+    pbl = []
+    if ptxt:
+        pbl.append(tb(ptxt, fx["body"], _MS_INK, "problem"))
+    pbl += fb(sol.get("problem_latex"), "problem", 64, False)
+    if pbl:
+        cards.append(mk_card("problem", "صورت مسئله", None, pbl))
+
+    steps = sol.get("steps")
+    if not isinstance(steps, (list, tuple)):
+        steps = []
+    for i, stp in enumerate(steps, 1):
+        if isinstance(stp, str):
+            stp = {"text": stp}
+        elif not isinstance(stp, dict):
+            continue
+        ttl = str(stp.get("title") or stp.get("name") or "").strip() or ("مرحلهٔ " + _ms_fa_num(i))
+        desc = ""
+        for k in ("text", "explanation", "description", "desc", "body"):
+            if stp.get(k):
+                desc = str(stp[k]).strip()
+                break
+        bl = [tb(desc, fx["body"], _MS_INK, "step")] if desc else []
+        bl += fb(stp.get("latex"), "step", 60, True)
+        cards.append(mk_card("step", ttl, i, bl))
+
+    fa_text = str(sol.get("final_answer_text") or "").strip()
+    notes = str(sol.get("notes") or "").strip()
+    fbl = []
+    imgs = _ms_formula_imgs(sol.get("final_answer_latex"), 76, col_w["final"] - 2 * 96, img_cap - 200)
+    if imgs:
+        fbl.append(_ms_answer_block(_ms_stack_imgs(imgs), None, fx, meas, col_w["final"]))
+        if fa_text:
+            fbl.append(tb(fa_text, fx["small"], _MS_INK, "final", 1.7))
+    elif fa_text:
+        fbl.append(_ms_answer_block(None, fa_text, fx, meas, col_w["final"]))
+    if notes:
+        fbl.append(tb(notes, fx["small"], _MS_MUTED, "final", 1.7))
+    if [b for b in fbl if b]:
+        cards.append(mk_card("final", "جواب نهایی", None, fbl))
+
+    flat = []
+    for c in cards:
+        flat.extend(_ms_split_card(c, max_card_h))
+
+    # ---- صفحه‌بندی خودکار ----
+    pages = []
+    st = {"img": None, "d": None, "y": 0, "n": 0}
+
+    def new_page(first):
+        img = Image.new("RGB", (W, H), _MS_BG)
+        d = ImageDraw.Draw(img)
+        pages.append(img)
+        st.update(img=img, d=d, n=0, y=(first_y if first else 90))
+        if not first:
+            return
+        for x in range(W):
+            t = x / float(W - 1)
+            d.line([(x, 0), (x, 15)], fill=(int(37 + 87 * t), int(99 - 41 * t), int(235 + 2 * t)))
+        ty = 70
+        for ln in t_lines:
+            _ms_draw_line(d, W - M, ty, ln, fx["title"], _MS_INK, "r")
+            ty += t_lh
+        if subject:
+            bcol = _MS_BLUE
+            for key, col in _MS_SUBJ_COLORS:
+                if key in subject:
+                    bcol = col
+                    break
+            by = 70 + (t_lh - badge_h) // 2
+            d.rounded_rectangle((M, by, M + badge_w, by + badge_h), badge_h // 2, fill=bcol)
+            _ms_draw_center(d, M + badge_w / 2.0, by + badge_h / 2.0, subject, fx["badge"], "#FFFFFF")
+        d.line([(M, head_bottom), (W - M, head_bottom)], fill=_MS_BORDER, width=3)
+
+    new_page(True)
+    for card in flat:
+        if st["n"] and st["y"] + card["h"] > y_max:
+            new_page(False)
+        _ms_draw_card(st["img"], st["d"], card, M, int(st["y"]))
+        st["y"] += card["h"] + _MS_CGAP
+        st["n"] += 1
+
+    total = len(pages)
+    for i, pg in enumerate(pages, 1):
+        d = ImageDraw.Draw(pg)
+        d.line([(M, H - 105), (W - M, H - 105)], fill=_MS_BORDER, width=2)
+        _ms_draw_line(d, W - M, H - 82, "نخود", fx["foot"], "#94A3B8", "r")
+        _ms_draw_line(d, M, H - 82, "صفحه %s از %s" % (_ms_fa_num(i), _ms_fa_num(total)),
+                      fx["foot"], "#94A3B8", "l")
+
+    pages = [p.convert("RGB") for p in pages]
+    buf = io.BytesIO()
+    pages[0].save(buf, format="PDF", resolution=200.0, save_all=True,
+                  append_images=pages[1:], quality=95)
+    pbuf = io.BytesIO()
+    pages[0].save(pbuf, format="PNG", compress_level=6)
+    return buf.getvalue(), pbuf.getvalue()
+
+
+# ---------------------------------------------------------------------------
+# MathSheet — بخش ۳: پرامپت حل مسئله و پارسر امن JSON
+# ---------------------------------------------------------------------------
+import json
+
+_MS_SOLVER_PROMPT = r"""تو یک معلم و حل‌کنندهٔ بسیار دقیق مسائل ریاضی، فیزیک، شیمی و آمار هستی. مسئلهٔ کاربر (متنی یا از روی عکس ضمیمه) را با دقت بخوان، آن را کامل و مرحله‌به‌مرحله و بدون پرش از محاسبات حل کن، و نتیجه را فقط به‌صورت «یک شیء JSON خام» برگردان.
+
+روش حل:
+1. اگر مسئله از روی عکس است، صورت مسئله را دقیق و بدون تغییر در problem_text و problem_latex بازنویسی کن. اگر بخشی ناخوانا بود، بهترین تفسیر منطقی را حل کن و فرضت را در notes بنویس.
+2. حل را به مراحل کوچک و منطقی بشکن؛ هر مرحله یک ایدهٔ مشخص دارد و محاسبات میانی در آن دیده می‌شود. اگر مسئله چند قسمت (الف، ب، ...) دارد، هر قسمت را در مرحله‌های جدا حل کن.
+3. در فیزیک و شیمی یکاها را همراه عددها بنویس و سازگاری یکاها را بررسی کن.
+4. راستی‌آزمایی اجباری است: قبل از نوشتن final_answer_latex، جواب را با جایگذاری در معادلهٔ اصلی (یا با یک روش مستقل دیگر، بررسی یکا و مرتبهٔ بزرگی) چک کن. اگر ناسازگار بود، حل را اصلاح کن و فقط جوابِ تأییدشده را بنویس. یک مرحلهٔ آخر با عنوان «راستی‌آزمایی» اضافه کن که نشان دهد جایگذاری درست درمی‌آید.
+5. اگر چند جواب دارد (مثلاً چند ریشه)، همه را بنویس و در final_answer_latex با `,\\ ` از هم جدا کن.
+6. اگر ورودی چند مسئلهٔ مستقل دارد (حداکثر ۵ مسئله)، همه را به ترتیب حل کن: صورت‌ها را در problem_text شماره‌دار بنویس، عنوان مرحله‌های هر مسئله با «مسئلهٔ ۱ —» (و ۲ و ...) شروع شود، و جواب‌ها را در final_answer_latex به همان روش بند ۵ و به ترتیب بنویس.
+7. طول خروجی را کنترل کن: حداکثر حدود ۱۲ مرحله؛ محاسبات بدیهی را در یک مرحله ادغام کن. JSON کامل و بسته‌شده مهم‌تر از توضیح زیاد است و نباید وسط کار قطع شود.
+8. گرد کردن: در ریاضی جواب دقیق (کسر یا رادیکال) را ترجیح بده و در صورت نیاز مقدار تقریبی را هم کنارش بنویس؛ در فیزیک، شیمی و آمار عددها را (مگر صورت مسئله چیز دیگری بخواهد) تا سه رقم معنادار گرد کن و تقریب را با \\approx نشان بده.
+9. شیمی: واکنش‌ها را موازنه کن و فرمول‌ها را با \\mathrm بنویس (مثل \\mathrm{H_{2}O} و \\mathrm{CO_{2}}) و برای واکنش از \\rightarrow استفاده کن؛ مول، جرم مولی و غلظت را با یکای درست بنویس.
+10. اگر مسئله از نوع «ثابت کن» است، استدلال را مرحله‌به‌مرحله و منطقی بنویس و در final_answer_latex همان حکمِ اثبات‌شده را بگذار.
+11. اگر ورودی اصلاً مسئله نیست یا کاملاً ناخوانا است، فقط یک مرحله بنویس که مشکل را توضیح می‌دهد (و از کاربر می‌خواهد مسئله را واضح‌تر بفرستد) و final_answer_latex را «?» بگذار.
+
+قالب خروجی (دقیقاً همین کلیدها):
+{"title": "...", "subject": "ریاضی|فیزیک|شیمی|آمار", "problem_text": "...", "problem_latex": "...", "steps": [{"title": "...", "explanation": "...", "latex": ["..."]}], "final_answer_latex": "...", "final_answer_text": "...", "notes": "..."}
+
+توضیح کلیدها:
+- title: عنوان کوتاه مسئله (حداکثر حدود ۶۰ کاراکتر).
+- subject: فقط یکی از «ریاضی»، «فیزیک»، «شیمی»، «آمار».
+- problem_text: متن صورت مسئله به فارسی؛ فرمول‌ها را در problem_latex بگذار و در متن به‌جای فرمول جمله بنویس (مثلاً «معادلهٔ زیر را حل کنید»).
+- problem_latex: فرمول اصلی مسئله؛ اگر فرمولی ندارد رشتهٔ خالی.
+- steps: حداقل یک مرحله. هر مرحله: title کوتاه، explanation فارسی (یک تا سه جمله)، و latex که آرایه‌ای از رشته‌هاست.
+- final_answer_latex: جواب نهایی، فقط ریاضی (خالی نباشد).
+- final_answer_text: یک جملهٔ کوتاه فارسی دربارهٔ جواب نهایی.
+- notes: فرض‌ها، نکته‌ها یا هشدارها؛ در صورت نبود، رشتهٔ خالی.
+
+قواعد فارسی:
+- تمام توضیحات (title, problem_text, explanation, final_answer_text, notes) به فارسی روان، دقیق و خلاصه باشند. داخل متن فارسی از LaTeX استفاده نکن؛ نام متغیرها را ساده بنویس (مثل x و y).
+
+قواعد LaTeX:
+- تمام فیلدهای problem_latex، latex و final_answer_latex فقط LaTeX استاندارد سازگار با matplotlib باشند؛ مثل \\frac{a}{b}، \\sqrt{x}، \\sqrt[3]{x}، x^{2}، x_{1}، \\times، \\div، \\pm، \\cdot، \\int_{a}^{b}، \\sum_{i=1}^{n}، \\lim_{x \\to 0}، \\infty، \\pi، \\theta، \\leq، \\geq، \\neq، \\approx، \\Rightarrow.
+- هیچ حرف فارسی یا عربی داخل رشتهٔ LaTeX نباشد (حتی داخل \\text). ارقام را در LaTeX لاتین بنویس. برای یکاها از \\mathrm{...} با حروف لاتین استفاده کن (مثل \\mathrm{m/s}).
+- از `$`، `\\[ \\]`، محیط‌های align/aligned/array، \\boxed، \\displaystyle، \\dfrac، \\tfrac و ماکروهای سفارشی استفاده نکن.
+- هر عنصر آرایهٔ latex یک خط فرمول مستقل و کوتاه باشد (حدود ۷۰ کاراکتر یا کمتر)؛ زنجیرهٔ طولانی را به چند عنصر بشکن.
+
+قواعد JSON:
+- همهٔ بک‌اسلش‌ها در JSON باید دوتایی نوشته شوند؛ مثلاً "\\frac{1}{2}" و "\\sqrt{x}" و "\\times" و "\\theta". بک‌اسلش تکی (مثل \frac) JSON را خراب می‌کند.
+- خروجی فقط و فقط یک شیء JSON معتبر باشد: بدون ```، بدون هیچ متن قبل یا بعد، بدون کامنت و بدون کامای اضافه در انتها.
+"""
+
+# نام دستورات LaTeX که با b/f/n/r/t شروع می‌شوند (تشخیص \frac از \f، \times از \t و ...)
+_MS_LATEX_BFNRT = frozenset((
+    "beta bar begin bmatrix boxed binom bullet bot because big bigl bigr bigm biggl biggr "
+    "bigcup bigcap bigoplus bigotimes bigvee bigwedge bigstar bigtriangleup bowtie bf bm "
+    "backslash boldsymbol between "
+    "frac forall flat frown fbox footnotesize "
+    "neq ne nu nabla neg notin not ni nolimits newline nmid ncong nexists nleq ngeq nless "
+    "ngtr nrightarrow nleftarrow nearrow nwarrow nonumber normalsize nparallel nsubseteq "
+    "nsim napprox "
+    "rightarrow right rho rangle rceil rfloor rbrace rbrack rightleftharpoons "
+    "rightharpoonup rightharpoondown rm "
+    "times theta tau tan tanh text textbf textit textrm textsf texttt textnormal to top "
+    "triangle therefore tilde tfrac tbinom textstyle thinspace thickapprox tag "
+    "triangleleft triangleright"
+).split())
+
+
+def _ms_balanced_from(s: str, i: int) -> int:
+    """اندیس `}` متناظرِ `{` در i با درنظرگرفتن رشته‌ها؛ در نبود، -1."""
+    depth = 0
+    in_str = False
+    n = len(s)
+    j = i
+    while j < n:
+        c = s[j]
+        if in_str:
+            if c == "\\":
+                j += 2
+                continue
+            if c == '"':
+                in_str = False
+        else:
+            if c == '"':
+                in_str = True
+            elif c == "{":
+                depth += 1
+            elif c == "}":
+                depth -= 1
+                if depth == 0:
+                    return j
+        j += 1
+    return -1
+
+
+def _ms_json_candidates(raw: str):
+    """متن خام را از بلوک ```json و متن اضافه پاک می‌کند و شیءهای {...} را به ترتیب می‌دهد."""
+    s = (raw or "").strip()
+    m = re.search(r"```(?:json|JSON)?\s*(.*?)```", s, re.S)
+    if m and "{" in m.group(1):
+        s = m.group(1)
+    else:
+        s = re.sub(r"^\s*```(?:json|JSON)?", "", s)
+        s = re.sub(r"```\s*$", "", s)
+    s = s.strip()
+    tried = 0
+    i = s.find("{")
+    while i >= 0 and tried < 20:
+        tried += 1
+        e = _ms_balanced_from(s, i)
+        if e > i:
+            yield s[i:e + 1]
+            i = s.find("{", e + 1)
+        else:
+            yield s[i:]
+            i = s.find("{", i + 1)
+
+
+def _ms_fix_json_backslashes(s: str) -> str:
+    """بک‌اسلش‌های تکِ LaTeX داخل رشته‌های JSON را دوتایی می‌کند (\\frac, \\times, \\theta, ...)."""
+    out = []
+    i = 0
+    n = len(s)
+    in_str = False
+    while i < n:
+        ch = s[i]
+        if not in_str:
+            out.append(ch)
+            if ch == '"':
+                in_str = True
+            i += 1
+            continue
+        if ch == '"':
+            in_str = False
+            out.append(ch)
+            i += 1
+            continue
+        if ch != "\\":
+            out.append(ch)
+            i += 1
+            continue
+        nxt = s[i + 1] if i + 1 < n else ""
+        if nxt in ("\\", '"', "/") and nxt:
+            out.append(ch + nxt)
+            i += 2
+            continue
+        if nxt == "u" and re.match(r"[0-9a-fA-F]{4}", s[i + 2:i + 6]):
+            out.append(s[i:i + 6])
+            i += 6
+            continue
+        if nxt and nxt in "bfnrt":
+            mw = re.match(r"[A-Za-z]+", s[i + 1:])
+            word = mw.group(0) if mw else ""
+            if word in _MS_LATEX_BFNRT:
+                out.append("\\\\")
+                i += 1
+            else:
+                out.append(ch + nxt)
+                i += 2
+            continue
+        out.append("\\\\")
+        i += 1
+    return "".join(out)
+
+
+def _ms_json_suspicious(o, latexish: bool = False) -> bool:
+    """کاراکتر کنترلی ناشی از \\f \\t \\b \\r (و \\n در فیلدهای latex) یعنی بک‌اسلش تک بوده."""
+    if isinstance(o, dict):
+        return any(_ms_json_suspicious(v, str(k).lower().endswith("latex")) for k, v in o.items())
+    if isinstance(o, list):
+        return any(_ms_json_suspicious(v, latexish) for v in o)
+    if isinstance(o, str):
+        bad = "\x08\x0c\r\t" + ("\n" if latexish else "")
+        return any(c in o for c in bad)
+    return False
+
+
+def _ms_loads(txt: str):
+    try:
+        return json.loads(txt, strict=False)
+    except Exception:
+        return None
+
+
+def _ms_parse_candidate(txt: str):
+    d = _ms_loads(txt)
+    if isinstance(d, dict) and not _ms_json_suspicious(d):
+        return d
+    fixed = _ms_fix_json_backslashes(txt)
+    d2 = _ms_loads(fixed)
+    if d2 is None:
+        d2 = _ms_loads(re.sub(r",\s*([}\]])", r"\1", fixed))
+    if isinstance(d2, dict):
+        return d2
+    return d if isinstance(d, dict) else None
+
+
+def _ms_norm_str(v) -> str:
+    if v is None:
+        return ""
+    if isinstance(v, (list, tuple)):
+        return "\n".join(_ms_norm_str(x) for x in v if x is not None).strip()
+    return str(v).strip()
+
+
+def _ms_norm_latex_list(v) -> list:
+    out = []
+    if v is None:
+        return out
+    if isinstance(v, (list, tuple)):
+        for x in v:
+            out.extend(_ms_norm_latex_list(x))
+        return out
+    if isinstance(v, dict):
+        return out
+    s = str(v).strip()
+    return [s] if s else []
+
+
+def _ms_latex_field(v):
+    items = _ms_norm_latex_list(v)
+    if not items:
+        return ""
+    return items[0] if len(items) == 1 else items
+
+
+def _ms_norm_subject(s: str) -> str:
+    t = (s or "").lower()
+    for fa, keys in (("فیزیک", ("فیزیک", "physic")),
+                     ("شیمی", ("شیمی", "chem")),
+                     ("آمار", ("آمار", "احتمال", "stat", "probab")),
+                     ("ریاضی", ("ریاضی", "math", "جبر", "هندسه", "حساب", "calcul", "algebra", "geometry"))):
+        if any(k in t for k in keys):
+            return fa
+    return s or "ریاضی"
+
+
+def _ms_normalize_sol(d) -> "dict | None":
+    if not isinstance(d, dict):
+        return None
+    if "steps" not in d and "final_answer_latex" not in d and "problem_text" not in d:
+        for v in d.values():
+            if isinstance(v, dict) and ("steps" in v or "final_answer_latex" in v):
+                d = v
+                break
+    raw_steps = d.get("steps")
+    if isinstance(raw_steps, dict):
+        raw_steps = [raw_steps]
+    elif isinstance(raw_steps, str):
+        raw_steps = [raw_steps]
+    elif not isinstance(raw_steps, (list, tuple)):
+        raw_steps = []
+    steps = []
+    for st in raw_steps:
+        if isinstance(st, str):
+            st = {"explanation": st}
+        elif not isinstance(st, dict):
+            continue
+        expl = ""
+        for k in ("explanation", "text", "description", "desc", "body"):
+            expl = _ms_norm_str(st.get(k))
+            if expl:
+                break
+        lat = st.get("latex")
+        if lat in (None, "", []):
+            lat = st.get("formulas") or st.get("formula")
+        item = {"title": _ms_norm_str(st.get("title") or st.get("name")),
+                "explanation": expl,
+                "latex": _ms_norm_latex_list(lat)}
+        if item["title"] or item["explanation"] or item["latex"]:
+            steps.append(item)
+    out = {
+        "title": _ms_norm_str(d.get("title")),
+        "subject": _ms_norm_subject(_ms_norm_str(d.get("subject"))),
+        "problem_text": _ms_norm_str(d.get("problem_text")),
+        "problem_latex": _ms_latex_field(d.get("problem_latex")),
+        "steps": steps,
+        "final_answer_latex": _ms_latex_field(d.get("final_answer_latex")),
+        "final_answer_text": _ms_norm_str(d.get("final_answer_text")),
+        "notes": _ms_norm_str(d.get("notes")),
+    }
+    if not out["title"]:
+        out["title"] = (out["problem_text"][:60].strip() or "حل مسئله")
+    if not steps and not out["final_answer_latex"]:
+        return None
+    return out
+
+
+def _ms_parse_json(raw: str) -> "dict | None":
+    """خروجی خام مدل را به دیکشنری نرمال‌شدهٔ حل مسئله تبدیل می‌کند؛ در شکست None."""
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        for cand in _ms_json_candidates(raw):
+            sol = _ms_normalize_sol(_ms_parse_candidate(cand))
+            if sol is not None:
+                return sol
+    except Exception as e:
+        _ms_log.debug("parse_json failed: %s", e)
+    return None
+
+
+# ---------------------------------------------------------------------------
+# MathSheet — بخش ۴: حل با بینایی (جمینی) و ابزار ایجنت «برگهٔ حل مسئله»
+# ---------------------------------------------------------------------------
+import time as _ms_time
+
+_MS_COOLDOWN = {}
+_MS_DEAD = set()
+
+
+def _ms_resp_text(res) -> str:
+    """متن پاسخ را از شکل‌های رایج خروجی (str / tuple / dict) بیرون می‌کشد."""
+    if res is None:
+        return ""
+    if isinstance(res, str):
+        return res.strip()
+    if isinstance(res, (tuple, list)):
+        for v in res:
+            t = _ms_resp_text(v)
+            if t:
+                return t
+        return ""
+    if isinstance(res, dict):
+        for k in ("text", "content", "answer", "output"):
+            v = res.get(k)
+            if isinstance(v, str) and v.strip():
+                return v.strip()
+        try:
+            v = res["choices"][0]["message"]["content"]
+            if isinstance(v, str) and v.strip():
+                return v.strip()
+        except Exception:
+            pass
+        try:
+            v = "".join(p.get("text", "") for p in res["candidates"][0]["content"]["parts"])
+            if v.strip():
+                return v.strip()
+        except Exception:
+            pass
+    return ""
+
+
+def _ms_res_status(res) -> int:
+    if isinstance(res, (tuple, list)) and res and isinstance(res[0], int) and not isinstance(res[0], bool):
+        return res[0]
+    if isinstance(res, dict):
+        for k in ("status", "status_code"):
+            v = res.get(k)
+            if isinstance(v, int) and not isinstance(v, bool):
+                return v
+    return 0
+
+
+def _ms_err_code(e) -> int:
+    for obj in (e, getattr(e, "response", None)):
+        if obj is None:
+            continue
+        for attr in ("status_code", "status", "code"):
+            v = getattr(obj, attr, None)
+            if isinstance(v, int) and not isinstance(v, bool) and 100 <= v < 600:
+                return v
+    m = re.search(r"\b([45]\d\d)\b", str(e))
+    return int(m.group(1)) if m else 0
+
+
+def _ms_is_timeout(e) -> bool:
+    return "timeout" in type(e).__name__.lower() or "timed out" in str(e).lower() or "timeout" in str(e).lower()
+
+
+def _ms_classify(code: int, msg: str, timeout: bool) -> str:
+    msg = msg or ""
+    if timeout or 500 <= code < 600:
+        return "model"
+    if code == 429:
+        return "rate"
+    if code in (401, 403) or "API_KEY_INVALID" in msg or "API key not valid" in msg:
+        return "dead"
+    return "other"
+
+
+def _ms_cd_active(model) -> bool:
+    now = _ms_time.time()
+    if _MS_COOLDOWN.get(model, 0) > now:
+        return True
+    try:
+        for k in (model, ("gemini", model)):
+            v = _AI_MODEL_COOLDOWN.get(k)
+            if v and float(v) > now:
+                return True
+    except Exception:
+        pass
+    return False
+
+
+def _ms_cd_set(model, secs: int) -> None:
+    until = _ms_time.time() + secs
+    _MS_COOLDOWN[model] = until
+    try:  # فقط اگر ساختار دیکشنری مشترک مثل خودم (کلید str → زمان عددی) باشد
+        k0 = next(iter(_AI_MODEL_COOLDOWN), None)
+        if k0 is not None and isinstance(k0, str) and isinstance(_AI_MODEL_COOLDOWN[k0], (int, float)):
+            _AI_MODEL_COOLDOWN[model] = until
+    except Exception:
+        pass
+
+
+def _ms_key_dead(key) -> bool:
+    if key in _MS_DEAD:
+        return True
+    try:
+        return key in _AI_DEAD_KEYS
+    except Exception:
+        return False
+
+
+def _ms_mark_dead(key) -> None:
+    _MS_DEAD.add(key)
+    try:
+        if isinstance(_AI_DEAD_KEYS, set):
+            _AI_DEAD_KEYS.add(key)
+    except Exception:
+        pass
+
+
+def _ms_slot() -> int:
+    try:
+        s = _next_ai_slot("gemini")
+        if isinstance(s, (tuple, list)):
+            s = next((x for x in s if isinstance(x, int)), 0)
+        return int(s or 0)
+    except Exception:
+        return 0
+
+
+def _ms_img_part(x):
+    """هر شکل رایج تصویر (bytes / base64 / data-URL / PIL / dict) → بخش image_url."""
+    import base64
+    import io
+    mime = "image/jpeg"
+    if isinstance(x, (tuple, list)):
+        x = next((v for v in x if isinstance(v, (bytes, bytearray, str)) or hasattr(v, "save")), None)
+    if isinstance(x, dict):
+        found = None
+        for k in ("url", "data_url", "bytes", "data", "b64", "base64", "image", "content"):
+            if x.get(k):
+                found = x[k]
+                break
+        x = found
+    if x is None:
+        return None
+    if hasattr(x, "save") and hasattr(x, "convert"):
+        buf = io.BytesIO()
+        x.convert("RGB").save(buf, "JPEG", quality=90)
+        x = buf.getvalue()
+    if isinstance(x, (bytes, bytearray)):
+        b = bytes(x)
+        if b[:8] == b"\x89PNG\r\n\x1a\n":
+            mime = "image/png"
+        elif b[:4] == b"RIFF" and b[8:12] == b"WEBP":
+            mime = "image/webp"
+        b64 = base64.b64encode(b).decode()
+    elif isinstance(x, str):
+        s = x.strip()
+        if s.startswith(("data:", "http")):
+            return {"type": "image_url", "image_url": {"url": s}}
+        b64 = s
+    else:
+        return None
+    return {"type": "image_url", "image_url": {"url": "data:%s;base64,%s" % (mime, b64)}}
+
+
+def _ms_vision_solve(user_txt: str, imgs: list) -> str:
+    """حل مسئله از روی عکس با مدل‌های بینایی جمینی؛ متن خام JSON را برمی‌گرداند ('' در شکست)."""
+    try:
+        keys = [k for k in (_ai_keys_of("gemini") or []) if k]
+        models = list(_img_models()[:3])
+        if not keys or not models:
+            return ""
+        parts = [{"type": "text", "text": (user_txt or "").strip() or "مسئلهٔ داخل عکس را حل کن."}]
+        for im in list(imgs or [])[:4]:
+            p = _ms_img_part(im)
+            if p:
+                parts.append(p)
+        if len(parts) < 2:
+            return ""
+        messages = [{"role": "system", "content": _MS_SOLVER_PROMPT},
+                    {"role": "user", "content": parts}]
+        slot = _ms_slot()
+        for model in models:
+            if _ms_cd_active(model):
+                continue
+            rate_hits = 0
+            for off in range(len(keys)):
+                key = keys[(slot + off) % len(keys)]
+                if _ms_key_dead(key):
+                    continue
+                act = "other"
+                try:
+                    res = _ai_http_post("gemini", key, model, messages, 4000, 0.1, 35,
+                                        vision=True, img_think="medium")
+                    code = _ms_res_status(res)
+                    text = _ms_resp_text(res)
+                    if code >= 400:
+                        act = _ms_classify(code, text, False)
+                    elif text:
+                        return text
+                except Exception as e:
+                    act = _ms_classify(_ms_err_code(e), str(e), _ms_is_timeout(e))
+                    _ms_log.debug("vision %s failed: %s", model, e)
+                if act == "model":
+                    _ms_cd_set(model, 60)
+                    break
+                if act == "rate":
+                    rate_hits += 1
+                elif act == "dead":
+                    _ms_mark_dead(key)
+            else:
+                if rate_hits >= len(keys):
+                    _ms_cd_set(model, 45)
+    except Exception as e:
+        _ms_log.debug("vision_solve failed: %s", e)
+    return ""
+
+
+def _ms_mem_add(chat_id, text: str) -> None:
+    """ثبت کوتاه در حافظهٔ گروه؛ آرگومان‌های group_mem_add بر اساس نام پارامترها بسته می‌شوند."""
+    fn = globals().get("group_mem_add")
+    if not callable(fn):
+        return
+    try:
+        import inspect
+        kw = {}
+        for name, p in inspect.signature(fn).parameters.items():
+            if p.kind in (p.VAR_POSITIONAL, p.VAR_KEYWORD):
+                continue
+            ln = name.lower()
+            if ln in ("chat_id", "cid", "chat", "gid", "group_id"):
+                kw[name] = chat_id
+            elif ln in ("text", "content", "msg", "message", "line", "entry", "note", "summary"):
+                kw[name] = text
+            elif ln in ("role", "who", "sender", "kind", "speaker"):
+                kw[name] = "assistant"
+            elif p.default is p.empty:
+                return
+        fn(**kw)
+    except Exception as e:
+        _ms_log.debug("group_mem_add failed: %s", e)
+
+
+@_long_job_tool("solve_math_sheet")
+def _agent_t_solve_math_sheet(st: "_AgentState", args: dict) -> str:
+    """ابزار ایجنت: حل مسئله (متن/عکس) و ارسال برگهٔ پاسخ به‌صورت PDF یا تصویر."""
+    if not _MS_ON:
+        return "ERROR: math sheet is disabled."
+    try:
+        import io
+        args = args if isinstance(args, dict) else {}
+        problem = str(args.get("problem") or "").strip()
+        fmt = str(args.get("format") or "pdf").strip().lower()
+        chat_id = st.msg.chat.id
+        msg_id = st.msg.message_id
+        try:
+            _wait_set(chat_id, st.wait_msg, "🧮 در حال حل مسئله و آماده‌سازی برگهٔ پاسخ...")
+        except Exception:
+            pass
+
+        # متن مسئله: problem + سؤال کاربر + متن پیام ریپلای‌شده
+        rm = getattr(st, "reply_msg", None)
+        rtxt = ((getattr(rm, "text", None) or getattr(rm, "caption", None) or "") if rm else "").strip()
+        chunks = []
+        for c in (problem, str(getattr(st, "question", "") or "").strip(), rtxt):
+            if not c or any(c in x for x in chunks):
+                continue
+            chunks = [x for x in chunks if x not in c]
+            chunks.append(c)
+        body = "\n\n".join(chunks)
+
+        imgs = []
+        if getattr(st, "has_img", False):
+            try:
+                imgs = list(_agent_images(st) or [])
+            except Exception as e:
+                _ms_log.debug("agent_images failed: %s", e)
+        use_vision = bool(imgs)
+        if not use_vision and not body:
+            return "ERROR: no problem text or image was provided."
+        if use_vision:
+            prompt_txt = "مسئلهٔ موجود در عکس را حل کن." + ("\nتوضیح کاربر:\n" + body if body else "")
+        else:
+            prompt_txt = "مسئلهٔ زیر را حل کن:\n" + body
+
+        def run(extra: str = "") -> str:
+            pt = prompt_txt + extra
+            try:
+                if use_vision:
+                    return _ms_vision_solve(pt, imgs)
+                return _ms_resp_text(ask_ai_raw(
+                    [{"role": "system", "content": _MS_SOLVER_PROMPT},
+                     {"role": "user", "content": pt}],
+                    max_tokens=6000, temperature=0.1))
+            except Exception as e:
+                _ms_log.debug("solve run failed: %s", e)
+                return ""
+
+        sol = _ms_parse_json(run())
+        if sol is None:
+            sol = _ms_parse_json(run(
+                "\n\nتوجه: پاسخ قبلی JSON معتبر نبود. این‌بار فقط یک شیء JSON خام با بک‌اسلش‌های دوتایی در LaTeX برگردان؛ حل را فشرده‌تر بنویس (حداکثر ۸ مرحله) تا JSON کامل بسته شود."))
+        if sol is None:
+            return "ERROR: could not solve or parse the math problem."
+
+        try:
+            pdf_bytes, png_bytes = _ms_build_pdf(sol)
+        except Exception as e:
+            _ms_log.debug("build_pdf failed: %s", e)
+            return "ERROR: could not build the math sheet file."
+
+        title = re.sub(r"[<>&]", " ", str(sol.get("title") or "")).strip()[:200] or "حل مسئله"
+        fa = re.sub(r"[<>&]", " ", str(sol.get("final_answer_text") or "")).strip()[:300]
+        cap = "🧮 " + title + ("\n✅ " + fa if fa else "") + "\n📄 برگهٔ حل مسئله آماده‌ست."
+        try:
+            if fmt in ("image", "img", "png", "photo", "picture"):
+                bio = io.BytesIO(png_bytes)
+                bio.name = "math-solution.png"
+                bot.send_photo(chat_id, bio, caption=cap, reply_to_message_id=msg_id)
+            else:
+                ok = _mkf_send(chat_id, msg_id, pdf_bytes,
+                               _mkf_safe_name(sol.get("title") or "math-solution", "pdf"), cap)
+                if ok is False:
+                    return "ERROR: failed to send the math sheet."
+        except Exception as e:
+            _ms_log.debug("send failed: %s", e)
+            return "ERROR: failed to send the math sheet."
+
+        try:
+            _agent_drop_wait(st)
+        except Exception:
+            pass
+        st.done, st.handled = True, True
+        _ms_mem_add(chat_id, "برگهٔ حل مسئله «%s» ارسال شد." % title)
+        return "done"
+    except Exception as e:
+        _ms_log.debug("solve_math_sheet failed: %s", e)
+        return "ERROR: math sheet failed (%s)." % type(e).__name__
+
+# ==== MATHSHEET-END ====
+
+
 @_long_job_tool("pptx_to_pdf")
 def _agent_t_pptx_to_pdf(st: "_AgentState", args: dict) -> str:
     if not _P2P_ON:
@@ -60394,6 +62274,7 @@ def _gif_upsert(channel_id: int, message_id: int, info, caption: str, replace: b
             "INSERT INTO gif_library (channel_id, message_id, file_id, file_unique_id, kind, thumb_id, caption, tags) "
             "VALUES (%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT (file_unique_id) DO NOTHING",
             (channel_id, message_id, fid, uid, kind, thumb, caption, tags))
+    _GIF_TAG_WAKE.set()
     return True
 
 
@@ -61062,10 +62943,29 @@ def _gif_clean_free(v, limit: int) -> str:
     return t[:limit]
 
 
+_GIF_TAG_ERR = {"transient": False, "msg": "", "t": 0.0, "logged": 0.0}
+_GIF_TAG_WAKE = threading.Event()      # بیدار کردنِ کارگرِ برچسب‌گذاری (بعد از اسکن / گیف تازه)
+
+
+def _gif_set_err(transient: bool, msg: str) -> None:
+    """آخرین دلیل شکستِ برچسب‌گذاری. transient=True یعنی مشکلِ موقتِ API/کلید/محدودیت؛ نباید از سهمیهٔ سه‌بارِ خودِ گیف کم شود."""
+    _GIF_TAG_ERR.update(transient=bool(transient), msg=str(msg or "")[:300], t=time.time())
+    if time.time() - _GIF_TAG_ERR["logged"] > 120:
+        _GIF_TAG_ERR["logged"] = time.time()
+        logger.warning(f"[GIF] برچسب‌گذاری ناموفق ({'موقت' if transient else 'محتوا'}): {_GIF_TAG_ERR['msg']}")
+
+
+def _gif_tag_sleep(sec: float) -> None:
+    """خواب با امکان بیدارشدن زودهنگام (بعد از اسکن یا رسیدن گیف تازه)."""
+    _GIF_TAG_WAKE.wait(sec)
+    _GIF_TAG_WAKE.clear()
+
+
 def _gif_vision_tags(imgs_b64):
     """imgs_b64: یک رشته یا فهرستی از base64 (حداکثر 4).
     خروجی: (tokens, text, meaning, display) | None (= ناموفق، بعداً دوباره)."""
     if not _ai_keys_of("gemini"):
+        _gif_set_err(True, "کلید جمینی تنظیم نیست")
         return None
     if isinstance(imgs_b64, str):
         imgs_b64 = [imgs_b64]
@@ -61075,6 +62975,7 @@ def _gif_vision_tags(imgs_b64):
     messages = [{"role": "system", "content": _GIF_VISION_SYS},
                 {"role": "user", "content": "Index this GIF.", "images": imgs}]
     deadline = time.time() + 80
+    last_err, bad_json = "", False
     for _ in range(len(_ai_keys_of("gemini"))):
         slot = _next_ai_slot("gemini")
         if not slot or _AI_DEAD_KEYS.get(slot[1], 0) > time.time():
@@ -61083,6 +62984,7 @@ def _gif_vision_tags(imgs_b64):
         for model in _img_models()[:2]:
             remaining = deadline - time.time()
             if remaining < 3:
+                _gif_set_err(not bad_json, last_err or "مهلت تمام شد")
                 return None
             cd = max(_AI_MODEL_COOLDOWN.get(("gemini", model), 0), _AI_MODEL_COOLDOWN.get(("gemini", model, key), 0))
             if cd > time.time():
@@ -61092,8 +62994,10 @@ def _gif_vision_tags(imgs_b64):
                 r = _ai_http_post("gemini", key, model, messages, 3500, 0.2, min(remaining, 60), vision=True, img_think="medium")
             except Exception as e:
                 logger.debug(f"[GIF] vision call failed: {_err_cause(e)}")
+                last_err = f"{model}: {_err_cause(e)}"
                 continue
             if r.status_code != 200:
+                last_err = f"{model}: HTTP {r.status_code} {(getattr(r, 'text', '') or '')[:120]}"
                 continue
             try:
                 txt = (((r.json().get("choices") or [{}])[0].get("message") or {}).get("content") or "")
@@ -61102,6 +63006,7 @@ def _gif_vision_tags(imgs_b64):
             except Exception:
                 d = None
             if not isinstance(d, dict):
+                bad_json, last_err = True, f"{model}: پاسخ مدل JSON معتبر نبود (احتمالاً بریده شد)"
                 continue
             gtext = _gif_clean_free(d.get("text"), 400)
             meaning = _gif_clean_free(d.get("meaning"), 420)
@@ -61114,7 +63019,9 @@ def _gif_vision_tags(imgs_b64):
             disp = _gif_clean_display(tags)
             if not words:
                 return ("", "", "", "")
+            _GIF_TAG_ERR.update(transient=False, msg="")
             return (" ".join(words)[:1800], gtext, meaning, "، ".join(disp))
+    _gif_set_err(not bad_json, last_err or "همهٔ کلیدها/مدل‌ها در دسترس نبودند (محدودیت یا کول‌داون)")
     return None
 
 
@@ -61257,7 +63164,7 @@ def _gif_tag_one(rebuild: bool = False) -> str:
             c.execute(f"SELECT {cols} FROM gif_library WHERE rb=TRUE AND rb_tries<3 ORDER BY id ASC LIMIT 1")
         else:
             c.execute(f"SELECT {cols} FROM gif_library WHERE ai_done=FALSE AND ai_tries<3 "
-                      "ORDER BY (length(tags)+length(reply_tags)) ASC, id ASC LIMIT 1")
+                      "ORDER BY ai_tries ASC, (length(tags)+length(reply_tags)) ASC, id ASC LIMIT 1")
         row = c.fetchone()
         if not row and rebuild:
             c.execute("UPDATE gif_library SET rb=FALSE WHERE rb=TRUE")     # بقیه سه بار شکست خورده‌اند
@@ -61283,6 +63190,11 @@ def _gif_tag_one(rebuild: bool = False) -> str:
         res = _gif_vision_tags(imgs)
     elif not thumb and not rebuild:
         res = ("", "", "", "")        # بدون تامبنیل کاری نمی‌شود کرد؛ فقط علامت‌گذاری
+    if res is None and imgs and _GIF_TAG_ERR.get("transient"):
+        # مشکلِ موقتِ API (کلید/کول‌داون/429/خطای سرور): تقصیر گیف نیست؛ از سهمیهٔ سه‌بارش کم نمی‌کنیم و بعداً دوباره می‌آییم
+        if rebuild:
+            _GIF_RB["err"] = _GIF_TAG_ERR.get("msg", "")
+        return "wait"
     if res is None or (rebuild and not res[0]):
         with db_cursor() as c:
             c.execute(f"UPDATE gif_library SET {tries_col}={tries_col}+1 WHERE id=%s", (gid,))
@@ -61363,10 +63275,13 @@ def _gif_tag_worker() -> None:
                     except Exception:
                         pass
                     continue
-                time.sleep(max(gap, 4.0) if r == "ok" else 15)
+                time.sleep(max(gap, 4.0) if r == "ok" else (90 if r == "wait" else 15))
                 continue
             r = _gif_tag_one()
-            time.sleep(max(gap, 4.0) if r == "ok" else (60 if r == "idle" else 15))
+            if r == "idle":
+                _gif_tag_sleep(60)
+            else:
+                time.sleep(max(gap, 4.0) if r == "ok" else (90 if r == "wait" else 15))
         except Exception as e:
             logger.debug(f"[GIF] tag worker: {_err_cause(e)}")
             time.sleep(30)
@@ -61500,6 +63415,7 @@ def _gif_scan_job(channel_id: int, last_id: int) -> None:
     finally:
         s["running"] = False
         _gif_invalidate()
+        _GIF_TAG_WAKE.set()
         try:
             extra = f"\n📊 {ok_n} پست خوانده شد" + (f"، {hard} پست با خطا رد شد (دفعهٔ بعد دوباره امتحان می‌شود)" if hard else "")
             if hard and last_err:
@@ -61510,6 +63426,8 @@ def _gif_scan_job(channel_id: int, last_id: int) -> None:
                 extra += f"\n🏷 {requeued} گیفِ بی‌برچسب هم «جدید» حساب شد و تو صف برچسب‌گذاری رفت"
             if s["found"] and not (_GIF_ON and _GIF_AI_TAG and get_setting("gif_ai_tag", "1") != "0" and _ai_keys_of("gemini")):
                 extra += "\n⚠️ برچسب هوشمند خاموشه یا کلید جمینی نیست؛ تا درست نشه برچسب‌گذاری انجام نمی‌شه."
+            if _GIF_TAG_ERR.get("msg"):
+                extra += "\n⚠️ آخرین خطای برچسب‌گذاری: <code>" + html.escape(_GIF_TAG_ERR["msg"][:200]) + "</code>"
             bot.send_message(ADMIN_ID, f"🎞 اسکن کانال تمام شد: <b>{s['found']}</b> گیف جدید پیدا شد. {html.escape(s['msg'])}{extra}",
                              parse_mode="HTML")
         except Exception:
@@ -61518,13 +63436,15 @@ def _gif_scan_job(channel_id: int, last_id: int) -> None:
 
 # ---------------------------------------------------------------- پنل ادمین
 def _gif_admin_stats() -> dict:
-    out = {"total": 0, "pending": 0, "per": {}, "rb": 0}
+    out = {"total": 0, "pending": 0, "per": {}, "rb": 0, "stuck": 0}
     try:
         with db_cursor() as c:
             c.execute("SELECT count(*) AS n, count(*) FILTER (WHERE ai_done=FALSE AND ai_tries<3) AS p, "
-                      "count(*) FILTER (WHERE rb=TRUE AND rb_tries<3) AS r FROM gif_library")
+                      "count(*) FILTER (WHERE rb=TRUE AND rb_tries<3) AS r, "
+                      "count(*) FILTER (WHERE ai_done=FALSE AND ai_tries>=3) AS st FROM gif_library")
             r = c.fetchone()
             out["total"], out["pending"], out["rb"] = int(r["n"]), int(r["p"]), int(r["r"])
+            out["stuck"] = int(r["st"])
             c.execute("SELECT channel_id, count(*) AS n FROM gif_library GROUP BY channel_id")
             out["per"] = {int(x["channel_id"]): int(x["n"]) for x in (c.fetchall() or [])}
     except Exception as e:
@@ -61542,6 +63462,10 @@ def admin_gif_text() -> str:
              + ("" if _GIF_ON else " (با .env خاموش شده: GIF_REPLY=0)"),
              f"گیف‌های کتابخانه: <b>{stt['total']}</b> | منتظر برچسب هوشمند: <b>{stt['pending']}</b>",
              f"برچسب‌گذاری هوشمند: <b>{'🟢 روشن' if ai else '🔴 خاموش'}</b>", ""]
+    if stt["stuck"]:
+        lines.insert(-1, f"⚠️ {stt['stuck']} گیف بعد از سه بار تلاشِ ناموفق کنار گذاشته شده (با «اسکن» دوباره وارد صف می‌شوند)")
+    if (stt["pending"] or stt["stuck"]) and _GIF_TAG_ERR.get("msg"):
+        lines.insert(-1, "آخرین خطای برچسب‌گذاری: <code>" + html.escape(_GIF_TAG_ERR["msg"][:200]) + "</code>")
     if chs:
         lines.append("کانال/گروه‌های کتابخانه:")
         for i, ch in enumerate(chs, 1):
@@ -62937,6 +64861,15 @@ def _agent_tool_table(st=None) -> dict:
             'Convert a POWERPOINT file (ppt, pptx, pps, odp) to a real PDF with all slides, layout and pictures, and SEND the PDF. '
             'The file is the one attached to the user message or the one the user replied to. Use it for "پاورپوینت رو pdf کن", '
             '"این pptx رو تبدیل کن به پی دی اف", "ppt to pdf". Do NOT use make_file for this: make_file would only write the text.')
+    if _MS_ON:
+        t["solve_math_sheet"] = (_agent_t_solve_math_sheet, True,
+            '{"problem": "<the math/physics/chemistry problem text, optional when attached as a photo>", "format": "pdf|image"}  '
+            'Solve a math, physics, chemistry or statistics problem step by step and SEND a neatly typeset worksheet file (PDF by default, or image if asked) '
+            'with properly rendered fractions, square roots, powers, equations and a boxed final answer. '
+            'Works on BOTH text problems and attached/replied-to photos of problems. '
+            'Use whenever the user asks to solve a problem in a file / PDF / neat worksheet / with proper fractions and radicals '
+            '(«توی فایل حل کن», «برگه حل بده», «با کسر و رادیکال فایلش کن», «حل کن pdf بده»). '
+            'It sends the file itself and ends the job.')
     if PRO_ENABLED:
         t["fix_code"] = (_agent_t_fix_code, True,
             '{"instruction": "<optional extra instructions from the user>"}  '
@@ -63247,6 +65180,8 @@ _CAP_GROUPS = (
     (("make_file", "read_file", "pptx_to_pdf"),
      "ساخت فایل (pdf، docx، xlsx، txt، کد و ...)، خواندن فایل پیوست و تبدیل پاورپوینت به pdf",
      "make files (pdf, docx, xlsx, txt, code ...), read attached documents, convert PowerPoint to PDF"),
+    (("solve_math_sheet",), "حل مسئلهٔ ریاضی/فیزیک/شیمی به‌صورت برگهٔ PDF مرتب با کسر، رادیکال و کادر جواب نهایی",
+     "solve a math / physics / chemistry problem as a neatly typeset PDF worksheet with fractions, radicals and a boxed final answer"),
     (("find_place",), "پیدا کردن مکان و فرستادن نقشه", "find a place and send the map pin"),
     (("transcribe_replied",), "تبدیل ویس و ویدیوپیام به متن", "turn voice / video notes into text"),
     (("identify_song", "hear_song", "get_lyrics", "send_song"),
@@ -63662,22 +65597,23 @@ except Exception:
 _AGENT_ALL_TOOLS = frozenset((
     "read_link", "web_search", "find_pictures", "make_image", "edit_image", "look_at_image", "make_file", "read_file",
     "find_place", "transcribe_replied", "identify_song", "hear_song", "get_lyrics", "pptx_to_pdf", "fix_code",
-    "code_workspace", "run_code", "edit_code", "analyze_data", "audit_code", "send_song", "answer", "finish", "sports",
+    "code_workspace", "run_code", "edit_code", "analyze_data", "audit_code", "send_song", "answer", "finish", "sports", "solve_math_sheet",
     "mention_user", "react", "send_gif", "group_admin", "edit_message",
 ))
 # ابزارهایی که خودشان چیزی به گروه می‌فرستند (برای فهرستِ «تحویل‌شده‌ها»)
 _AGENT_SEND_TOOLS = frozenset((
     "find_pictures", "make_image", "edit_image", "make_file", "find_place", "identify_song", "hear_song", "get_lyrics",
     "pptx_to_pdf", "fix_code", "analyze_data", "audit_code", "send_song", "mention_user", "react", "send_gif",
-    "group_admin", "edit_message",
+    "group_admin", "edit_message", "solve_math_sheet",
 ))
 _AGENT_SEND_SOFT = ("react", "group_admin", "edit_message", "mention_user", "analyze_data", "audit_code", "fix_code")   # حتی بدون پایان‌دادنِ کار «فرستاده» حساب می‌شوند
 _AGENT_TOOL_CAP = {                       # سقفِ دفعاتِ صدا زدنِ هر ابزار در یک درخواست (اضافه‌اش تذکر می‌گیرد)
     "web_search": 3, "look_at_image": 2, "read_file": 1, "transcribe_replied": 1, "hear_song": 1, "identify_song": 2,
     "get_lyrics": 1, "pptx_to_pdf": 1, "fix_code": 1, "send_gif": 1, "react": 2, "sports": 2, "find_place": 2,
-    "make_file": 3, "send_song": 2, "mention_user": 2,
+    "make_file": 3, "send_song": 2, "mention_user": 2, "solve_math_sheet": 1,
 }
 _AGENT_ALIASES = {
+    "math_sheet": "solve_math_sheet", "math_pdf": "solve_math_sheet", "solve_math": "solve_math_sheet", "math_file": "solve_math_sheet",
     "search": "web_search", "websearch": "web_search", "web": "web_search", "google": "web_search", "internet_search": "web_search",
     "browse": "read_link", "open_link": "read_link", "openlink": "read_link", "readlink": "read_link", "read_url": "read_link",
     "fetch_url": "read_link", "open_url": "read_link", "visit_link": "read_link",
@@ -63725,6 +65661,7 @@ Decide in this order:
 - what a link says = read_link; fresh or unknown facts, news, people, products = web_search; settled knowledge = `answer`; live prices (currency, gold, coins, oil) = `answer` with market_data=true; weather = `answer` with weather=true
 - SEND / download a song = send_song; the name or singer from a lyric = identify_song; the song playing inside a video / reel link = hear_song; the lyric TEXT = get_lyrics
 - a FILE to receive = make_file (a PowerPoint to PDF = pptx_to_pdf); the content of an attached document = read_file; a voice message as text = transcribe_replied
+- a math / physics / chemistry problem solved as a neat PDF worksheet (fractions, radicals, boxed final answer; text or photo of the problem) = solve_math_sheet, NOT make_file
 - a PLACE on the map = find_place; a football / basketball score = sports then `answer`; calling a member = mention_user
 - an ORDER about the group (pin, delete, mute, ban, rules, locks, nickname ...) = group_admin; fixing or shortening one of YOUR OWN earlier messages = edit_message
 - only a feeling with nothing to answer (thanks, laughter, goodnight) = send_gif or react, and only when UNDERSTANDING allows it; otherwise `answer`
@@ -63732,7 +65669,7 @@ Decide in this order:
 - find_pictures vs make_image: the VERB decides. بساز / بکش / طراحی کن / درست کن = make_image; بیار / بده / پیدا کن / سرچ کن / «عکس X» = find_pictures. Naming Pinterest never means make_image.
 - make_image vs edit_image: if a picture is attached, replied to or made by you and the person wants it changed, it is edit_image.
 - send_song vs identify_song vs get_lyrics: send_song = wants to LISTEN; identify_song = wants the NAME or singer; get_lyrics = wants the WORDS. Never name a song from memory.
-- make_file vs read_file vs pptx_to_pdf: make_file creates a file the person receives; read_file only reads an attached document so you can work with it; a .ppt / .pptx to PDF is always pptx_to_pdf.
+- make_file vs read_file vs pptx_to_pdf: make_file creates a file the person receives; read_file only reads an attached document so you can work with it; a .ppt / .pptx to PDF is always pptx_to_pdf; a solved math / physics problem as a typeset worksheet is solve_math_sheet, never make_file.
 - web_search vs `answer`: search only for fresh or uncertain facts; never search for the bot's own name, for a service name (Pinterest, Spotify) or for something the chat memory already holds.
 - `answer` vs `finish`: `answer` hands the job to the writer (anything that needs real content); `finish` is YOUR own 1-3 Persian lines (an honest «can't do that», one short question back). Never `finish` with empty text and never use it to claim that something was done.
 - «پین» is a Telegram pin (group_admin) when it is an order about a message; it means a Pinterest photo only when a picture is wanted.
@@ -64330,6 +66267,10 @@ def _agent_run(msg, reply_msg, question, hist, wait_msg, uid, urls, lr_fut, has_
     st.__dict__["own_img"] = bool(own_img)
     ptools = _agent_filter_tools_for(st, tools)  # v6: فقط ابزارهای مرتبط با این پیام وارد پرامپتِ قدم 1 می‌شوند
     system = _agent_system_prompt_v2(ptools, tools)
+    # استایلِ حرف زدنِ کاربر (پنل «نخود») — لحنِ متنِ نهاییِ عامل را هم عوض می‌کند
+    _sty_blk = _ai_style_block(uid, "en")
+    if _sty_blk:
+        system += "\n\n" + _sty_blk
     if len(ptools) != len(tools):
         logger.info(f"[AGENT] پرامپت هرس شد: حذف {sorted(set(tools) - set(ptools))}")
     st.trace = _trace_start(st)                  # کارتِ زنده با دکمهٔ «لغو»
@@ -67443,7 +69384,7 @@ def setup_scheduler():
 # 🧪 گروه دولوپر (DEV LOG) — v5.0.8
 # ------------------------------------------------------------
 # مالک ربات (ADMIN_ID) توی یک گروه بنویسد /dev ← همان گروه «گروه دولوپر» می‌شود.
-# از آن به بعد برای هر درخواستی که به نخود داده می‌شود یک گزارش کامل به آن گروه می‌رود:
+# از آن به بعد فقط برای درخواست‌هایی که توی خودِ همین گروه به نخود داده می‌شود (نه چت‌ها و گروه‌های دیگر) یک گزارش کامل به آن گروه می‌رود:
 #   درخواست، جوابِ ربات (همهٔ پیام‌ها/ویرایش‌ها/فایل‌ها)، زمانِ اولین و آخرین جواب، کل زمان پردازش،
 #   هندلرهایی که اجرا شدند، خطاها (با traceback) و همهٔ لاگ‌هایی که در طولِ همان درخواست نوشته شد
 #   (حتی لاگِ تردهای جانبی و ThreadPoolExecutor — با contextvars دنبال می‌شود، لاگِ درخواست‌های دیگر قاطی نمی‌شود).
@@ -67499,6 +69440,17 @@ def _dev_scope() -> str:
     except Exception:
         s = "ai"
     return s if s in ("ai", "all", "errors") else "ai"
+
+
+def _dev_upd_chat_id(upd):
+    """شناسهٔ چتِ یک آپدیت (پیام یا کالبک)؛ None = نامشخص."""
+    try:
+        if isinstance(upd, types.CallbackQuery):
+            m = getattr(upd, "message", None)
+            return int(m.chat.id) if m is not None else None
+        return int(upd.chat.id)
+    except Exception:
+        return None
 
 
 class _DevTrace:
@@ -67761,8 +69713,11 @@ def _dev_install():
                 kind = "message"
             elif isinstance(upd, types.CallbackQuery):
                 kind = "callback"
-            if kind is None or _DEV_CUR.get() is not None or _dev_group_id() is None:
+            if kind is None or _DEV_CUR.get() is not None:
                 return _orig_exec(task, *a, **k)
+            _gid = _dev_group_id()
+            if _gid is None or _dev_upd_chat_id(upd) != _gid:
+                return _orig_exec(task, *a, **k)      # فقط درخواست‌های خودِ گروه دولوپر ردگیری می‌شود، نه چت‌ها و گروه‌های دیگر
             tr = _DevTrace(upd, kind)
             tr.ref()
             with _DEV_ACTIVE_LOCK:
@@ -67834,6 +69789,8 @@ def _dev_finalize(tr: "_DevTrace"):
     gid = _dev_group_id()
     if gid is None:
         return
+    if not tr.chat or tr.chat[0] != gid:
+        return  # گزارش فقط برای درخواست‌هایی است که توی خودِ گروه دولوپر داده شده
     scope = _dev_scope()
     # پیام‌هایی که ربات هیچ کاری رویشان نکرد گزارش نمی‌شوند
     if not tr.outs and not tr.errors and not tr.is_ai:
