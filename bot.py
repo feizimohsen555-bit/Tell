@@ -5474,7 +5474,7 @@ def _fam_web_candidates(query: str, titles: list, artists: list, deadline: float
 def _fam_ddg(q: str, limit: int = 8):
     """جستجوی DDG (اگر پکیج نصب باشد) → [(لینک, عنوان)]
 
-    نکته: فقط بک‌اندِ «duckduckgo,yahoo» صدا زده می‌شود؛ «html/auto» موتورهای خراب و کپچاداری
+    نکته: فقط بک‌اندِ «yahoo,duckduckgo» صدا زده می‌شود؛ «html/auto» موتورهای خراب و کپچاداری
     (startpage, brave, mojeek, wikipedia, grokipedia) را هم می‌زد."""
     try:
         try:
@@ -5486,7 +5486,7 @@ def _fam_ddg(q: str, limit: int = 8):
             if attempt:
                 time.sleep(1.2)
             with DDGS(timeout=6) as d:
-                for be in ("duckduckgo,yahoo",):    # بدون startpage/brave/mojeek/wikipedia/grokipedia (خراب/کپچادار)
+                for be in ("yahoo,duckduckgo",):    # بدون startpage/brave/mojeek/wikipedia/grokipedia (خراب/کپچادار)
                     try:
                         rows = d.text(q, max_results=limit, backend=be)
                     except TypeError:
@@ -26384,7 +26384,7 @@ def _search_ddg(query: str, max_results: int = 5, news: bool = False) -> list:
                 rows = ddgs.news(query, max_results=max_results) or []
             else:
                 try:                                    # فقط duckduckgo/yahoo؛ بدون wikipedia/grokipedia/brave/startpage/mojeek
-                    rows = ddgs.text(query, max_results=max_results, backend="duckduckgo,yahoo") or []
+                    rows = ddgs.text(query, max_results=max_results, backend="yahoo,duckduckgo") or []
                 except TypeError:
                     rows = ddgs.text(query, max_results=max_results) or []
             for r in rows:
@@ -55997,6 +55997,19 @@ def _fullsong_score(titles, artists, got_title, got_artist) -> float:
     ga_norm = _song_norm(ga)
     wa_list = [a for a in (artists or []) if _song_norm(a)] or [""]
     best = 0.0
+    gall = g_title_cnt                                            # کلیدها = کلمات عنوان ویدیو
+
+    def _tok_hit(w: str) -> bool:
+        """تطبیق دقیق، یا فازیِ املای فینگلیش (Oomadam≈Oumadam≈Omadam، Rah≈Raah)."""
+        if w in gall:
+            return True
+        if len(w) >= 3:
+            return any(
+                len(g) >= 3 and w[0] == g[0] and difflib.SequenceMatcher(None, w, g).ratio() >= 0.80
+                for g in gall
+            )
+        return False
+
     for wt in titles or []:
         wvar = {m.lower() for m in _FULLSONG_VARIANT_RE.findall(wt or "")}
         if gvar - wvar:                                   # ریمیکس/کاور/لایو… که کاربر نخواسته
@@ -56005,7 +56018,8 @@ def _fullsong_score(titles, artists, got_title, got_artist) -> float:
         if not tw:
             continue
         t_cnt = Counter(tw)
-        matched = sum(min(n, g_title_cnt.get(w, 0)) for w, n in t_cnt.items())
+        matched = sum(min(n, g_title_cnt[w] if w in g_title_cnt else (1 if _tok_hit(w) else 0))
+                      for w, n in t_cnt.items())
         tcov = matched / len(tw)
         if tcov < 0.8:
             continue
@@ -56056,11 +56070,13 @@ def _fullsong_sc(titles, artists, tmpd, deadline):
         logger.info("[FULLSONG] yt-dlp نصب نیست (pip install yt-dlp)؛ SoundCloud رد شد")
         return None
     queries = []
+    _fa = lambda s: bool(re.search(r"[\u0600-\u06FF\u0750-\u077F]", str(s or "")))
     for t in list(titles)[::-1][:2]:                      # نوشتار لاتین (آخر لیست) اول
-        for a in (list(artists)[::-1][:1] or [""]):
-            q = re.sub(r"\s+", " ", f"{a} {t}").strip()[:100]
-            if q and q not in queries:
-                queries.append(q)
+        # عنوان فارسی ↔ خوانندهٔ فارسی، عنوان لاتین ↔ خوانندهٔ لاتین (نه ترکیبِ ناهم‌خط)
+        a = next((x for x in list(artists)[::-1] if x and _fa(x) == _fa(t)), "")
+        q = re.sub(r"\s+", " ", f"{a} {t}").strip()[:100]
+        if q and q not in queries:
+            queries.append(q)
     for q in queries:
         left = deadline - time.monotonic()
         if left < 15:
@@ -56297,11 +56313,13 @@ def _fullsong_yt(titles, artists, tmpd, deadline):
     if not base:
         return None
     queries = []
+    _fa = lambda s: bool(re.search(r"[\u0600-\u06FF\u0750-\u077F]", str(s or "")))
     for t in list(titles)[::-1][:2]:                      # نوشتار لاتین (آخر لیست) اول
-        for a in (list(artists)[::-1][:1] or [""]):
-            q = re.sub(r"\s+", " ", f"{a} {t}").strip()[:110]
-            if q and q not in queries:
-                queries.append(q)
+        # عنوان فارسی ↔ خوانندهٔ فارسی، عنوان لاتین ↔ خوانندهٔ لاتین (نه ترکیبِ ناهم‌خط)
+        a = next((x for x in list(artists)[::-1] if x and _fa(x) == _fa(t)), "")
+        q = re.sub(r"\s+", " ", f"{a} {t}").strip()[:110]
+        if q and q not in queries:
+            queries.append(q)
     _yt_junk = re.compile(r"\(?\s*(?:official\s*(?:video|audio|lyric\s*video)?| lyrics?| hd| 4k| mv)\s*\)?|\[.*?\]",
                           re.I)
     for q in queries:
@@ -61324,13 +61342,31 @@ def _gif_detect_last_id(channel_id: int) -> int:
         return 0
 
 
+def _gif_requeue_unlabeled(channel_id: int) -> int:
+    """گیف‌های این کانال که هنوز برچسب هوشمند ندارند (ai_done=FALSE یا ai_tags خالی) «جدید» حساب می‌شوند:
+    به صف برچسب‌گذاری برمی‌گردند (ai_done=FALSE, ai_tries=0) تا کارگرِ پس‌زمینه برچسبشان بزند. تعدادشان را برمی‌گرداند."""
+    with db_cursor() as c:
+        c.execute("UPDATE gif_library SET ai_done=FALSE, ai_tries=0 "
+                  "WHERE channel_id=%s AND (ai_done=FALSE OR COALESCE(ai_tags,'')='') RETURNING id", (channel_id,))
+        n = len(c.fetchall() or [])
+    if n:
+        _gif_invalidate()
+    return n
+
+
 def _gif_scan_job(channel_id: int, last_id: int) -> None:
     s = _GIF_SCAN
     s.update(running=True, cancel=False, cid=channel_id, done=0, total=last_id, found=0, msg="")
     prot = 0
     pos0 = last_ok = first_hard = hard = hard_seq = ok_n = 0
+    requeued = 0
     last_err = ""
     try:
+        try:                      # گیف‌های بی‌برچسب = جدید؛ حتی اگر فورواردِ پست‌ها خطا بدهد یا پستِ تازه‌ای نباشد
+            requeued = _gif_requeue_unlabeled(channel_id)
+            s["found"] = requeued
+        except Exception as e:
+            logger.warning(f"[GIF] scan: صف‌کردن گیف‌های بی‌برچسب ناموفق: {_err_cause(e)}")
         pos0 = int(get_setting(f"gif_scan_pos:{channel_id}", "0") or 0)
         if pos0 > last_id:        # اشارهٔ ذخیره‌شده از آخرین پست جلوتر است (قبلاً با عدد بزرگ/خطا جلو رفته) ← از اول
             logger.warning(f"[GIF] scan: اشارهٔ ذخیره‌شده ({pos0}) از آخرین پست ({last_id}) بیشتر بود؛ از اول اسکن می‌شود")
@@ -61424,6 +61460,10 @@ def _gif_scan_job(channel_id: int, last_id: int) -> None:
                 extra += f"\nآخرین خطا: <code>{html.escape(last_err[:200])}</code>"
             elif ok_n == 0 and not s["msg"].startswith("خطا"):
                 extra += "\n⚠️ هیچ پستی خوانده نشد؛ یا پستِ جدیدی نبود یا شمارهٔ آخرین پست از اشارهٔ ذخیره‌شده کمتر بود. «🔁 اسکن کامل از اول» رو بزن."
+            if requeued:
+                extra += f"\n🏷 {requeued} گیفِ بی‌برچسب هم «جدید» حساب شد و تو صف برچسب‌گذاری رفت"
+            if s["found"] and not (_GIF_ON and _GIF_AI_TAG and get_setting("gif_ai_tag", "1") != "0" and _ai_keys_of("gemini")):
+                extra += "\n⚠️ برچسب هوشمند خاموشه یا کلید جمینی نیست؛ تا درست نشه برچسب‌گذاری انجام نمی‌شه."
             bot.send_message(ADMIN_ID, f"🎞 اسکن کانال تمام شد: <b>{s['found']}</b> گیف جدید پیدا شد. {html.escape(s['msg'])}{extra}",
                              parse_mode="HTML")
         except Exception:
