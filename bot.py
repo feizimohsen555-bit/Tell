@@ -5384,7 +5384,7 @@ def _fam_web_search(query: str, limit: int = 8) -> list:
     fn = globals().get("_search_web")
     if callable(fn):
         try:
-            for r in (fn(query, limit * 2) or []):
+            for r in (fn(query, limit * 2, allow_fallback=False) or []):
                 if isinstance(r, dict):
                     u = (r.get("href") or r.get("url") or "").strip()
                     t = (r.get("title") or r.get("body") or "").strip()
@@ -5726,15 +5726,16 @@ def _fam_web_queries(title: str, artist: str, extra: list = None) -> list:
     """کوئری‌های سرچِ وب برای پیدا کردن صفحهٔ دانلودِ آهنگ."""
     t, a = (title or "").strip(), (artist or "").strip()
     q = []
-    if t and a:
-        q.append(f'"{t}" "{a}" دانلود mp3')
-        q.append(f"{t} {a} دانلود آهنگ")
+    if t and a:                                  # کوئری‌های تمیز بدون کوتیشن (نسخهٔ کوتیشن‌دار نتیجهٔ ۰ می‌داد)
+        q.append(f"دانلود آهنگ {t} {a}")
+        q.append(f"{t} {a} mp3 320")
     elif t:
-        q.append(f'"{t}" دانلود آهنگ mp3')
+        q.append(f"دانلود آهنگ {t}")
+        q.append(f"{t} mp3 320")
     for x in (extra or []):
         x = (x or "").strip()
         if x:
-            q.append(f'"{x}" دانلود mp3')
+            q.append(f"دانلود آهنگ {x}")
     out, seen = [], set()
     for x in q:
         if x not in seen:
@@ -5750,9 +5751,10 @@ def _fam_collect(site_list, queries, deadline, allow_variant, titles, artists, m
     out = []
     ex = _FAM_POOL                       # استخر مشترک؛ آیتم‌های صف‌نشدهٔ همین اجرا در finally لغو می‌شوند
     _all_futs = []
+    stage_end = time.monotonic() + 6.0            # سقفِ کلِ مرحلهٔ سرچ
     try:
         for qi, query in enumerate(queries):
-            if time.monotonic() > deadline - 8:
+            if time.monotonic() > deadline - 8 or time.monotonic() > stage_end:
                 break
             sites = site_list[:max_sites_per_query] if qi else site_list
             futs = {ex.submit(_fam_search_site, s, query, 6, deadline, allow_variant, titles, artists, False): s
@@ -5765,27 +5767,21 @@ def _fam_collect(site_list, queries, deadline, allow_variant, titles, artists, m
                     wfuts[ex.submit(_fam_web_candidates, wq, titles, artists, deadline, 6, min_score,
                                     allow_variant)] = wq
                 _all_futs.extend(wfuts.keys())
+            # سایت‌ها و سرچِ وب با هم جمع می‌شوند؛ به محض اولین نتیجهٔ معتبر (امتیاز ≥ min_score) رها می‌کنیم
+            _allf = list(futs.keys()) + list(wfuts.keys())
+            _tmo = max(0.2, min(stage_end - time.monotonic(), deadline - 8 - time.monotonic()))
             try:
-                # سایت‌های کُند نباید کلِ جستجو را معطل کنند
-                for f in as_completed(list(futs.keys()), timeout=7):
+                for f in as_completed(_allf, timeout=_tmo):
                     try:
                         out.extend(f.result() or [])
                     except Exception as e:
-                        _fam_log(f"جستجوی سایت خطا: {type(e).__name__}: {str(e)[:90]}")
+                        _fam_log(f"جستجو خطا: {type(e).__name__}: {str(e)[:90]}")
+                    if any(c["score"] >= min_score for c in out):
+                        break
             except Exception:
                 pass
-            # اگر سایت‌ها جوابِ قاطع دادند ⇒ منتظرِ نتیجهٔ وب نمی‌مانیم
-            if wfuts and not (out and out[0]["score"] >= 0.9):
-                try:
-                    for f in as_completed(list(wfuts.keys()), timeout=10):
-                        try:
-                            out.extend(f.result() or [])
-                        except Exception as e:
-                            _fam_log(f"جستجوی وب خطا: {type(e).__name__}: {str(e)[:90]}")
-                except Exception:
-                    pass
             out.sort(key=lambda c: -c["score"])
-            if out and out[0]["score"] >= 0.9:
+            if out and out[0]["score"] >= min_score:
                 break
     finally:
         for _f in _all_futs:
@@ -5814,6 +5810,11 @@ def _fam_find_and_download(title: str, artist: str = "", out_dir: str = "", max_
     artists = [a for a in ([artist] + list(extra_artists or [])) if a]
     site_list = sites if sites else _fam_SITES
     queries = _fam_queries(title, artist, extra_queries)
+    _st = {"opened": 0, "mp3": 0, "rej": []}
+
+    def _fam_summary():
+        _fam_log(f"خلاصه: {_st['opened']} صفحه باز شد، {_st['mp3']} لینک MP3 پیدا شد، "
+                 f"علت ردِ ۲ مورد اول: {_st['rej'][:2] or '—'}")
 
     # ── مرحلهٔ 1: جستجوی محلیِ همهٔ سایت‌ها (هم‌زمان)
     _t0 = time.monotonic()
@@ -5838,6 +5839,7 @@ def _fam_find_and_download(title: str, artist: str = "", out_dir: str = "", max_
 
     if not all_cands:
         _fam_log("هیچ کاندیدایی پیدا نشد")
+        _fam_summary()
         return None
     all_cands.sort(key=lambda c: -c["score"])
 
@@ -5874,11 +5876,15 @@ def _fam_find_and_download(title: str, artist: str = "", out_dir: str = "", max_
         if time.monotonic() > deadline - 12:
             break
         st, html = pages.get(c["page_url"], (0, ""))
+        _h = re.sub(r"^https?://([^/]+).*$", r"\1", str(c["page_url"]))
         if st == 200 and html:
+            _st["opened"] += 1
             medias = _fam_media_links(html, c["page_url"])
         else:
             medias = list(c.get("media") or [])     # نتیجهٔ وب: لینک از قبل درآورده شده
+        _st["mp3"] += len(medias)
         if not medias:
+            _st["rej"].append(f"{_h}: " + ("no_mp3" if st == 200 else ("timeout" if not st else f"http {st}")))
             continue
         meta = _fam_parse_page_meta(html)
         page_hay = " ".join([meta.get("og", ""), meta.get("title", ""), meta.get("desc", ""),
@@ -5903,23 +5909,32 @@ def _fam_find_and_download(title: str, artist: str = "", out_dir: str = "", max_
             if ok:
                 scored.append((sc, m))
         if not scored:
+            _st["rej"].append(f"{_h}: low_score")
             continue
-        scored.sort(key=lambda x: -x[0])
+        # کیفیت 320 در اولویت قطعی؛ 128 فقط وقتی 320 نبود (یا دانلودش شکست خورد)
+        scored.sort(key=lambda x: (-_fam_quality(x[1]["url"]), -x[0]))
         if page_sc < min_score:
+            _st["rej"].append(f"{_h}: low_score")
             continue                      # خودِ صفحه آهنگِ خواسته‌شده نیست ⇒ فایل‌هایش هم نیست
+        _added = 0
         for top_sc, top_m in scored[:3]:
             if top_sc < min_score:
-                break
+                continue
             accepted.append({"site": c["site"], "label": c["label"], "page_url": c["page_url"],
-                             "media": top_m["url"], "meta": meta, "score": max(top_sc, page_sc)})
-    accepted.sort(key=lambda x: -x["score"])
+                             "media": top_m["url"], "meta": meta, "score": max(top_sc, page_sc),
+                             "quality": _fam_quality(top_m["url"])})
+            _added += 1
+        if not _added:
+            _st["rej"].append(f"{_h}: low_score")
+    accepted.sort(key=lambda x: (-x["quality"], -x["score"]))
     if not accepted:
         _fam_log(f"هیچ صفحهٔ قابل‌دانلودی با امتیاز ≥ {min_score} نبود")
+        _fam_summary()
         return None
 
     _fam_log(f"مرحلهٔ انتخاب فایل: {time.monotonic() - _t2:.1f}s")
     # ── مرحلهٔ 5: دانلود (و راستی‌آزمایی با تگ‌های ID3) — چند فایل امتحان می‌شود
-    for cand in accepted[:4]:
+    for cand in accepted[:6]:
         if time.monotonic() > deadline - 6:
             break
         media = cand["media"]
@@ -5928,6 +5943,7 @@ def _fam_find_and_download(title: str, artist: str = "", out_dir: str = "", max_
         _fam_log(f"دانلود: {media[:120]}")
         got = _fam_download(media, out_dir, max_bytes, referer=cand["page_url"], deadline=deadline)
         if not got:
+            _st["rej"].append(re.sub(r"^https?://([^/]+).*$", r"\1", str(cand["page_url"])) + ": dl_fail")
             continue
         path, size = got
         t_tag, a_tag = _fam_id3_tags(path)
@@ -5947,6 +5963,7 @@ def _fam_find_and_download(title: str, artist: str = "", out_dir: str = "", max_
                 _bad = tag_file < 0.45
             if _bad:
                 _fam_log(f"تگِ فایل نخواند ({t_tag!r}/{a_tag!r}) ⇒ کنار گذاشته شد")
+                _st["rej"].append(re.sub(r"^https?://([^/]+).*$", r"\1", str(cand["page_url"])) + ": low_score (tag_mismatch)")
                 try:
                     os.remove(path)
                 except OSError:
@@ -5978,6 +5995,7 @@ def _fam_find_and_download(title: str, artist: str = "", out_dir: str = "", max_
         return {"path": path, "title": t, "artist": a, "source": cand["label"], "site": cand["site"],
                 "page_url": cand["page_url"], "quality": _fam_quality(media), "size": size,
                 "score": cand["score"]}
+    _fam_summary()
     return None
 
 _HAS_FAMUSIC = True
@@ -27356,7 +27374,7 @@ def _web_enrich(query: str, res: list) -> list:
     return out
 
 
-def _search_web_run(query: str, max_results: int, fresh: bool, event: bool) -> list:
+def _search_web_run(query: str, max_results: int, fresh: bool, event: bool, allow_fallback: bool = True) -> list:
     """یک بار جستجوی واقعی (بدون کش). چند منبع هم‌زمان؛ SearXNG با «سایهٔ» فالبک؛ خروجی با RRF ادغام می‌شود."""
     from concurrent.futures import wait, FIRST_COMPLETED
     t0 = time.time()
@@ -27491,7 +27509,8 @@ def _search_web_run(query: str, max_results: int, fresh: bool, event: bool) -> l
         if r2:
             return _web_fuse([("bing-html", r2)], limit, qt)
     # ── فالبکِ آخر: بینگ از راهِ خواننده (وقتی موتورهای دیگر روی این سرور بلاک/تایم‌اوت شدند)
-    if use_fb:
+    # allow_fallback=False (مثلاً fa_music): ۹–۱۴ ثانیه معطلی برای نتایج عمومیِ خواننده، نه خودِ آهنگ ⇒ رد می‌شود
+    if use_fb and allow_fallback:
         try:
             r3 = _search_bing_reader(qc, max_results + 2)
         except Exception:
@@ -27502,7 +27521,8 @@ def _search_web_run(query: str, max_results: int, fresh: bool, event: bool) -> l
     return []
 
 
-def _search_web_cached(query: str, max_results: int, fresh: bool, event: bool, _relaxed: bool) -> list:
+def _search_web_cached(query: str, max_results: int, fresh: bool, event: bool, _relaxed: bool,
+                       allow_fallback: bool = True) -> list:
     """کش محدود (TTL بر اساس تازه‌بودن) + single-flight: پرسشِ یکسانِ هم‌زمان فقط یک بار به شبکه می‌رود."""
     from concurrent.futures import Future
     max_results = int(max_results or 5)
@@ -27516,7 +27536,7 @@ def _search_web_cached(query: str, max_results: int, fresh: bool, event: bool, _
 
     def _compute() -> list:
         try:
-            res = _search_web_run(query, max_results, bool(fresh), bool(event))
+            res = _search_web_run(query, max_results, bool(fresh), bool(event), allow_fallback)
         except Exception as e:
             logger.warning(f"[WEB] جستجو شکست خورد :: {_err_cause(e)}")
             res = []
@@ -27525,7 +27545,7 @@ def _search_web_cached(query: str, max_results: int, fresh: bool, event: bool, _
             rq = _web_relax_query(qc)
             if rq and rq != qc and len(rq) >= 3 and rq.lower() != ck[0]:
                 logger.info(f"[WEB] بدون نتیجه؛ تلاش دوباره بدون گیومه/عملگر: {rq[:60]!r}")
-                return _search_web_cached(rq, max_results, fresh, event, True)
+                return _search_web_cached(rq, max_results, fresh, event, True, allow_fallback)
         if res:
             with _WEB_CACHE_LOCK:
                 _WEB_CACHE[ck] = (time.time(), res)      # شکست/خالی را کش نکن (rate-limit موقتی است)
@@ -27555,7 +27575,7 @@ def _search_web_cached(query: str, max_results: int, fresh: bool, event: bool, _
 
 
 def _search_web(query: str, max_results: int = 5, fresh=None, event: bool = False, _relaxed: bool = False,
-                enrich: bool = False) -> list:
+                enrich: bool = False, allow_fallback: bool = True) -> list:
     """موتور جستجوی ربات: چند منبع هم‌زمان، ادغام RRF، کش و single-flight.
     • سؤال معمولی: SearXNG (اولویت اول) + در صورت لزوم DuckDuckGo/بینگ RSS/Yahoo/Mojeek (+ DDG-HTML) هم‌زمان.
     • سؤال «آخرین/جدیدترین/الان» (fresh): خبرِ DuckDuckGo و Google News و فیدها (تاریخ‌دار)، بعد متن؛ تازه‌ترین اول.
@@ -27563,7 +27583,7 @@ def _search_web(query: str, max_results: int = 5, fresh=None, event: bool = Fals
     خروجی: [{title, body, href, date, src}]؛ هیچ‌کدام جواب ندادند → []."""
     if fresh is None:
         fresh = _web_is_fresh(query)
-    res = _search_web_cached(query, max_results, bool(fresh), bool(event), _relaxed)
+    res = _search_web_cached(query, max_results, bool(fresh), bool(event), _relaxed, allow_fallback)
     if enrich and res and _WEB_ENRICH_ON:
         try:
             res = _web_enrich(_web_clean_q(query), res)
@@ -56279,8 +56299,8 @@ def _fullsong_fa(titles, artists, tmpd, deadline):
     want_a = [str(a).strip() for a in (artists or []) if str(a or "").strip()]
     if not want_t:
         return None
-    # سقفِ اختصاصی ≤۱۸ ثانیه: وقتی سایت‌های ایرانی روی سرور جواب نمی‌دهند کلِ بودجه را نسوزاند تا یوتیوب هم اجرا شود
-    fa_dl = min(deadline - 35, time.monotonic() + 18)
+    # تمام بودجه مالِ همین تابع است (فقط سایت‌های موزیک): سقف ۴۵ ثانیه تا دانلودِ فایل‌های حجیم ۳۲۰ وسط کار قطع نشود
+    fa_dl = min(deadline - 5, time.monotonic() + 45)
     if fa_dl <= time.monotonic() + 3:
         return None
     try:
@@ -56460,33 +56480,19 @@ def _fullsong_fetch(names, persian_hint: bool = False):
     try:
         deadline = time.monotonic() + _FULLSONG_BUDGET_SEC
         fa_label = "سایت‌های موزیک فارسی (موزیکدل / رز موزیک / آپ موزیک …)"
-        chain = []
-        # فارسی = درخواست/بیتِ اصلی فارسی بوده، یا هرکدام از عنوان‌ها/خواننده‌ها حروف فارسی دارد
-        _persian = bool(persian_hint) or any(_SONG_FA_RE.search(x or "") for x in (titles + artists))
-        yt_label = "YouTube (ویدیوی رسمی آهنگ)"
-        if _HAS_FAMUSIC and _FAMUSIC_ON:
-            if _persian:                                   # آهنگ فارسی ← اول سایت‌های موزیک فارسی
-                chain.append((fa_label, _fullsong_fa))
-            chain.append((yt_label, _fullsong_yt))
-            chain.append(("SoundCloud", _fullsong_sc))
-            chain.append(("Internet Archive (مجوز آزاد / Creative Commons)", _fullsong_ia))
-            if not _persian:
-                chain.append((fa_label, _fullsong_fa))
-        else:
-            chain.append((yt_label, _fullsong_yt))
-            chain.append(("SoundCloud", _fullsong_sc))
-            chain.append(("Internet Archive (مجوز آزاد / Creative Commons)", _fullsong_ia))
+        # فقط سایت‌های موزیک/جستجوی وب با کیفیت اصلی؛ یوتیوب / ساوندکلود / Internet Archive حذف شدند
+        chain = [(fa_label, _fullsong_fa)]
         for label, fn in chain:
             if time.monotonic() > deadline - 15:
                 break
             try:
                 if fn is _fullsong_fa:
-                    # اگر ترد داخلیِ fa_music روی شبکه/DDGS گیر کرد، بعد از ۲۰ ثانیه رها می‌شود و می‌رویم سراغ یوتیوب
+                    # اگر ترد داخلیِ fa_music روی شبکه/DDGS گیر کرد، بعد از ۴۸ ثانیه رها می‌شود
                     from concurrent.futures import ThreadPoolExecutor as _TPE
                     _ex = _TPE(max_workers=1)
                     try:
                         _fut = _ex.submit(fn, titles, artists, tmpd, deadline)
-                        res = _fut.result(timeout=20)
+                        res = _fut.result(timeout=48)
                     finally:
                         _ex.shutdown(wait=False)
                 else:
