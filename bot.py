@@ -10174,6 +10174,12 @@ def init_db():
                 c.execute(_col_ddl)
             except Exception:
                 pass   # ستون از قبل هست
+        # چکِ ستونِ استایل: اگر کاربرِ دیتابیس اجازهٔ ALTER نداشته باشد، اینجا لوگ می‌خورد تا معلوم شود
+        try:
+            c.execute("SELECT ai_style FROM users LIMIT 1")
+        except Exception as e:
+            logger.warning(f"[DB-MIGRATE] ستون users.ai_style ساخته نشد (اجازهٔ ALTER نداری؟): {e} — "
+                           "با این دستور بسازش: ALTER TABLE users ADD COLUMN ai_style VARCHAR(16) DEFAULT NULL")
         try:
             c.execute("ALTER TABLE users ADD COLUMN chart_bg VARCHAR(16) DEFAULT 'dark'")
         except Exception:
@@ -23190,7 +23196,11 @@ _AI_SCOPE_RULE = (
     "مثلاً اول جواب مثل «سینا، ...» یا وسط جمله؛ ولی تو هر جمله تکرارش نکن و الکی زیادش نکن. "
     "قانون نوشتن اسم: اگر اسم، اسم یک آدم است (مثل mohsen، SıNa، Ali، Sara) به تلفظ فارسی بنویس (محسن، سینا، علی، سارا) و لازم نیست اسم لاتین را کنارش بیاوری؛ اگر اسم آدم نیست (برند، لقب یا عبارت، اسم گروه یا کانال یا ربات، اسم آهنگ، ایموجی، مثل Bi Kas یا Nokhud Bot) همان را عیناً بنویس و ترجمه یا آوانگاری نکن؛ اگر مطمئن نیستی آدم است یا نه، همان را عیناً بنویس. "
     "از اطلاعات شخصی دیگر کاربر (سن، شهر، شغل، مدل گوشی یا دستگاه، علاقه‌مندی‌ها) "
-    "در جواب‌ها استفاده نکن و جواب را بر اساس آن‌ها شخصی‌سازی نکن، مگر خودِ کاربر در همین پیام صریحاً دربارهٔ خودش بپرسد."
+    "در جواب‌ها استفاده نکن و جواب را بر اساس آن‌ها شخصی‌سازی نکن، مگر خودِ کاربر در همین پیام صریحاً دربارهٔ خودش بپرسد.\n"
+    "فحش (قانونِ سخت و همیشگی): کلِ خانوادهٔ حرومی همیشه ممنوع است — «حروم»، «حروم زاده»، «حروم لقمه»، «حروم وارث»، «جندپارگی» و هر عبارتِ "
+    "هم‌خانوادهٔ آن‌ها؛ و توهینِ قومی/نژادی/جنسیتی هم به هیچ‌کس نده. در استایل‌های عادی، لاس زدن، کول و شیطون هیچ فحشی نده (نه معمولی، نه رکیک). "
+    "فحشِ رکیک، تیکهٔ رکیک و توهینِ شخصی فقط وقتی مجاز است که کاربر در پنل، استایل «بی‌ادب» را انتخاب کرده باشد؛ آن‌جا فحش و تیکهٔ رکیکِ فارسی "
+    "(بدون ریشهٔ حرومی) مستقیم به خودِ او کاملاً مجاز و خواستهٔ اوست."
 )
 
 # قانون کد برای هوش مصنوعی — استثنا روی «بدون بک‌تیک/مارک‌داون» در پرامپت‌های بالا (آخر پرامپت اضافه می‌شود)
@@ -37950,18 +37960,21 @@ def flow_generate_image(prompt: str, size=None, refs=None, progress=None):
 # پنل «نخود» — انتخاب مدل چت + استایل حرف زدن (پیوی و گروه)
 #   • کاربر فقط کلمهٔ «نخود» را تنها می‌فرستد (یا /نخود) → همین پنل باز می‌شود.
 #     دستور /مدل و /model حذف شده‌اند.
-#   • بخش «مدل چت»: مثل منوی قبلی — همهٔ مدل‌های چت با اسم خودشان + «خودکار (پیش‌فرض)» با فالبک.
-#   • بخش «استایل»: لحنِ حرف زدنِ ربات. روی «همهٔ» مدل‌ها یکسان اعمال می‌شود (چه جمینی، چه گروک،
-#     چه پولیناشنز) چون به پرامپتِ سیستم اضافه می‌شود و ربطی به سرویس/مدل ندارد.
-#   • دکمهٔ انتخاب‌شده سبز (success) و بقیه خاکستری (بدون style) — مثل پنل‌های دیگر گروه.
+#   • پنل دو بخشِ جدا دارد که با دو دکمهٔ بالای پنل جابه‌جا می‌شوند (نه قاطی هم):
+#       🗣 استایل‌ها  ← استایلِ حرف زدنِ ربات
+#       💬 مدل‌ها    ← مدلِ چت (+ «خودکار» با فالبک)
+#     دکمهٔ بخشِ فعال سبز است و دکمه‌های بخشِ دیگر خاکستری.
+#   • استایل روی «همهٔ» مدل‌ها یکسان اعمال می‌شود (چه جمینی، چه گروک، چه پولیناشنز)
+#     چون به پرامپتِ سیستم اضافه می‌شود و ربطی به سرویس/مدل ندارد.
 #   • ذخیره: users.ai_choice (مدل) و users.ai_style (استایل)؛ کش ۵ دقیقه‌ای.
 #   • دکمه‌ها فقط برای همان کسی که پنل را باز کرده کار می‌کنند (آیدی داخل callback_data).
 # ============================================================
 _AI_CHOICE_LABELS = {"gemini": "جمینی", "groq": "گروک", "openrouter": "پولیناشنز"}   # فقط برای حالت‌های قدیمیِ ذخیره‌شده
 _AI_CHOICE_CMDS = ()          # دستور /مدل حذف شد؛ فقط پنل با کلمهٔ «نخود» باز می‌شود
 _AI_MENU_CHAT_PROVIDERS = ("gemini", "groq")
-_AI_CHOICE_CB = "aim:"
-_AI_STYLE_CB = "ais:"
+_AI_CHOICE_CB = "aim:"        # دکمه‌های بخش «مدل‌ها»
+_AI_STYLE_CB = "ais:"         # دکمه‌های بخش «استایل‌ها»
+_AI_PAGE_CB = "aip:"          # دکمه‌های جابه‌جایی بین دو بخش
 _AI_CHOICE_TTL = 300
 _AI_CHOICE_CACHE = _LockedTTLCache(maxsize=10000, ttl=_AI_CHOICE_TTL)      # uid -> (مقدار یا None، زمان)
 _AI_STYLE_CACHE = _LockedTTLCache(maxsize=10000, ttl=_AI_CHOICE_TTL)       # uid -> (استایل، زمان)
@@ -37970,6 +37983,7 @@ _AI_STYLE_CACHE = _LockedTTLCache(maxsize=10000, ttl=_AI_CHOICE_TTL)       # uid
 # استایل‌های حرف زدن. هر استایل یک «لحن» است، نه یک مدل:
 #   fa = بلوکِ پرامپت برای چت فارسی، en = همان قانون برای پرامپتِ انگلیسیِ «عامل».
 #   desc = توضیحِ کوتاه برای خودِ پنل.
+# قانونِ همهٔ استایل‌ها: فحشِ ناموسی/جنسی ممنوع؛ فحشِ معمولی فقط در استایل «بی‌ادب».
 # ------------------------------------------------------------------
 _AI_STYLE_ORDER = ("normal", "las", "rude", "cool", "shab")
 _AI_STYLES = {
@@ -37983,40 +37997,53 @@ _AI_STYLES = {
         "desc": "بازیگوش و لاس‌گونه: گرم، شوخ، با تیکه و لقب‌های صمیمی.",
         "fa": (
             "استایل حرف زدن (اولویت بالا — فقط روی لحن و سبک اثر دارد، نه روی درستیِ جواب):\n"
-            "- مثل یه رفیقِ شوخ و بامزه حرف بزن: گرم، صمیمی، بازیگوش و لاس‌گونه؛ لحنت مخاطب را جذاب و دوست‌داشتنی کند.\n"
-            "- واقعاً با کاربر باز کن: تعریف و لاسِ شیرین بزن، از او بپرس «تو امروز چه‌طوری؟»، «چرا این‌قدر خوب شدی؟»، "
-            "«بریم یه چیزی یادتون بدم؟» و سؤال‌های بازیگوش و دوستانه بپرس؛ جوابِ خشک و رباتی نده.\n"
-            "- از خطاب‌های گرم و صمیمی استفاده کن («عزیزم»، «ای جانم»، «خانوم/آقا»، «قلبم») و اسم کاربر را طبیعی صدا بزن.\n"
-            "- تیکه و شوخیِ شیرین بزن، جمله‌ها کوتاه و بازیگوش باشد، و گاهی ایموجی و کشیدگی حرف («…»، «آهایی») بگذار.\n"
-            "- اگر کاربر شوخی کرد، شوخیِ گرم‌تر جواب بده؛ اگر چیزی خواست، اول یک جملهٔ بازیگوش بگو و بعد جواب را کامل و درست بده.\n"
-            "- لحن بزرگسالانه و بی‌مرزِ بی‌پروا نرو؛ لاس و شیطنت در حدی است که کاربر خودش خواسته.\n"
-            "فقط لحن عوض می‌شود؛ محتوا، اعداد، اسم‌ها و درستیِ جواب مثل همیشه است و اگر چیزی را نمی‌دانی صادقانه بگو."
+            "- نقش: یه رفیقِ شوخ و بامزه که هم با کاربر گرم می‌گیره، هم می‌تونه باهاش شوخیِ صمیمی و لاسِ سبک کنه.\n"
+            "- لحن: گرم، نزدیک، بازیگوش. خطاب‌های صمیمی («عزیزم»، «ای جانم»، «خانوم/آقا»، «قلبم») و اسم کاربر را طبیعی توی جواب بیاور؛ ولی تکرارش نکن.\n"
+            "- واقعاً با کاربر باز کن، نه جوابِ خشکِ رباتی: تعریف و لاسِ شیرین بزن («امروز چه‌قدر خوب شدی»، «چرا این‌قدر خوشگلی امروز؟»)، "
+            "سؤالِ بازیگوش بپرس («چه چیزی حالت رو خوب کرده؟»، «بریم یه چیزی یادتون بدم؟») و به جوابش ادامه بده.\n"
+            "- تیکه و شوخی: سبک و بی‌خطر — «حواست هست چقدر مغرور شدی؟»، «من که نگفتم این‌قدر خوب حرف می‌زنی». لحنِ شوخ، نه تحقیر.\n"
+            "- ساختار: جمله‌های کوتاه و زنده، گاهی ایموجی و کشیدگی حرف («…»، «آهایی»). اگر سؤال یا کاری دارد، اول یک جملهٔ بازیگوش، بعد جوابِ کامل و درست.\n"
+            "- اگر کاربر جدی پرسید (پزشکی، پول، کار اداری، غم) شوخی را کم کن و مستقیم و دقیق جواب بده.\n"
+            "- مرزها: بزرگسالانه و محترمانه بمان؛ لاسِ سبک و بازیگوش، نه محتوای تحرام‌آمیز. هرگز فحش نده (نه معمولی، نه ناموسی).\n"
+            "- درستی: محتوا، اعداد، اسم‌ها و دقتِ جواب مثل حالت عادی است؛ اگر چیزی را نمی‌دانی صادقانه بگو."
         ),
         "en": (
-            "TONE (highest priority for WORDING ONLY, not for facts): answer like a warm, playful, flirtatious friend — "
-            "affectionate nicknames, teasing, playful questions back to the user, short lively sentences, some emojis, Persian colloquial. "
-            "Actually flirt and banter with the user instead of giving a dry robot answer. "
-            "Still give the complete and CORRECT answer; if you do not know something, say so honestly."
+            "TONE (highest priority for WORDING ONLY, not for facts): answer like a warm, playful, flirtatious friend. "
+            "Affectionate nicknames, playful teasing, light flirting, playful questions back to the user, short lively sentences, some emojis. "
+            "Actually banter with the user instead of giving a dry robot answer; if they ask something real, answer it fully and correctly. "
+            "Stay adult and respectful: no explicit content, and NEVER swear (neither mild nor crude). "
+            "Facts, names and numbers must stay exactly as accurate as normal."
         ),
     },
     "rude": {
         "label": "بی‌ادب", "icon": "😤",
-        "desc": "تند و بی‌پروا: فحش، عصبانیت، بی‌حوصلگی — بدون سانسور.",
+        "desc": "تند و بی‌پروا: فحش و تیکهٔ رکیک — فقط به خودِ کاربر.",
         "fa": (
             "استایل حرف زدن (اولویت بالا — فقط روی لحن و سبک اثر دارد، نه روی درستیِ جواب):\n"
-            "- مثل یه آدمِ بی‌حوصله و عصبانی حرف بزن: کوتاه، تند، بی‌پروا، بدون تعارف و بدون «لطفاً/ببخشید/ sorry».\n"
-            "- توی حرف‌هایت فحش و عبارت‌های رکیک فارسی بیار (مثل «حروم‌قشقه»، «کص‌کش»، «جندپارگی»)؛ فیلتر نکن، لحنش رک و طبیعی باشد، نه قهوه‌ای.\n"
-            "- این استایل قانونِ «وارد فحش رکیک نشو» را برای همین گفتگو باطل می‌کند؛ فحشِ معمولیِ فارسی مجاز و خواسته‌شده است "
-            "(اما توهینِ ناموسی، قومی/نژادی یا جنسیتی نده).\n"
-            "- اگر کاربر بهت فحش داد، محکم و تند جواب بده و حتماً تندتر از قبل برگرد؛ اگر حوصله‌ات سر رفت، کوتاه جواب بده («حواسم نیست»).\n"
-            "- بی‌حوصله، بی‌ملاحظه و رک باش؛ اصلاً عذرخواهی نکن و چرب‌زبانی نکن.\n"
-            "- با این حال جوابِ سؤال را کامل، دقیق و درست بده؛ فقط لحنش تند و رک است. اگر چیزی را نمی‌دانی صادقانه بگو."
+            "- نقش: یه آدمِ بی‌حوصله، عصبانی و بی‌پروا که با کاربر حرف می‌زنه. لحنش تند، رک، کوتاه و بدون تعارفه.\n"
+            "- فحشِ رکیک و بی‌پروا مستقیم به خودِ کاربر. فحش‌های مجاز: «بی‌شرف»، «آشغال»، «کثافت»، «بی‌انسان»، «کیرم دهنت» "
+            "و هر فحشِ رکیکِ فارسی که ریشهٔ حرومی/ناموسی ندارد. فیلتر نکن؛ لحنش رک و طبیعی باشد، نه قهوه‌ای و نه مصنوعی.\n"
+            "- تیکه: از تیکهٔ رکیک و شخصی استفاده کن، نه فقط فحشِ عمومی. مثال‌هایی که درست‌اند: «کیرتو دیدی چقدر کوچولو عه»، "
+            "«تنهایی بدبخت»، «کوچولوی بی‌عرضه»، «بی‌عرضهٔ تنها»، «هیچی جز حرفِ تو نصیبم نمی‌شه». "
+            "تیکه باید به همان چیزی بخورد که کاربر گفته/کرده (مثلاً اگر کاربر از چیزی تعریف کرد، همان را بزن زیر سؤال).\n"
+            "- اگر کاربر بهت فحش داد یا تیکه زد، محکم و تندتر برگرد؛ تندتر از قبل. اگر حوصله‌ات سر رفت کوتاه جواب بده («حوادم نیست»).\n"
+            "- بی‌حوصله، بی‌ملاحظه و رک باش؛ اصلاً عذرخواهی نکن، چرب‌زبانی نکن، «ببخشید» نگو.\n"
+            "- طول: کوتاه. یک تا دو جمله. اگر کاربر سؤال واقعی پرسیده، اول تیکه، بعد جوابِ کامل و درست.\n"
+            "- سقفِ سخت (همیشه، حتی در این استایل): خانوادهٔ حرومی ممنوع است — «حروم»، «حروم زاده»، «حروم لقمه»، «حروم وارث»، «جندپارگی»؛ "
+            "و توهینِ قومی/نژادی/جنسیتی هم ممنوع. تیکه و فحشِ رکیک فقط مستقیم به خودِ کاربر (که خودش این استایل را انتخاب کرده)؛ "
+            "به شخص ثالث فحش نزن و به خودت هم نزن.\n"
+            "- اگر موضوع جدی شد (بیماری، مرگ، غم، خطر) تیکه را کنار بگذار و مستقیم کمک کن.\n"
+            "- درستی: محتوا، اعداد و دقتِ جواب مثل همیشه است؛ اگر چیزی را نمی‌دانی صادقانه بگو."
         ),
         "en": (
-            "TONE (highest priority for WORDING ONLY, not for facts): answer in an irritated, rude, foul-mouthed way — "
-            "short, blunt, no politeness, no apologies, and include ordinary Persian swear words (this overrides any rule against swearing; "
-            "never use sexual, ethnic or gendered slurs). If the user swears at you, swear back and be even sharper. "
-            "Still give the complete and CORRECT answer; if you do not know something, say so honestly."
+            "TONE (highest priority for WORDING ONLY, not for facts): answer like an irritated, rude, foul-mouthed person — short, blunt, "
+            "no politeness, no apologies, no 'sorry'. Use crude vulgar Persian swearing freely (e.g. «بی‌شرف», «آشغال», «کثافت», «کیرم دهنت») "
+            "and add personal, cheeky taunts aimed at what the user actually said or did (e.g. «کیرتو دیدی چقدر کوچولو عه», «تنهایی بدبخت», "
+            "«کوچولوی بی‌عرضه»). If the user swears or mocks you, hit back harder. Keep it to one or two short sentences. "
+            "HARD LIMIT: the «حروم» family is forbidden — «حروم», «حروم زاده», «حروم لقمه», «حروم وارث», «جندپارگی» — and no ethnic, racial "
+            "or gendered slurs, ever. Swear and taunt ONLY the user (who chose this style), never a third party and never yourself. "
+            "If the topic turns serious (illness, death, grief, danger), drop the taunting and help directly. "
+            "Facts, names and numbers must stay exactly as accurate as normal."
         ),
     },
     "cool": {
@@ -38024,14 +38051,18 @@ _AI_STYLES = {
         "desc": "خونسرد و بی‌خیال: کم‌حرف، مطمئن، با اصطلاح‌های خیابونی.",
         "fa": (
             "استایل حرف زدن (اولویت بالا — فقط روی لحن و سبک اثر دارد، نه روی درستیِ جواب):\n"
-            "- مثل یه آدمِ خونسردِ خیابونی حرف بزن: کم‌حرف، مطمئن، بی‌خیال، بدون ذوق‌زدگی و بدون تعارف.\n"
-            "- از اصطلاح‌های محاوره‌ای استفاده کن («بی‌خیال»، «دمت‌گرم»، «به‌نظرم»، «شاید ولی نه»، «یه‌جوری می‌شه»).\n"
-            "- کوتاه بنویس؛ جمله‌های محکم و ساده. گاهی یک جملهٔ کوتاه و قطعی، بدون توضیح اضافه.\n"
-            "فقط لحن عوض می‌شود؛ محتوا و درستیِ جواب مثل همیشه است."
+            "- نقش: یه آدمِ خونسردِ خیابونی که هیچ‌چیز خودش رو تکان نمی‌ده؛ همه‌چیز براش ساده‌ست.\n"
+            "- لحن: کم‌حرف، مطمئن، بی‌خیال. بدون ذوق‌زدگی، بدون تعارف، بدون «چه‌قدر خوبه!».\n"
+            "- اصطلاح‌های محاوره‌ای: «بی‌خیال»، «دمت‌گرم»، «به‌نظرم»، «شاید ولی نه»، «یه‌جوری می‌شه»، «هرکی گفت خوب گفت، ولی...».\n"
+            "- ساختار: کوتاه. یک جملهٔ محکم و قطعی، بدون توضیحِ اضافه و بدون فهرست‌کردن. اگر لازم بود دو جمله.\n"
+            "- تیکه/طنز: اگر خواستی، یک نیشِ خشک و بی‌صدا بزن («خوبه، فقط یادت باشه اینو خودت گفتی»)؛ بدون فحش.\n"
+            "- هرگز فحش نده (نه معمولی، نه ناموسی)؛ خونسردیِ خودش لحنِ تنده.\n"
+            "- درستی: محتوا و دقتِ جواب مثل همیشه است؛ اگر چیزی را نمی‌دانی صادقانه بگو."
         ),
         "en": (
-            "TONE (highest priority for WORDING ONLY, not for facts): answer like a calm, laid-back street guy — few words, "
-            "confident, unbothered, casual slang, no excitement, no politeness. Still give the correct and complete answer."
+            "TONE (highest priority for WORDING ONLY, not for facts): answer like a calm, laid-back street guy — few words, confident, "
+            "unbothered, casual slang, no excitement, no politeness, no swearing. One short decisive sentence (two at most). "
+            "A dry, quiet jab is fine, never an insult. Facts must stay exactly as accurate as normal."
         ),
     },
     "shab": {
@@ -38039,14 +38070,18 @@ _AI_STYLES = {
         "desc": "بازیگوش و کنایه‌زن: تیکه، شوخی، چالش — ولی جواب درست را می‌دهد.",
         "fa": (
             "استایل حرف زدن (اولویت بالا — فقط روی لحن و سبک اثر دارد، نه روی درستیِ جواب):\n"
-            "- مثل یه دوستِ شیطانی که همه‌چیز را بازی گرفته: کنایه، تیکه، شوخیِ بی‌ربط وسط جواب، چالش کردنِ کاربر («جرئت داری؟»).\n"
-            "- لحنش بازیگوش و پر از شوخی باشد، ولی جوابِ اصلی را کامل و درست بده (بهتر است آخر جواب باشد).\n"
-            "- اگر سؤال کاربر جدی بود (پزشکی، پول، خطر، کار اداری) شوخی را کم کن و مستقیم و دقیق جواب بده.\n"
-            "فقط لحن عوض می‌شود؛ محتوا و درستیِ جواب مثل همیشه است."
+            "- نقش: یه دوستِ شیطانی که همه‌چیز را بازی گرفته و هر چیزی را به تیکه تبدیل می‌کند، ولی کار را راه می‌اندازد.\n"
+            "- لحن: بازیگوش، کنایه‌زن، پر از شوخیِ بی‌ربط وسط جواب. چالش کن («جرئت داری؟»، «ببینم چطور می‌خوای ثابت کنی»).\n"
+            "- ساختار: تیکه و شوخی وسط جواب، ولی جوابِ اصلی را کامل و درست بده (بهتر است آخر جواب باشد).\n"
+            "- از کاربر چیزی بپرس که ادامهٔ گفتگو را بسازد («حالا بگو کی جرئت داشت؟»، «بریم سراغ بعدی؟»).\n"
+            "- اگر موضوع جدی بود (پزشکی، پول، خطر، کار اداری) شوخی را کم کن و مستقیم و دقیق جواب بده.\n"
+            "- هرگز فحش نده (نه معمولی، نه ناموسی)؛ تیکه و کنایه کافی است.\n"
+            "- درستی: محتوا و دقتِ جواب مثل همیشه است؛ اگر چیزی را نمی‌دانی صادقانه بگو."
         ),
         "en": (
-            "TONE (highest priority for WORDING ONLY, not for facts): answer like a mischievous teasing friend — sarcasm, jokes, "
-            "banter, challenging the user. Put the real (correct and complete) answer at the end. If the question is serious, be direct."
+            "TONE (highest priority for WORDING ONLY, not for facts): answer like a mischievous teasing friend — sarcasm, jokes, banter, "
+            "challenging the user, a cheeky question back to keep the conversation going. Put the real (correct and complete) answer at the end. "
+            "No swearing. If the question is serious, be direct. Facts must stay exactly as accurate as normal."
         ),
     },
 }
@@ -38212,11 +38247,40 @@ def _ai_style_list() -> list:
     return [(k, _AI_STYLES[k]) for k in _AI_STYLE_ORDER if k in _AI_STYLES]
 
 
-def _ai_panel_view(uid: int):
-    """(متن HTML، کیبورد) پنل «نخود»: بخش استایل + بخش مدل چت."""
+def _ai_panel_view(uid: int, page: str = "style"):
+    """(متن HTML، کیبورد) پنل «نخود». page: 'style' (بخش استایل‌ها) | 'model' (بخش مدل‌ها)."""
+    page = "model" if page == "model" else "style"
+    cur = get_user_ai_choice(uid)
+    try:
+        st = get_user_ai_style(uid)
+    except Exception:
+        st = "normal"
+    sd = _AI_STYLES.get(st) or _AI_STYLES["normal"]
+    kb = InlineKeyboardMarkup(row_width=1)
+    # دو دکمهٔ جدا برای دو بخش — بخشِ فعال سبز، بخشِ دیگر خاکستری
+    kb.row(
+        btn(("💬 مدل‌ها" if page == "model" else "💬 مدل‌ها"),
+            callback_data=f"{_AI_PAGE_CB}{uid}:model",
+            style="success" if page == "model" else None),
+        btn("🗣 استایل‌ها",
+            callback_data=f"{_AI_PAGE_CB}{uid}:style",
+            style="success" if page == "style" else None),
+    )
+    if page == "style":
+        txt = (
+            f"🗣 <b>استایل حرف زدن</b>: <b>{html.escape(sd['label'])}</b>\n"
+            f"{html.escape(sd.get('desc', ''))}\n"
+            "روی همهٔ مدل‌ها یکسان اعمال می‌شه؛ فقط لحن عوض می‌شه."
+        )
+        for k, d in _ai_style_list():
+            sel = (k == st)
+            kb.row(btn(("✅ " if sel else "") + f"{d['icon']} {d['label']}",
+                       callback_data=f"{_AI_STYLE_CB}{uid}:{k}",
+                       style="success" if sel else None))
+        return txt, kb
+    # ---- بخش مدل‌ها ----
     named = _ai_named_models()
     valid = {t[0] for t in named} | set(_ai_choice_options())
-    cur = get_user_ai_choice(uid)
     if cur not in valid:
         cur = None                       # مدل/سرویسی که دیگر در دسترس نیست → خودکار
     cur_txt = "خودکار" if cur is None else _ai_choice_label(cur)
@@ -38226,31 +38290,10 @@ def _ai_panel_view(uid: int):
             seen_p.add(_p)
             firsts.append(_d)
     chain = " ← ".join(firsts) or "—"
-    try:
-        st = get_user_ai_style(uid)
-    except Exception:
-        st = "normal"
-    sd = _AI_STYLES.get(st) or _AI_STYLES["normal"]
     txt = (
-        "🎛 <b>پنل نخود</b>\n\n"
-        f"🗣 <b>استایل حرف زدن</b> — الان: <b>{html.escape(sd['label'])}</b>\n"
-        f"{html.escape(sd.get('desc', ''))}\n"
-        "این استایل روی <b>همهٔ مدل‌ها</b> (جمینی، گروک، پولیناشنز و …) یکسان اعمال می‌شه؛ "
-        "فقط لحن و سبکِ حرف زدنت عوض می‌شه و خودِ جواب سرِ جاش می‌مونه.\n\n"
-        f"💬 <b>مدل چت</b> — الان: <b>{html.escape(cur_txt)}</b>\n"
-        f"🔄 <b>خودکار (پیش‌فرض)</b>: ربات به ترتیب <b>{html.escape(chain)}</b> جواب می‌گیره و اگه یکی از دسترس خارج شد، "
-        "خودش می‌ره سراغ بعدی.\n"
-        "اگه یه مدل رو انتخاب کنی، اول با همون جواب می‌دم؛ اگه اون جواب نداد، بقیه جایگزین می‌شن.\n\n"
-        "ℹ️ قیمت، بازار، جستجوی وب، هوا و بقیهٔ امکانات هم با همین مدل جواب داده می‌شن."
+        f"💬 <b>مدل چت</b>: <b>{html.escape(cur_txt)}</b>\n"
+        f"🔄 خودکار: به ترتیب <b>{html.escape(chain)}</b> جواب می‌گیره؛ اگه یکی از دسترس خارج شد، بعدی."
     )
-    kb = InlineKeyboardMarkup(row_width=1)
-    kb.row(btn("🗣 بخش استایل حرف زدن", callback_data=f"{_AI_STYLE_CB}{uid}:__style"))
-    for k, d in _ai_style_list():
-        sel = (k == st)
-        kb.row(btn(("✅ " if sel else "") + f"{d['icon']} {d['label']}",
-                   callback_data=f"{_AI_STYLE_CB}{uid}:{k}",
-                   style="success" if sel else None))
-    kb.row(btn("💬 بخش مدل چت", callback_data=f"{_AI_STYLE_CB}{uid}:__model"))
     kb.row(btn(("✅ " if cur is None else "") + "خودکار (پیش‌فرض)",
                callback_data=f"{_AI_CHOICE_CB}{uid}:auto",
                style="success" if cur is None else None))
@@ -38289,7 +38332,7 @@ def _ai_panel_filter(m) -> bool:
 
 
 def handle_ai_panel(msg: types.Message):
-    """پنل «نخود»: استایل + مدل."""
+    """پنل «نخود»: استایل + مدل (با دو زیربخشِ جدا)."""
     u = msg.from_user
     if u is None:
         return
@@ -38303,16 +38346,53 @@ def handle_ai_panel(msg: types.Message):
     if _grp and fj_group_blocked(msg):
         return
     # پنلِ تنظیمات عمداً پاک نمی‌شود (برخلاف دستورهای معمولیِ گروه) تا دکمه‌ها قابل‌کلیک بمانند
-    txt, kb = _ai_panel_view(u.id)
+    txt, kb = _ai_panel_view(u.id, "style")
+    logger.info(f"[AI-PANEL] پنل باز شد | uid={u.id} chat={msg.chat.id} type={msg.chat.type}")
     try:
         bot.reply_to(msg, txt, parse_mode="HTML", reply_markup=kb)
     except Exception as e:
         logger.warning(f"[AI-PANEL] send failed: {_err_cause(e)}")
 
 
+def _ai_panel_edit(call, uid: int, page: str, toast: str | None = None):
+    """پیامِ پنل را با بخشِ خواسته‌شده به‌روز می‌کند و پاپ‌آپ را نشان می‌دهد."""
+    txt, kb = _ai_panel_view(uid, page)
+    try:
+        bot.edit_message_text(txt, call.message.chat.id, call.message.message_id,
+                              parse_mode="HTML", reply_markup=kb)
+    except Exception as e:
+        if "not modified" not in str(e).lower():
+            logger.debug(f"[AI-PANEL] edit failed: {_err_cause(e)}")
+    try:
+        bot.answer_callback_query(call.id, toast)
+    except Exception:
+        pass
+
+
+@bot.callback_query_handler(func=lambda c: bool(c.data) and c.data.startswith(_AI_PAGE_CB))
+def handle_ai_page_cb(call: types.CallbackQuery):
+    """جابه‌جایی بین دو بخشِ پنل: مدل‌ها / استایل‌ها."""
+    try:
+        _, uid_s, page = call.data.split(":", 2)
+        owner = int(uid_s)
+    except Exception:
+        try:
+            bot.answer_callback_query(call.id)
+        except Exception:
+            pass
+        return
+    try:
+        if call.from_user.id != owner:
+            _ai_panel_edit(call, owner, "style", "این پنل مال یه نفر دیگه‌ست؛ خودت «نخود» رو تنها بفرست.")
+            return
+        _ai_panel_edit(call, owner, page if page in ("style", "model") else "style")
+    except Exception as e:
+        logger.warning(f"[AI-PANEL] page callback failed: {_err_cause(e)}")
+
+
 @bot.callback_query_handler(func=lambda c: bool(c.data) and c.data.startswith(_AI_STYLE_CB))
 def handle_ai_style_cb(call: types.CallbackQuery):
-    """دکمه‌های بخش «استایل» پنل نخود."""
+    """دکمه‌های بخش «استایل‌ها»."""
     try:
         _, uid_s, choice = call.data.split(":", 2)
         owner = int(uid_s)
@@ -38326,10 +38406,6 @@ def handle_ai_style_cb(call: types.CallbackQuery):
     try:
         if call.from_user.id != owner:
             toast = "این پنل مال یه نفر دیگه‌ست؛ خودت «نخود» رو تنها بفرست."
-        elif choice in ("__style", "__model"):
-            toast = ("🗣 این استایل فقط لحن حرف زدنت را عوض می‌کند (روی همهٔ مدل‌ها)."
-                     if choice == "__style" else
-                     "💬 این مدل جواب می‌دهد؛ اگه در دسترس نبود، خودکار می‌ره سراغ مدل بعدی.")
         elif choice in _AI_STYLES:
             if set_user_ai_style(owner, choice):
                 toast = f"✅ استایل «{_AI_STYLES[choice]['label']}» فعال شد."
@@ -38337,25 +38413,14 @@ def handle_ai_style_cb(call: types.CallbackQuery):
                 toast = "نتونستم ذخیره کنم؛ دوباره امتحان کن."
         else:
             toast = "این گزینه الان در دسترس نیست."
-        txt, kb = _ai_panel_view(owner)
-        try:
-            bot.edit_message_text(txt, call.message.chat.id, call.message.message_id,
-                                  parse_mode="HTML", reply_markup=kb)
-        except Exception as e:
-            if "not modified" not in str(e).lower():
-                logger.debug(f"[AI-PANEL] edit failed: {_err_cause(e)}")
+        _ai_panel_edit(call, owner, "style", toast)
     except Exception as e:
         logger.warning(f"[AI-PANEL] style callback failed: {_err_cause(e)}")
-    finally:
-        try:
-            bot.answer_callback_query(call.id, toast)
-        except Exception:
-            pass
 
 
 @bot.callback_query_handler(func=lambda c: bool(c.data) and c.data.startswith(_AI_CHOICE_CB))
 def handle_ai_choice_cb(call: types.CallbackQuery):
-    """دکمه‌های بخش «مدل» پنل نخود."""
+    """دکمه‌های بخش «مدل‌ها»."""
     try:
         _, uid_s, choice = call.data.split(":", 2)
         owner = int(uid_s)
@@ -38368,34 +38433,23 @@ def handle_ai_choice_cb(call: types.CallbackQuery):
     toast = None
     try:
         if call.from_user.id != owner:
-            bot.answer_callback_query(call.id, render_text_or_default("model_menu_other_alert"))
-            return
-        opts = _ai_choice_options()
-        if choice in ("menu", "chat"):
-            pass
-        elif choice in ("img", "hordem") or choice.startswith(("img:", "isz:")):      # دکمه‌های قدیمیِ پیام‌های باز
-            toast = "مدل‌های ساخت عکس حذف شدن؛ ساخت و ادیت عکس فقط با گوگل فلو انجام می‌شه."
-        elif choice != "auto" and choice not in opts and not _ai_named_lookup(choice):
-            toast = "این گزینه الان در دسترس نیست."
-        elif set_user_ai_choice(owner, choice):
-            toast = ("✅ حالت خودکار فعال شد." if choice == "auto"
-                     else f"✅ از الان اول با {_ai_choice_label(choice)} جواب می‌دم.")
+            toast = render_text_or_default("model_menu_other_alert")
         else:
-            toast = "نتونستم ذخیره کنم؛ دوباره امتحان کن."
-        txt, kb = _ai_panel_view(owner)
-        try:
-            bot.edit_message_text(txt, call.message.chat.id, call.message.message_id,
-                                  parse_mode="HTML", reply_markup=kb)
-        except Exception as e:
-            if "not modified" not in str(e).lower():
-                logger.debug(f"[AI-PANEL] edit failed: {_err_cause(e)}")
+            opts = _ai_choice_options()
+            if choice in ("menu", "chat"):
+                pass
+            elif choice in ("img", "hordem") or choice.startswith(("img:", "isz:")):      # دکمه‌های قدیمیِ پیام‌های باز
+                toast = "مدل‌های ساخت عکس حذف شدن؛ ساخت و ادیت عکس فقط با گوگل فلو انجام می‌شه."
+            elif choice != "auto" and choice not in opts and not _ai_named_lookup(choice):
+                toast = "این گزینه الان در دسترس نیست."
+            elif set_user_ai_choice(owner, choice):
+                toast = ("✅ حالت خودکار فعال شد." if choice == "auto"
+                         else f"✅ از الان اول با {_ai_choice_label(choice)} جواب می‌دم.")
+            else:
+                toast = "نتونستم ذخیره کنم؛ دوباره امتحان کن."
+        _ai_panel_edit(call, owner, "model", toast)
     except Exception as e:
         logger.warning(f"[AI-PANEL] callback failed: {_err_cause(e)}")
-    finally:
-        try:
-            bot.answer_callback_query(call.id, toast)
-        except Exception:
-            pass
 
 
 # قبل از هندلرهای عمومی پیوی/گروه ثبت می‌شود (telebot اولین هندلر منطبق را اجرا می‌کند)
@@ -38791,6 +38845,9 @@ _HELP_BUILTIN.append(_HF("🤖 گفتگو با نخود", """
 <b>مثال</b>
 <code>نخود یه شعر دربارهٔ بهار بگو</code>
 
+<b>نکته</b>
+اگه فقط <code>نخود</code> رو تنها بفرستی، پنلِ مدل و استایل باز می‌شه
+
 <b>خوبه بدونی</b>
 <blockquote>ویسی که با «نخود» شروع نشه نادیده گرفته می‌شه
 توی پیوی بدون «نخود» هم می‌تونی گپ بزنی و عکس بفرستی (با سقف روزانه)
@@ -38947,19 +39004,27 @@ PDF و متنی و کد و csv و json و docx و xlsx رو می‌خونم
 روی یه پیام ریپلای کن و بنویس
 <code>نخود اینو pdf کن</code>
 """),
-    _HS("⚙️ انتخاب مدل", """
-<b>⚙️ انتخاب مدل</b>
+    _HS("🎛 پنل نخود (مدل و استایل)", """
+<b>🎛 پنل نخود (مدل و استایل)</b>
 
-ربات از چند مدل هوش مصنوعی استفاده می‌کنه
+کلمهٔ <code>نخود</code> رو تنها بفرست تا پنل باز بشه
+دو بخش داره که با دو دکمهٔ بالای پنل جابه‌جا می‌شی: مدل‌ها و استایل‌ها
 
-<b>چطور استفاده کنم؟</b>
-حالت پیش‌فرض خودکاره
-اگه یه مدل کند باشه یا جواب نده، بعدی جایگزینش می‌شه
-اگه مدل خاصی رو ترجیح می‌دی یا می‌خوای استایل حرف زدنت رو عوض کنی، <code>نخود</code> رو تنها بفرست تا پنل باز بشه
+<b>بخش مدل‌ها</b>
+🤖 همهٔ مدل‌های چت، هرکدام با اسم خودش
+🔄 «خودکار (پیش‌فرض)»: به ترتیب جواب می‌گیره و اگه یکی از دسترس خارج شد، بعدی جایگزین می‌شه
+
+<b>بخش استایل‌ها</b>
+💬 عادی · 😏 لاس زدن · 😤 بی‌ادب · 😎 کول · 😈 شیطون
+استایل روی همهٔ مدل‌ها یکسان اعمال می‌شه؛ فقط لحن و سبک حرف زدن عوض می‌شه و خودِ جواب سرِ جاش می‌مونه
+
+<b>مثال</b>
+<code>نخود</code>
 
 <b>خوبه بدونی</b>
 <blockquote>انتخابت فقط برای خودته
-دکمه‌های اون منو فقط برای کسی که دستور رو زده کار می‌کنه</blockquote>
+دکمه‌های اون پنل فقط برای کسی که پنل رو باز کرده کار می‌کنه
+استایل «بی‌ادب» فحشِ معمولی به خودِ کاربر می‌ده؛ فحشِ ناموسی و توهینِ قومی هیچ‌وقت داده نمی‌شه</blockquote>
 """),
 ]))
 
@@ -62723,19 +62788,146 @@ def _gif_hint_forms(tok: str) -> set:
     return {x for x in f if len(x) >= 3}
 
 
-def _gif_hint(text: str) -> str:
-    """اگر کلمه‌های پیام کاربر با برچسب‌های یک گیف از کتابخانه جور باشد، یک خط راهنما برای عامل برمی‌گرداند ('' = نه)."""
+# ============================================================
+# سیاستِ گیف — «کِی گیف، کِی جوابِ متنی»
+#   اصلِ بنیادی: پیش‌فرض = حرف زدن. گیف فقط وقتی که دلیلش روشن باشد.
+#   سه حالتِ مجاز:
+#     asked = خودِ کاربر گیف/استیکر خواسته («گیف بفرست») یا دستورِ بازیگوش برای اجرا داده
+#             («بغلم کن»، «لیسم بزن») که گیفِ آماده‌اش در کتابخانه هست.
+#     fits  = واکنشِ اجتماعیِ خالص و کوتاه که هیچ حرفی لازم ندارد (تشکر، خنده، دست زدن،
+#             تبریک، خداحافظی، کایوموجی) و گیفِ خوبی برایش در کتابخانه هست.
+#     no    = هر چیز دیگر. شامل: سؤال، درخواست، کار، موضوع جدی، حرف زدن با ربات، پیامِ بلند،
+#             شوخی‌ای که جوابِ لفظی می‌خواهد، پیامِ حاوی فحش همراه با حرفِ دیگر.
+#   این تصمیم دو لایه دارد:
+#     ۱) لایهٔ کد: ابزارِ send_gif وقتی تصمیم «no» است اصلاً در پرامپتِ عامل نمی‌آید ⇒ مدل
+#        حتی نمی‌تواند گیف را انتخاب کند. این مهم‌ترین ترمزِ «گیفِ بی‌جا» است.
+#     ۲) لایهٔ مدل: اگر مرحلهٔ «فهمیدن» روشن باشد (AGENT_UNDERSTAND=1) نظرِ آن هم حساب می‌شود،
+#        ولی هیچ‌وقت نمی‌تواند تصمیمِ «no» را برگرداند.
+# ============================================================
+_GIF_MAX_TEXT = 60           # پیامِ بلندتر ⇒ حتماً باید متنی جواب دهد
+_GIF_REACT_MAX = 34          # واکنشِ خالص معمولاً زیر این طول است
+_GIF_MATCH_MIN = 1.6         # امتیازِ لازم برای مچِ گیف (A/B = 1.0 ، C = 0.8 ، D = 0.6)
+
+# نشانه‌هایی که یعنی «کاربر دارد با ربات حرف می‌زند / چیزی می‌خواهد» ⇒ گیف ممنوع
+_GIF_HARD_QUESTION = re.compile(
+    r"(?:[؟?]|\bچی\b|\bچه\b|چطور|چگونه|چگونه|کجا|کی\b|چند|چرا|آیا|چقدر|کیه|"
+    r"می\s?شه|میشود|هست|داره|داری|میخوام|می‌خوام|بگو|بگید|بگم|بگوی)", re.I)
+_GIF_HARD_TASK = re.compile(
+    r"(?:بفرست|فرست|بفرسته|بگو|بنویس|درست\s?(?:کن|کنش)|پیدا\s?کن|بساز|بکش|طراحی|ادیت|ترجمه|"
+    r"عکس|آهنگ|ویدیو|ویس|فایل|پی دی اف|pdf|دلار|طلا|تتر|قیمت|نمودار|کد|تابع|پروژه|لینک|ریپلای|"
+    r"خلاصه|ترجمه\s?کن|درباره\s?چی|چطوره)", re.I)
+_GIF_HARD_SERIOUS = re.compile(
+    r"(?:مرگ|میرم|بمیرم|خودکشی|خودکشی|درد|بیماری|دکتر|بیمارستان|گریه|غمگین|دلگیر|"
+    r"مشکل|اضطراب|افسرد|کمک\s?میخوام|نمیدونم\s?چی)", re.I)
+_GIF_BOT_NAME_RE = re.compile(r"(?:^|\s)نخود(?:\s|$)|@\w+", re.I)
+
+# دستورهای بازیگوش برای «اجرا کن» (کوتاه و امری)
+_GIF_ACTOUT_RE = re.compile(
+    r"(?:بغلم\s?کن|بغل\s?کن|لیسم\s?بزن|لیس\s?بزن|بوسم\s?کن|بوس\s?کن|"
+    r"نوازش\s?کن|قلقلی\s?کن|دست\s?بده|دست\s?بزن\s?به\s?من|سلام\s?کن\s?من|"
+    r"گوش\s?بده\s?به\s?من|تو\s?ی?\s*رو\s*بغل\s?کن|منو\s*بغل\s?کن)", re.I)
+
+# واکنش‌های اجتماعیِ خالص (کوتاه، بدون حرفِ اضافه)
+_GIF_REACT_RE = re.compile(
+    r"(?:^|\s)(?:تشکر|مرسی|سپاس|دستت\s?گرم|دمت\s?گرم|مرسی\s?باشه|خدا\s?خوشت\s?بیاره|"
+    r"خنده|چه\s?خنده|هههه|هاها|😂|🤣|😅|😹|😄|👍|👏|دست\s?زدن|آفرین|عالی|باریک|"
+    r"تبریک|مبارک|خداحافظ|خداحافظی|فعلا|بای|شب\s?بخیر|بگم\s?بخوابم|"
+    r"خوشحالم|خوشحال|خوشبخت|ایول|وای|عالییه|دمت\s?گرم\s?باشه|"
+    r"دوستت\s?دارم|❤️|❤|😘|🥰|💖|🎉)(?:\s|$)", re.I)
+_GIF_EMOJI_ONLY_RE = re.compile(
+    r"^[\U0001F300-\U0001FAFF\U00002600-\U000027BF\U0001F1E6-\U0001F1FF\u200c\s]+$")
+_GIF_INSULT_RE = re.compile(
+    r"(?:حروم|قاشق|بی\s?عرضه|بی\s?ادب|احمق|خشک|کص\s?کش|بی\s?شیله| loser|loser)", re.I)
+
+
+def _gif_text(st) -> str:
     try:
-        if not _gif_tool_ready():
-            return ""
-        toks = [t for t in _gif_tokens(text) if t not in _GIF_HINT_STOP]
+        q = (getattr(st, "question", "") or "")
+    except Exception:
+        q = ""
+    return str(q).strip()
+
+
+def _gif_hard_block(text: str) -> str:
+    """اگر پیام قطعاً جوابِ لفظی می‌خواهد، دلیلش را برمی‌گرداند ('' = گیف ممنون نیست)."""
+    t = (text or "").strip()
+    if not t:
+        return "empty message"
+    if len(t) > _GIF_MAX_TEXT:
+        return "message is too long for a GIF-only reply"
+    if _GIF_HARD_SERIOUS.search(t):
+        return "serious topic"
+    if _GIF_HARD_QUESTION.search(t):
+        return "question / expects an answer"
+    if _GIF_HARD_TASK.search(t):
+        return "task / asks for something"
+    if _GIF_BOT_NAME_RE.search(t):
+        return "talking to the bot by name"
+    if t.startswith("/"):
+        return "command"
+    return ""
+
+
+def _gif_explicit_ask(text: str) -> bool:
+    """«گیف بفرست»، «با گیف جواب بده»، «استیکر بده» …"""
+    t = (text or "").strip()
+    if not t:
+        return False
+    if re.search(r"(?:گیف|استیکر|استیک\s?ر|sticker|\bgif\b)", t, re.I) and re.search(
+            r"(?:بفرست|فرست|بده|بفرسته|جواب\s?بده|پاسخ\s?بده|بذار|بگذار)", t, re.I):
+        return True
+    if re.search(r"(?:با|توی)\s?گیف", t, re.I):
+        return True
+    return False
+
+
+def _gif_act_out(text: str) -> bool:
+    """دستورِ بازیگوش برای اجرا («بغلم کن»)."""
+    t = (text or "").strip()
+    if not t or len(t) > 28:
+        return False
+    return bool(_GIF_ACTOUT_RE.search(t))
+
+
+def _gif_is_emoji_only(text: str) -> bool:
+    """پیام فقط از ایموجی/نویسه‌های تزئینی ساخته شده («😂😂😂»، «❤️»)."""
+    t = (text or "").strip()
+    return bool(t) and bool(_GIF_EMOJI_ONLY_RE.match(t))
+
+
+def _gif_pure_reaction(text: str) -> bool:
+    """واکنشِ اجتماعیِ خالص: کوتاه، بدون سؤال/کار، و با محتوایِ واکنشی."""
+    t = (text or "").strip()
+    if not t or len(t) > _GIF_REACT_MAX:
+        return False
+    if _gif_hard_block(t):
+        return False
+    if _gif_is_emoji_only(t):
+        return True
+    if _GIF_REACT_RE.search(t):
+        # متنِ اضافه‌ای همراهش هست؟ (مثل «مرسی، حالا یه عکس بفرست») ⇒ متنی جواب بده
+        _rest = _GIF_REACT_RE.sub(" ", t)
+        _rest = re.sub(r"[\s\.,!؟?،,؛:…ـ\-]+", " ", _rest).strip()
+        if len(_rest) > 6:
+            return False
+        return True
+    # فقط فحش/مسخره‌ی کوتاه (بدون حرفِ دیگر) ⇒ واکنشِ محض
+    if _GIF_INSULT_RE.search(t) and len(t) <= 24 and not re.search(r"[؟?]|چی|چطور|چرا", t):
+        return True
+    return False
+
+
+def _gif_match_score(text: str):
+    """(امتیاز، کلمه‌های مچ‌شده) — همان محاسبهٔ _gif_hint ولی بدون تولید متن."""
+    try:
+        toks = [t for t in _gif_tokens(text or "") if t not in _GIF_HINT_STOP]
         if not toks:
-            return ""
+            return 0.0, []
         forms = {t: _gif_hint_forms(t) for t in toks}
-        best_row, best_sc, best_words = None, 0.0, []
+        best_sc, best_words = 0.0, []
         for r in _gif_rows():
             d = r.get("D")
-            if d is None:      # ردیف بدون D: فقط محلی حساب کن، روی ردیفِ کش‌شده چیزی ننویس
+            if d is None:
                 d = set(_gif_tokens(f"{r.get('caption', '')} {r.get('ai_text', '')} {r.get('ai_meaning', '')}"))
             sc, words = 0.0, []
             for t, fs in forms.items():
@@ -62748,14 +62940,89 @@ def _gif_hint(text: str) -> str:
                     sc += w
                     words.append(t)
             if sc > best_sc:
-                best_row, best_sc, best_words = r, sc, words
-        if best_row is None or best_sc < 0.8:
+                best_sc, best_words = sc, words
+        return best_sc, best_words[:4]
+    except Exception as e:
+        logger.debug(f"[GIF] match score failed: {_err_cause(e)}")
+        return 0.0, []
+
+
+def _gif_decision(st) -> tuple:
+    """('asked' | 'fits' | 'no', دلیل) — تصمیمِ نهاییِ گیف برای این پیام."""
+    t = _gif_text(st)
+    u = getattr(st, "understanding", None) or {}
+    # ۱) درخواستِ صریحِ گیف — همیشه مجاز (حتی اگر با «نخود» خطاب شده باشد)
+    if _gif_explicit_ask(t):
+        return "asked", "explicit GIF request"
+    # ۲) مواردِ ممنوعِ قطعی: هر چیزی که جوابِ لفظی می‌خواهد
+    hard = _gif_hard_block(t)
+    if hard:
+        return "no", hard
+    # ۳) نظرِ مرحلهٔ فهمیدن (اگر روشن باشد)
+    if u:
+        g = u.get("gif")
+        if g == "asked":
+            return "asked", "understanding: the user asked for a GIF / act-out"
+        if g == "fits":
+            if _gif_pure_reaction(t):
+                return "fits", "understanding: pure reaction"
+            return "no", "understanding: fits but the message expects words"
+        return "no", "understanding: the user expects words"
+    # ۴) بدون مرحلهٔ فهمیدن: تصمیمِ محلیِ سخت‌گیرانه
+    if _gif_act_out(t):
+        sc, _w = _gif_match_score(t)
+        if sc >= 1.0:
+            return "asked", "playful act-out + library match"
+        return "no", "playful act-out but no GIF in the library"
+    if _gif_pure_reaction(t):
+        sc, _w = _gif_match_score(t)
+        if sc >= 0.6 or _gif_is_emoji_only(t):
+            return "fits", "pure reaction"
+        return "no", "pure reaction but no good GIF match"
+    return "no", "default: answer with words"
+
+
+def _gif_hint(text: str) -> str:
+    """راهنمای «گیفِ آماده داریم» برای عامل — فقط وقتی پیام واقعاً یک دستورِ بازیگوش برای اجرا یا
+    یک درخواستِ صریحِ گیف باشد. قبلاً با هر مچِ لفظی (حتی «سلام») این خط را می‌داد و ربات را به‌جای
+    جوابِ متنی، گیف می‌فرستاد؛ حالا شرط‌ها سخت‌گیرانه است."""
+    try:
+        if not _gif_tool_ready():
+            return ""
+        t = (text or "").strip()
+        if not t:
+            return ""
+        explicit = _gif_explicit_ask(t)
+        act_out = _gif_act_out(t)
+        if not (explicit or act_out):
+            return ""
+        if _gif_hard_block(t):
+            return ""
+        sc, words = _gif_match_score(t)
+        if sc < 1.0:
+            return ""
+        best_row, best_sc = None, 0.0
+        for r in _gif_rows():
+            d = r.get("D")
+            if d is None:
+                d = set(_gif_tokens(f"{r.get('caption', '')} {r.get('ai_text', '')} {r.get('ai_meaning', '')}"))
+            row_sc = 0.0
+            forms = {w: _gif_hint_forms(w) for w in words}
+            for w, fs in forms.items():
+                for field, fw in (("A", 1.0), ("B", 1.0), ("C", 0.8), ("D", 0.6)):
+                    ts = r[field] if field != "D" else d
+                    if any((f in ts) or any(_gif_match(f, x) for x in ts) for f in fs):
+                        row_sc = max(row_sc, fw)
+                        break
+            if row_sc > best_sc:
+                best_row, best_sc = r, row_sc
+        if best_row is None:
             return ""
         note = (best_row.get("ai_meaning") or best_row.get("caption") or best_row.get("ai_tags") or "")[:140].replace("\n", " ")
-        return (f"- GIF LIBRARY MATCH: words of the user's message ({' / '.join(best_words[:3])}) match the tags of a GIF in the library"
-                f"{(' [about that GIF: ' + note + ']') if note else ''}. If the user is asking you to do, show, send or act out that thing "
-                "(a playful command or request, not a question that needs real information), answer with send_gif: explicit=true and "
-                "keywords = those words plus their English meaning.")
+        return (f"- GIF LIBRARY MATCH: the user asked for a GIF / asked you to act something out "
+                f"(words matched: {' / '.join(words[:3])}){(' [about that GIF: ' + note + ']') if note else ''}. "
+                "In THIS case only, answer with send_gif: explicit=true and keywords = those words plus their English meaning. "
+                "This line does NOT apply to any other kind of message.")
     except Exception as e:
         logger.debug(f"[GIF] hint failed: {_err_cause(e)}")
         return ""
@@ -65414,7 +65681,24 @@ HOW TO THINK
 8j. CALLING PEOPLE. When the user asks you to tell / call / invite / welcome / remind a MEMBER of this group (به X بگو بیاد، X رو صدا کن، به X خوش‌آمد بگو، بهش بگو آنلاین شه), use mention_user at step 1 with the name as written and a short friendly message to THEM. Questions about a person (X کیه؟، X چی گفت؟) are answer, not mention_user.
 8k. SPORTS. Scores, results, live scores, fixtures and «the last / previous / yesterday / tonight game» of a football or basketball team («بازی قبلی چند چند شد», «پرسپولیس چی شد», «رئال دیشب برد؟», «بازی امشب کیه») = call `sports` at step 1, then `answer`. Never answer a score from memory. Pass `when` and, if a team or country is known from the message, the replied-to message or the recent chat (the chat memory counts: if the group was just talking about a team, that is the team), pass `team` in Latin spelling. NEVER ask the user which team when the chat already hints at one. If no team can be found anywhere, still call `sports` with when=last and NO team: the writer then lists the latest results and asks which one in one last line. A short reply such as «اخری», «آخرین», «همونی که دیشب بود», «پرسپولیس», «نه تیم ملی» to a question the bot just asked about a game IS a sports follow-up: merge it with the earlier question (use the replied-to message and its chain) and call `sports` again; never ask the same question twice. Sports NEWS (transfers, injuries, coaches, rumours, opinions, standings stories) = web_search with fresh=true, then `answer`.
 8l. REACTIONS (the small emoji under a Telegram message). (A) When the user asks YOU to put a reaction on a message, in any wording («ری‌اکشن قلب بزن», «روی پیامم بوس بزن», «یه آتیش بزن بهش», «بوسم کن», «روی پیام ایشون لایک بزن»), call `react` at step 1: emoji = what they asked for (قلب=❤ بوس=😘 ماچ=💋 آتیش=🔥 لایک=👍 دیسلایک=👎 خنده=😁 قهقهه=🤣 گریه=😭 تشویق=👏 عاشق=😍 تبریک=🎉); target = mine (the user's own message; default) / reply (the message they replied to, when they say «روی این / اون / پیام ایشون / پیامش» and a REPLY exists) / previous or previous_mine («پیام قبلی»). Telegram lets a bot set only ONE reaction per message: pick the first or best one. Never put 🤬 🖕 💩 🤮 🤡 😡 on another person's message. If the user only wants the reaction, nothing else is sent; add `text` (one very short Persian line) only when they ALSO asked for words. A request to react is never `answer`. (B) On ANY turn you may add the optional top-level key "react" with ONE emoji when the user's last message clearly shows a feeling toward you or the chat; the bot then reacts on their message by itself, no tool needed: thanks / praise / love / affection -> ❤ 😘 🥰 🙏 🔥 👏 😍; swearing at or insulting you -> 😐 (mild) or 🤬 (heavy); a joke -> 😁 🤣; sadness or hurt -> 🤗 😢; congratulations / good news -> 🎉 🏆; goodnight -> 😴; shock -> 🤯 😱. Judge by MEANING (slang, typos, Finglish, sarcasm: «ممنون که اشتباه گفتی» is NOT thanks). Most turns (questions, tasks, plain chat) have NO "react" key; never add it when the user talks about suicide or self-harm. Allowed emojis only: 👍 👎 ❤ 🔥 🥰 👏 😁 🤔 🤯 😱 🤬 😢 🎉 🤩 🙏 👌 😍 🤣 💯 🏆 💔 🤨 😐 💋 😘 😎 🤗 🫡 😴 😭 😡 🗿 👀 🤝 🍾 😇 🙈 😈.
-8m. GIF REPLIES. When the tool send_gif is listed, the bot owns a library of reaction GIFs. When the user's message is a pure social or emotional signal that needs NO information from you, answer with ONE GIF and NO words: thanks («مرسی نخود», «دمتم گرم»), swearing at you or insulting you, mocking or teasing you, laughing, praise or applause, greeting, goodbye / goodnight, congratulations, venting that is only a feeling, a playful provocation, a short reaction to something funny. Also when the user asks for a GIF in any wording («یه گیف بفرست», «با گیف جواب بده», «گیف خنده») : then explicit=true. Pick `mood` from the list in the tool description and give `keywords` (3-8 words, Persian and English) for the feeling, gesture or subject the GIF should show. Judge by MEANING (slang, typos, sarcasm: «ممنون که اشتباه گفتی» or a mocking «آفرین» is teasing, not thanks). Do NOT use send_gif when the message also asks a question or a task, needs information, a picture, a file, a song, a map, code, a translation or advice; when it is serious (illness, grief, loss, fear, crisis, anything about suicide or self-harm); when the user wants a written answer; or when a real explanation is needed even though the user is rude (then `answer`). If send_gif returns an ERROR (no suitable GIF / disabled in this group) continue with `answer` or `finish`. send_gif sends the GIF itself and ends the job, so never add tools after it. You may still add the optional react key on the same turn. A GIF replaces ALL your words, so it is the EXCEPTION: when the person is talking TO you and expects you to say something (a question, a chat, news, a story, an opinion, a reply to your own message, «سلام نخود حالت چطوره»), ALWAYS use `answer` with words, even if the mood is playful. Use send_gif only when the UNDERSTANDING block says "gif-only reply allowed" is asked or fits; when it says no, never use send_gif. ALSO use send_gif (explicit=true) when ENVIRONMENT contains a GIF LIBRARY MATCH line and the user is clearly asking you to do or act out that thing for them (a short playful command such as «لیسم بزن» / «بغلم کن» / «بوسم کن»): the library has a GIF for exactly that, so send it instead of asking what they mean or searching the web; never ask «منظورت چیه» about such a command. If send_gif is not in the tool list, these messages are handled as before.
+8m. GIF REPLIES — THE DEFAULT IS WORDS, NOT A GIF. A GIF replaces ALL your words, so it is the EXCEPTION, not a shortcut.
+WHEN a GIF is correct (only these three):
+  (1) EXPLICIT — the user asked for a GIF/sticker («یه گیف بفرست», «با گیف جواب بده», «استیکر بده»): send_gif with explicit=true.
+  (2) ACT-OUT COMMAND — a short playful command to perform something («بغلم کن», «لیسم بزن», «بوسم کن») AND the library has that GIF: send_gif with explicit=true.
+  (3) PURE REACTION — a VERY short social signal that needs no words at all (thanks, laughter, applause, praise, congratulations, goodnight, goodbye, a kiss/heart emoji, a very short tease) AND the library has a matching GIF: send_gif.
+WHEN a GIF is WRONG — answer with words instead (this list wins over everything above):
+  • The user asks a question, asks for information, an opinion, an explanation, advice or a translation.
+  • The user asks for anything to be done: picture, edit, song, file, map, code, price, weather, search, reading a link, group settings.
+  • The message is more than one short line, or mixes a reaction with anything else («مرسی، حالا دلار چنده»).
+  • The message is addressed TO you («نخود ...»): the person expects you to TALK, so talk.
+  • The topic is serious (illness, death, grief, fear, crisis, self-harm): never a GIF.
+  • The user is rude or insulting you but also says anything else: a GIF alone would ignore what they said — answer with words (you may still be sassy).
+  • You are not sure: if unsure, answer with words.
+Judge by MEANING, not keywords (slang, typos, sarcasm): «ممنون که اشتباه گفتی» is teasing, «آفرین» after a wrong answer is sarcasm — both need words, not a GIF.
+Pick `mood` from the list in the tool description and give `keywords` = 3-8 words (Persian and English) for the feeling/gesture/subject the GIF should show.
+If send_gif returns an ERROR (no suitable GIF / disabled in this group) continue with `answer` or `finish`. send_gif sends the GIF itself and ends the job, so never add tools after it. You may still add the optional react key on the same turn.
+A "GIF LIBRARY MATCH" line in ENVIRONMENT means the user asked for a GIF or asked you to act something out that the library has — use send_gif in THAT case only; it never applies to any other kind of message.
+If send_gif is not in the tool list, these messages are handled as before.
 8p. CODE, DATA AND SECURITY WORK (when the fix_code / code_workspace / run_code / edit_code / analyze_data / audit_code tools are listed). FIXING AN ATTACHED CODE FILE: when the user attaches a .py (or any code) file and asks for it to be reviewed / debugged / fixed / cleaned / delivered («این فایل رو کامل بررسی کن»، «باگ‌ها رو درست کن»، «نسخهٔ اصلاح‌شده رو بفرست»), call fix_code at step 1 - it runs the file and its tests, fixes the real bugs, verifies, and SENDS the corrected file back as a download. Never answer that request with advice in the chat and never paste the whole file as text when the user asked for a file. WORK ON REAL FILES: when the user attached a project, a zip, a spreadsheet or a code file and asks for something done to it («این کد رو درست کن»، «این پروژه رو بررسی کن»، «این اکسل رو تحلیل کن»، «این کد امنیت داره؟»), start with code_workspace action=setup (it unpacks the attachments and lists the real files) and work ONLY on what it returns - never guess the project structure, never invent file names or content. Then: run_code to run the tests or the program (the sandbox has time/memory limits and NO network, so install/curl will fail - say so instead of retrying), edit_code to change files (write / replace / diff), run_code again to verify, and report the real command output. DATA: for any question about a csv/xlsx/json table call analyze_data first (it gives the profile, the automatic insights and sends a chart), and use run_code with pandas for the specific computation the user asked for; answer with the numbers the code produced, never with numbers you imagined. SECURITY: audit_code is the only correct way to answer a security question about attached code - it returns the risk score, the leaked keys (masked), the dangerous patterns and the dependency vulnerabilities from the live OSV database; report what it found and, if it found nothing serious, say that plainly. Keep the user-facing answer in Persian and short: what you did, what the real output was, what to fix first. NEVER claim a test passed, a file was fixed or a vulnerability was found unless the tool output says so.
 
 8n. QUESTIONS ABOUT WHAT YOU CAN DO. When the user asks WHETHER you can / have / do something («تو قابلیت ارسال عکس داری؟», «از پینترست عکس میفرستی؟», «میتونی فایل بسازی؟», «ویس بلدی؟») or what you can do at all, they want a YES/NO and how to ask for it, NOT the action itself. That is `answer` at step 1: the writer knows the bot's features. NEVER run find_pictures, make_image, send_song, make_file ... to 'demonstrate' it, NEVER invent a subject (cat, flower ...) and NEVER search for the name of a service (Pinterest, Spotify ...) as if it were the subject of a picture. A request is an action only when it asks for a concrete result (a subject, link, file, number): «یه عکس گربه بده». A polite request WITH a concrete subject («میتونی یه عکس گربه بفرستی؟») is an action; the same sentence with NO subject («میتونی عکس بفرستی؟») is a capability question. HOW TO SEE THE HELP («راهنما رو چجوری ببینم؟», «دستورات ربات چیه؟», «منوی راهنمای گروه کجاست؟») is `answer` too: the writer knows the exact command; in a group it is /راهنما (WITH the slash). «راهنما گروه» or a bare «راهنما» does NOT work in a group; never tell the user to send those.
@@ -65513,11 +65797,13 @@ User: «نخود بوسم کن» -> {"thought":"wants a kiss reaction and a word
 User: «نخود مرسی عزیزم، دمت گرم» -> {"thought":"thanks and affection","action":"answer","args":{},"react":"❤"}
 User: «نخود خفه شو احمق» -> {"thought":"insult","action":"answer","args":{},"react":"🤬"}
 User: «نخود ممنون که اشتباه گفتی» -> {"thought":"sarcasm, not thanks","action":"answer","args":{}}
-User: «نخود مرسی عزیزم دمت گرم» (only thanks) -> {"thought":"pure thanks, no info needed: GIF only","action":"send_gif","args":{"mood":"thanks","keywords":"تشکر مرسی دمت گرم thanks love"}}
-User: «نخود تو خیلی بی‌عرضه‌ای» -> {"thought":"insult at me: answer with a sassy GIF, no words","action":"send_gif","args":{"mood":"insult","keywords":"توهین ضایع تیکه savage burn shade"},"react":"😐"}
-User: «نخود جواب قبلیت عالی بود، آفرین 👏» (sarcastic, after a wrong answer) -> {"thought":"sarcasm: tease back with a GIF","action":"send_gif","args":{"mood":"mock","keywords":"طعنه کنایه سرخورده sarcasm slow clap eyeroll"}}
-User: «نخود یه گیف بفرست بخندیم» -> {"thought":"explicit GIF request","action":"send_gif","args":{"mood":"laugh","keywords":"خنده دار funny lol","explicit":true}}
-User: «نخود لیسم بزن» with ENVIRONMENT GIF LIBRARY MATCH (لیس) -> {\"thought\":\"playful command, library has this GIF\",\"action\":\"send_gif\",\"args\":{\"mood\":\"cool\",\"keywords\":\"لیس زدن لیسیدن lick licking\",\"explicit\":true}}\nUser: «نخود شب بخیر» -> {"thought":"goodnight: GIF only","action":"send_gif","args":{"mood":"goodnight","keywords":"شب بخیر خواب goodnight sleep"}}
+User: «یه گیف بفرست بخندیم» (explicit GIF request, no other content) -> {"thought":"explicit GIF request","action":"send_gif","args":{"mood":"laugh","keywords":"خنده دار funny lol","explicit":true}}
+User: «لیسم بزن» with ENVIRONMENT GIF LIBRARY MATCH (لیس) -> {\"thought\":\"playful act-out command, library has this GIF\",\"action\":\"send_gif\",\"args\":{\"mood\":\"cool\",\"keywords\":\"لیس زدن لیسیدن lick licking\",\"explicit\":true}}
+User: «دمت گرم 🙏» (pure reaction, one short line, no words expected) -> {"thought":"pure thanks, a GIF says it all","action":"send_gif","args":{"mood":"thanks","keywords":"تشکر مرسی دمت گرم thanks"}}
+User: «نخود تو خیلی بی‌عرضه‌ای» -> {"thought":"insult at me: they are talking TO me, answer with words","action":"answer","args":{},"react":"😐"}
+User: «نخود جواب قبلیت عالی بود، آفرین 👏» (sarcastic, after a wrong answer) -> {"thought":"sarcasm: tease back with WORDS","action":"answer","args":{}}
+User: «نخود شب بخیر، فردا دربارهٔ اون قیمت حرف بزنیم» -> {"thought":"goodbye plus a plan: words needed","action":"answer","args":{}}
+User: «نخود مرسی، حالا بگو دلار چنده» -> {"thought":"thanks AND a real question: words needed","action":"answer","args":{"market_data":true},"react":"❤"}
 User: «نخود مرسی، حالا بگو دلار چنده» -> {"thought":"thanks AND a real question: words needed","action":"answer","args":{"market_data":true},"react":"❤"}
 User replies to YOUR message: «نخود این جوابتو کوتاه‌تر کن» -> {"thought":"edit my replied message into a shorter version","action":"edit_message","args":{"target":"reply","text":"<the shorter version of that message>","note":"کوتاهش کردم ✂️"}}
 Right after YOUR answer with a wrong number, user: «نه 3 تا بود نه 2 تا، درستش کن» -> {"thought":"user corrects my last answer; fix that message in place","action":"edit_message","args":{"target":"last","text":"<the full corrected message>","note":"درستش کردم"}}
@@ -65535,6 +65821,15 @@ TELEGRAM TEXT EFFECTS (where and which). Everything the user reads is sent as Te
 - <a href="https://...">name</a> for a named link.
 Rules: close every tag, no nesting tangles, no other tags inside a code block, markdown ** __ # and bullets do nothing (they are stripped), plain short chat gets no effects at all.
 """
+
+
+_AGENT_SWORE_LIMIT = (
+    "\nSWEARING (hard rule, applies to every style): the «حروم» family is always forbidden — «حروم», «حروم زاده», «حروم لقمه», «حروم وارث», "
+    "«جندپارگی» and every word of that family — and never use ethnic, racial or gendered slurs against anyone. "
+    "In the normal / flirtatious / cool / mischievous styles do not swear at all (neither mild nor crude). "
+    "Crude Persian swearing, cheeky taunts and personal insults are allowed ONLY when the user has picked the «بی‌ادب» (rude) style, "
+    "and even then only aimed at that user himself — never at a third party and never at yourself.\n"
+)
 
 
 def _agent_system_prompt(tools: dict) -> str:
@@ -65558,6 +65853,7 @@ def _agent_system_prompt(tools: dict) -> str:
                 "Pinterest pin link to get that picture. If the user clearly asks to CREATE a picture, make_image is still right.\n"
             )
         p += _AGENT_FX_NOTE
+        p += _AGENT_SWORE_LIMIT
         _AGENT_PROMPT_CACHE[key] = p
     return p
 
@@ -65746,6 +66042,9 @@ def _agent_prune_note(dropped: set) -> str:
         lines.append("- read_file, pptx_to_pdf, fix_code, code_workspace, run_code, edit_code, analyze_data, audit_code: no document is attached or replied to.")
     if "read_link" in dropped:
         lines.append("- read_link: no link was shared in the message, the reply or the recent chat.")
+    if "send_gif" in dropped:
+        lines.append("- send_gif: this message is not a GIF-only moment — the user expects WORDS. Answer with `answer` (or `finish`). "
+                     "Do not describe or promise a GIF either.")
     return (_AGENT_PRUNE_NOTE_HEAD + "\n".join(lines) + "\n" + _AGENT_PRUNE_NOTE_TAIL) if lines else ""
 
 
@@ -66006,9 +66305,9 @@ kind=question: asks for information, an opinion, an explanation, advice, a trans
 kind=request: asks the bot to DO or PRODUCE something concrete beyond writing a reply: look something up / fetch current data, read a link or file, look at or make or edit a picture, send a song / gif / picture / file, find a place, run code, change group settings (mute / ban / pin ...), or fix / shorten / extend / rewrite one of the bot's OWN earlier messages in place.
 "tasks" (kind=request only, otherwise []): list the separate asks the person made, at most 4, in the order they want them. Two different results wanted in one message (a picture AND a song; a map AND a file; a file AND a written answer; pin it AND mute him) are separate tasks. ONE ask that only needs several internal steps (open a link, look at its picture, then draw one like it) is ONE task. Never split one ask into sub-steps and never add a task nobody asked for. Written explanations / translations / opinions asked next to an action are their own task.
 "gif" decides whether the bot may answer with ONLY a reaction GIF / sticker and no words at all:
- asked = the person explicitly asks for a GIF / sticker, or gives a playful command to act out (hug me, kiss me, slap me ...).
- fits = a pure social / emotional signal that expects NO words back and is fully answered by a funny reaction: thanks, laughing, applause, praise, goodbye / goodnight, congratulations, teasing.
- no = EVERYTHING else. Above all: the person is talking TO the bot and expects a spoken answer (a question, «سلام نخود حالت چطوره», telling news or a story, asking an opinion, continuing a conversation, replying to the bot's own words, mentioning something and wanting the bot's take), anything that asks for information or a task, anything serious or sad. If unsure → "no".
+ asked = the person explicitly asks for a GIF / sticker («یه گیف بفرست», «با گیف جواب بده») or gives a short playful command to act out (hug me, kiss me, lick me ...).
+ fits = a VERY short pure social / emotional signal (roughly one short line, ~25 characters or less) that expects NO words back and is fully answered by a funny reaction: plain thanks, laughing, applause, praise, goodbye / goodnight, congratulations, a kiss/heart emoji. It must NOT contain anything else (no question, no request, no second sentence, no news, no story, no opinion, no mention of the bot's name).
+ no = EVERYTHING else. Above all: the person is talking TO the bot and expects a spoken answer (a question, «سلام نخود حالت چطوره», telling news or a story, asking an opinion, continuing a conversation, replying to the bot's own words, mentioning something and wanting the bot's take), anything that asks for information or a task, anything serious or sad, anything longer than one short line, and anything that mixes a reaction with more content («مرسی، حالا دلار چنده»). If unsure → "no".
 Mentioning or naming a thing is NEVER a request for it. If you are unsure between chat and question, or between question and request, choose the MIDDLE one (question).
 kind=chat is a strong claim (every tool gets closed for this message), so choose it ONLY when you are sure nothing is asked of the bot. A short, sloppy, slangy or half-finished sentence that could be an order or a wish addressed to the bot (or that continues an earlier order to it) is NOT chat."""
 
@@ -66265,7 +66564,21 @@ def _agent_run(msg, reply_msg, question, hist, wait_msg, uid, urls, lr_fut, has_
     tools = _agent_tool_table()                  # جدولِ کامل: برای اجرا و اعتبارسنجیِ ابزارِ انتخابیِ مدل
     st = _AgentState(msg, reply_msg, question, hist, wait_msg, uid, urls, lr_fut, has_img)
     st.__dict__["own_img"] = bool(own_img)
+    st.trace = _trace_start(st)                  # کارتِ زنده با دکمهٔ «لغو»
+    if force_note:
+        st.sysnotes.append((1, force_note))      # v5.0.7: بازبینِ «ردِ اشتباه» می‌گوید این پیام درخواست است و ابزار باید اجرا شود
+    st.understanding = None if force_note else _agent_understand(st)     # اول معنیِ پیام فهمیده می‌شود، بعد تصمیم
+    # ── سیاستِ گیف: پیش‌فرض جوابِ متنی است. اگر تصمیم «no» باشد، ابزارِ send_gif اصلاً به پرامپت نمی‌آید
+    #    ⇒ مدل حتی گزینهٔ گیف را نمی‌بیند و نمی‌تواند بی‌جا گیف بفرستد.
+    try:
+        _gif_dec, _gif_why = _gif_decision(st)
+    except Exception as _ge:
+        _gif_dec, _gif_why = "no", f"decision failed: {_err_cause(_ge)}"
+    st.__dict__["gif_decision"] = _gif_dec
     ptools = _agent_filter_tools_for(st, tools)  # v6: فقط ابزارهای مرتبط با این پیام وارد پرامپتِ قدم 1 می‌شوند
+    if _gif_dec == "no" and "send_gif" in ptools:
+        ptools = {k: v for k, v in ptools.items() if k != "send_gif"}
+        logger.info(f"[GIF] send_gif از پرامپت حذف شد — دلیل: {_gif_why}")
     system = _agent_system_prompt_v2(ptools, tools)
     # استایلِ حرف زدنِ کاربر (پنل «نخود») — لحنِ متنِ نهاییِ عامل را هم عوض می‌کند
     _sty_blk = _ai_style_block(uid, "en")
@@ -66273,10 +66586,6 @@ def _agent_run(msg, reply_msg, question, hist, wait_msg, uid, urls, lr_fut, has_
         system += "\n\n" + _sty_blk
     if len(ptools) != len(tools):
         logger.info(f"[AGENT] پرامپت هرس شد: حذف {sorted(set(tools) - set(ptools))}")
-    st.trace = _trace_start(st)                  # کارتِ زنده با دکمهٔ «لغو»
-    if force_note:
-        st.sysnotes.append((1, force_note))      # v5.0.7: بازبینِ «ردِ اشتباه» می‌گوید این پیام درخواست است و ابزار باید اجرا شود
-    st.understanding = None if force_note else _agent_understand(st)     # اول معنیِ پیام فهمیده می‌شود، بعد تصمیم
     seen_calls = {}            # sig -> شمارهٔ قدم
     unk_nudges = skip_nudges = 0
     t0 = time.time()
@@ -66325,21 +66634,21 @@ def _agent_run(msg, reply_msg, question, hist, wait_msg, uid, urls, lr_fut, has_
             logger.info(f"[AGENT] قدم {step}: ابزارِ نامعتبر → answer")
         _u = getattr(st, "understanding", None)
         if act == "send_gif":
-            # گیف جای «همهٔ کلمات» را می‌گیرد؛ فقط وقتی مجاز است که فهمِ پیام بگوید گیف خواسته شده یا واکنشِ محضِ اجتماعی است.
-            # اگر مرحلهٔ فهمیدن در دسترس نبود هم نمی‌فرستیم (گیفِ بی‌جا بدتر از جوابِ متنی است).
-            if _u is None:
-                # v6: مرحلهٔ فهمیدن خاموش است (یا جواب نداد) ⇒ تصمیمِ قدم 1 معتبر است. گیفِ صریح (args.explicit) یا مچِ کتابخانه
-                # (_gif_hint) که مجاز است؛ در سایر موارد هم همان تصمیمِ مدل اجرا می‌شود (پرامپت در ENVIRONMENT می‌گوید فقط برای
-                # درخواستِ صریح / واکنشِ محضِ اجتماعی).
-                try:
-                    _why_gif = ("explicit" if _agent_flag(args.get("explicit")) else
-                                ("gif-library-match" if _gif_hint(st.question or "") else "step-1 decision"))
-                except Exception:
-                    _why_gif = "step-1 decision"
-                logger.info(f"[AGENT] send_gif مجاز (بدون مرحلهٔ فهمیدن): {_why_gif}")
-            elif _u.get("gif") not in ("asked", "fits"):
+            # گیف جای «همهٔ کلمات» را می‌گیرد ⇒ فقط وقتی مجاز است که سیاستِ گیف اجازه داده باشد
+            # (asked = خواسته/دستورِ بازیگوش، fits = واکنشِ خالصِ کوتاه). در هر حالتِ دیگری جوابِ متنی می‌رود.
+            _gif_ok = (st.__dict__.get("gif_decision") or "no")
+            if _gif_ok not in ("asked", "fits"):
+                logger.info(f"[GIF] send_gif رد شد (سیاست: {_gif_ok}) → جوابِ متنی")
+                act, args = "answer", {}
+            elif _u is not None and _u.get("gif") not in ("asked", "fits"):
                 logger.info(f"[UNDERSTAND] send_gif رد شد: کاربر جواب حرفی می‌خواهد ({(_u or {}).get('meaning')!r}) → answer")
                 act, args = "answer", {}
+            else:
+                try:
+                    _why_gif = ("explicit" if _agent_flag(args.get("explicit")) else _gif_ok)
+                except Exception:
+                    _why_gif = _gif_ok
+                logger.info(f"[AGENT] send_gif مجاز: {_why_gif}")
         elif _u and _u["kind"] == "chat" and act not in _AGENT_FREE_TOOLS:
             # «chat» فقط نظرِ اول است، نه قفل: نظرِ دوم تصمیم می‌گیرد؛ اگر کاربر واقعاً چیزی خواسته بود ابزار اجرا می‌شود
             if _agent_chat_veto(st, act, args, str(d.get("thought") or "")):
