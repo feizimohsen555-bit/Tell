@@ -5937,7 +5937,12 @@ def _fam_direct_mp3(url: str, out_dir: str, referer: str, max_bytes: int, deadli
     import requests as _rq
     if not os.path.isdir(out_dir):
         os.makedirs(out_dir, exist_ok=True)
-    hdr = {"User-Agent": _FAM_DIRECT_UA, "Referer": referer or url, "Accept": "audio/mpeg,audio/*;q=0.9,*/*;q=0.5"}
+    # هدرِ Referer باید ASCII باشد (آدرسِ صفحه‌های فارسی مثل «…/دانلود-آهنگ-…/» کُدِگذاری می‌شود)
+    try:
+        _ref = _fam_up.quote(str(referer or url), safe="/:%?=&+")
+    except Exception:
+        _ref = ""
+    hdr = {"User-Agent": _FAM_DIRECT_UA, "Referer": _ref, "Accept": "audio/mpeg,audio/*;q=0.9,*/*;q=0.5"}
     path = os.path.join(out_dir, f"fam_direct_{abs(hash(url)) % 10**8}.mp3")
     left = (deadline - time.monotonic()) if deadline else 60.0
     if left < 4:
@@ -57835,7 +57840,7 @@ _FULLSONG_MAX_BYTES = _env_int_simple("FULL_SONG_MAX_MB", 45, 5, 49) * 1024 * 10
 _FULLSONG_DL_MAX_BYTES = _env_int_simple("FULL_SONG_DL_MAX_MB", 100, 10, 400) * 1024 * 1024
 _FULLSONG_MAX_SEC = _env_int_simple("FULL_SONG_MAX_MIN", 12, 1, 30) * 60
 _FULLSONG_MIN_SCORE = 0.7
-_FULLSONG_BUDGET_SEC = 115
+_FULLSONG_BUDGET_SEC = 135
 _FULLSONG_SEM = threading.Semaphore(2)
 # سایت‌های موزیک فارسی (ماژول fa_music.py)
 _FAMUSIC_ON = os.environ.get("FA_MUSIC", "1").strip().lower() not in ("0", "false", "off", "no")
@@ -58297,6 +58302,163 @@ def _fs_skel_ratio(a: str, b: str) -> float:
     return _dl.SequenceMatcher(None, ka, kb).ratio()
 
 
+# ── «نتیجهٔ اپل را ببر سرچ کن» ──────────────────────────────────────────────
+#   فایلِ «کامل» باید دستِ‌کم ۱.۵ مگابایت باشد (پیش‌نمایشِ ۳۰ ثانیه‌ایِ ۳۲۰ ≈ ۴۰۰KB است)
+#   و اگر ffmpeg باشد، دستِ‌کم ۵۵ ثانیه طول بکشد. هر چیز کوچک‌تر/کوتاه‌تر = دمو ⇒ رد.
+_FULLSONG_MIN_FULL_BYTES = 1_500_000
+_FULLSONG_MIN_FULL_SEC = 55
+_FULLSONG_BAD_FILE_RE = re.compile(
+    r"(?:^|[^a-z])(?:preview|sample|demo|snippet|teaser|intro|ringtone|short|remix|mix|live|cover|karaoke|instrumental|edit)(?:[^a-z]|$)"
+    r"|تیزر|نمونه|پیش.?نمایش|ریمیکس|میکس|کاور|لایو|زنده|بی.?کلام|تکه.?اوت|کوتاه|موزیک.?ویدیو|سینت|تست|audition",
+    re.I)
+
+
+def _fullsong_web_full(titles, artists, tmpd, deadline):
+    """«نتیجهٔ اپل/شناسایی را ببر سرچ کن» ← فایلِ کاملِ آهنگ از وب.
+
+    تضمینِ «نسخهٔ کامل بودن»:
+      • حجمِ فایل ≥ ۱.۵MB  (پیش‌نمایشِ ۳۰ ثانیه‌ای ۳۲۰ حدودِ ۴۰۰KB است ⇒ دمو رد می‌شود)
+      • اگر ffmpeg نصب باشد: مدتِ فایل بین ۵۵ ثانیه و سقفِ مجاز (دمو/تیزر رد می‌شود)
+      • نامِ فایل/مسیر نباید نشانهٔ پیش‌نمایش/ریمیکس/لایو داشته باشد
+      • نامِ آهنگ باید با عنوانِ خواسته‌شده بخواند (فازی/آوایی)
+
+    → (مسیرِ فایل، اسمِ آهنگ، خواننده، نامِ سایت) | None"""
+    if not _FULLSONG_ON:
+        return None
+    t_all, a_all = [], []
+    for t in (titles or []):
+        t = str(t or "").strip()
+        if t and t not in t_all:
+            t_all.append(t)
+    for a in (artists or []):
+        a = str(a or "").strip()
+        if a and a not in a_all:
+            a_all.append(a)
+    if not t_all:
+        return None
+    queries = []
+
+    def _add(q):
+        q = re.sub(r"\s+", " ", str(q or "")).strip()
+        if q and q not in queries:
+            queries.append(q)
+
+    for t in t_all:                                  # نامِ فارسی ⇒ سایت‌های دانلودِ ایرانی
+        for a in a_all:
+            if _fam_has_persian(t) or _fam_has_persian(a):
+                _add(f"دانلود آهنگ {t} {a}")
+                _add(f"{t} {a} mp3 320")
+            else:                                    # نامِ لاتینِ اپل ⇒ نتیجهٔ بین‌المللی
+                _add(f"{t} {a} mp3 320")
+                _add(f"download {t} {a} mp3")
+    urls = []
+    for q in queries[:5]:
+        if time.monotonic() > deadline - 14:
+            break
+        try:
+            rows = _fam_web_search(q, 10)
+        except Exception as e:
+            logger.info(f"[FULLSONG-WEB] سرچ خطا :: {_err_cause(e)}")
+            rows = []
+        logger.info(f"[FULLSONG-WEB] «{q[:60]}» → {len(rows or [])} نتیجه")
+        for u, txt in (rows or []):
+            u = str(u or "").strip()
+            if not u or _fam_skip_host(u):
+                continue
+            if "archive.org" in _fam_host(u):        # آرشیو ⇒ کارِ _fullsong_ia (با چکِ مجوز)
+                continue
+            if u not in [x[0] for x in urls]:
+                urls.append((u, str(txt or "")[:200]))
+        if len(urls) >= 12:
+            break
+    if not urls:
+        logger.info("[FULLSONG-WEB] هیچ لینکی از سرچ نیامد")
+        return None
+    # ── صفحه‌ها را باز می‌کنیم و لینکِ صوتیِ داخلشان را درمی‌آوریم
+    cands = []
+    for u, txt in urls[:12]:
+        if time.monotonic() > deadline - 12:
+            break
+        try:
+            if _FAM__DIRECT_AUDIO_RE.match(u):
+                cands.append((u, "", txt, u))
+                continue
+            st, html = _fam_fetch_page(u, "", deadline)
+            if not (st == 200 and html):
+                continue
+            meta = _fam_parse_page_meta(html)
+            for m in (_fam_media_links(html, u) or []):
+                mu = m.get("url") if isinstance(m, dict) else m
+                if not mu:
+                    continue
+                cands.append((mu, u, " ".join([meta.get("og", ""), meta.get("title", ""), meta.get("desc", ""), txt]), u))
+        except Exception as e:
+            logger.info(f"[FULLSONG-WEB] صفحه خطا :: {_err_cause(e)}")
+    logger.info(f"[FULLSONG-WEB] {len(cands)} لینکِ صوتی از {len(urls[:12])} صفحه")
+    # بهترین کیفیت اول (۳۲۰ قبل از ۱۲۸)
+    try:
+        cands.sort(key=lambda c: -_fam_quality(c[0]))
+    except Exception:
+        pass
+    # ── فیلترِ «کامل بودن» + «همین آهنگ بودن»
+    seen_u = set()
+    for mu, page_u, hay, src in cands:
+        if time.monotonic() > deadline - 8:
+            break
+        if mu in seen_u:
+            continue
+        seen_u.add(mu)
+        low = str(mu or "").lower()
+        if not re.search(r"\.(mp3|m4a|opus|aac)(?:\?|#|$)", low):
+            continue
+        fname = _fam_fname_of(mu)
+        if not fname:
+            continue
+        if _FULLSONG_BAD_FILE_RE.search(fname) or _FULLSONG_BAD_FILE_RE.search(low):
+            continue
+        if _fam_archive_hit(hay, False):
+            # فقط متن/عنوانِ صفحه بررسی می‌شود: مسیرِ خودِ فایل روی CDNها («/Music/…») گلچین نیست
+            continue
+        if not _fam_name_matches(fname, t_all):
+            # نامِ فایل ممکن است با املای دیگری باشد ⇒ آوایی هم امتحان می‌کنیم
+            _fw = [w for w in _fam_tokens(fname) if len(w) >= 3]
+            if not any(_fs_skel_ratio(w, t) >= 0.8 for w in _fw for t in t_all):
+                continue
+        logger.info(f"[FULLSONG-WEB] نامزد: {fname[:60]!r} ← {src[:50]}")
+        try:
+            dl = _fam_direct_mp3(mu, tmpd, page_u or src,
+                                 min(_FULLSONG_DL_MAX_BYTES, _FULLSONG_MAX_BYTES), deadline)
+        except Exception as e:
+            logger.info(f"[FULLSONG-WEB] دانلود خطا :: {_err_cause(e)}")
+            dl = None
+        if not dl:
+            continue
+        path, size = dl[0], int(dl[1] or 0)
+        if size < _FULLSONG_MIN_FULL_BYTES:
+            logger.info(f"[FULLSONG-WEB] حجم {size // 1024}KB ⇒ احتمالاً دمو/نمونه، رد شد")
+            continue
+        dur = 0.0
+        try:
+            dur = float((_song_probe(path) or (0.0, False))[0] or 0.0)
+        except Exception:
+            dur = 0.0
+        if dur and dur < _FULLSONG_MIN_FULL_SEC:
+            logger.info(f"[FULLSONG-WEB] مدت {dur:.0f}s ⇒ دمو/تیزر، رد شد")
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+            continue
+        if dur and dur > _FULLSONG_MAX_SEC:
+            logger.info(f"[FULLSONG-WEB] مدت {dur:.0f}s ⇒ بیش از سقف، رد شد")
+            continue
+        host = _fam_host(mu)
+        logger.info(f"[FULLSONG-WEB] ✔ {host} · {size // 1024}KB · {dur:.0f}s · {fname[:50]!r}")
+        return (path, t_all[0], (a_all[0] if a_all else ""), f"وب ({host})")
+    logger.info("[FULLSONG-WEB] فایلِ کامل پیدا نشد")
+    return None
+
+
 def _fullsong_fetch(names, persian_hint: bool = False):
     """names: [(title, artist), ...] ← dict(data, fname, source, title, performer) یا None (منبع پیدا نشد).
     persian_hint: بیت/درخواستِ اصلیِ کاربر فارسی بوده (حتی اگر اسم‌ها در مرحلهٔ شناسایی لاتین شده باشند)."""
@@ -58397,7 +58559,10 @@ def _fullsong_fetch(names, persian_hint: bool = False):
         deadline = time.monotonic() + _FULLSONG_BUDGET_SEC
         fa_label = "سایت‌های موزیک فارسی (موزیکدل / رز موزیک / آپ موزیک …)"
         # فقط سایت‌های موزیکِ فارسی + منابعِ آزادِ مجاز (SoundCloud با دانلودِ آزادِ آپلودکننده / Internet Archive)
-        chain = [(fa_label, _fullsong_fa),
+        # اول «نتیجهٔ اپل را ببر سرچ کن» (سریع‌ترین راه به فایلِ کامل)، بعد سایت‌های موزیکِ فارسی،
+        # بعد منابعِ آزادِ مجاز (SoundCloud / Internet Archive)
+        chain = [("وب (سرچِ نامِ اپل)", _fullsong_web_full),
+                 (fa_label, _fullsong_fa),
                  ("SoundCloud (دانلودِ آزادِ خودِ آپلودکننده)", _fullsong_sc),
                  ("Internet Archive (مجوزِ آزاد)", _fullsong_ia)]
         for label, fn in chain:
@@ -58421,6 +58586,15 @@ def _fullsong_fetch(names, persian_hint: bool = False):
                     try:
                         _fut = _ex.submit(fn, titles, artists, tmpd, deadline)
                         res = _fut.result(timeout=min(60, max(10, deadline - time.monotonic() - 5)))
+                    finally:
+                        _ex.shutdown(wait=False)
+                elif fn is _fullsong_web_full:
+                    # «نتیجهٔ اپل را ببر سرچ کن» — سهمِ زمانیِ مستقل تا فرصتِ سرچ/دانلود داشته باشد
+                    from concurrent.futures import ThreadPoolExecutor as _TPE
+                    _ex = _TPE(max_workers=1)
+                    try:
+                        _fut = _ex.submit(fn, titles, artists, tmpd, deadline)
+                        res = _fut.result(timeout=min(85, max(15, deadline - time.monotonic() - 5)))
                     finally:
                         _ex.shutdown(wait=False)
                 else:
