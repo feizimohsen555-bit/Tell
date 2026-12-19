@@ -5912,7 +5912,8 @@ def _fam_collect(site_list, queries, deadline, allow_variant, titles, artists, m
 
 _FAM_DIRECT_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
                   "Chrome/124.0.0.0 Safari/537.36")
-_FAM_DIRECT_MIN_BYTES = 300 * 1024
+_FAM_DIRECT_MIN_BYTES = 1_200_000        # زیرِ این حجم = نمونه/پیش‌نمایشِ چند‌ثانیه‌ای (۴۶۸KB در ۳۲۰ ≈ ۱۲ ثانیه)، نه آهنگِ کامل
+_FAM_PREVIEW_RE = re.compile(r"(?:^|[^a-z])(?:preview|sample|demo|snippet|teaser|cut)(?:[^a-z]|$)|تیزر|نمونه|پیش.?نمایش|کوتاه", re.I)
 _FAM_LISTING_SEGS = frozenset(("music", "single-tracks", "turkish", "category", "tag"))
 _FAM_REMIX_RE = re.compile(r"remix|ریمیکس|ری\s?میکس", re.I)
 
@@ -5956,6 +5957,13 @@ def _fam_direct_mp3(url: str, out_dir: str, referer: str, max_bytes: int, deadli
             if r.status_code != 200:
                 _fam_log(f"دانلود مستقیم HTTP {r.status_code}: {url[:90]}")
                 return None
+            try:
+                _cl = int(r.headers.get("Content-Length") or 0)
+            except Exception:
+                _cl = 0
+            if 0 < _cl < _FAM_DIRECT_MIN_BYTES:
+                _fam_log(f"دانلود مستقیم: فایل خیلی کوچک است ({_cl // 1024}KB) ⇒ نمونه/پیش‌نمایش، رد شد: {url[:90]}")
+                return None
             size, first = 0, True
             with open(path, "wb") as fh:
                 for chunk in r.iter_content(chunk_size=256 * 1024):
@@ -5986,7 +5994,8 @@ def _fam_direct_mp3(url: str, out_dir: str, referer: str, max_bytes: int, deadli
                 r.close()
             except Exception:
                 pass
-        if size < _FAM_DIRECT_MIN_BYTES:
+        if size < _FAM_DIRECT_MIN_BYTES or (_cl and size < _cl * 0.98):      # کوچک یا نیمه‌کاره
+            _fam_log(f"دانلود مستقیم: ناقص/کوچک ({size // 1024}KB از {_cl // 1024}KB) ⇒ رد شد")
             try:
                 os.remove(path)
             except OSError:
@@ -6137,12 +6146,14 @@ def _fam_find_and_download(title: str, artist: str = "", out_dir: str = "", max_
                 if m["url"] not in _seen_u:
                     _seen_u.add(m["url"])
                     _ord.append(m)
-            _ord.sort(key=lambda m: (bool(_FAM_REMIX_RE.search(_fam_up.unquote(m["url"]))), -_fam_quality(m["url"])))
+            _ord.sort(key=lambda m: (bool(_FAM_PREVIEW_RE.search(_fam_up.unquote(m["url"]))),
+                                     bool(_FAM_REMIX_RE.search(_fam_up.unquote(m["url"]))), -_fam_quality(m["url"])))
             _rank = picked.index(c) if c in picked else 0
-            for m in _ord[:4]:
+            for m in _ord[:6]:
                 accepted.append({"site": c["site"], "label": c["label"], "page_url": c["page_url"],
                                  "media": m["url"], "meta": meta, "score": max(page_sc, 0.5),
                                  "quality": _fam_quality(m["url"]), "direct": True, "rank": _rank,
+                                 "preview": bool(_FAM_PREVIEW_RE.search(_fam_up.unquote(m["url"]))),
                                  "remix": bool(_FAM_REMIX_RE.search(_fam_up.unquote(m["url"])))})
             continue
         distinct = {_fam_up.unquote(m["url"]).lower() for m in medias}
@@ -6182,8 +6193,8 @@ def _fam_find_and_download(title: str, artist: str = "", out_dir: str = "", max_
             _added += 1
         if not _added:
             _st["rej"].append(f"{_h}: low_score")
-    accepted.sort(key=lambda x: ((0, x.get("rank", 0), x.get("remix", False), -x["quality"], 0) if x.get("direct")
-                                 else (1, 0, False, -x["quality"], -x["score"])))
+    accepted.sort(key=lambda x: ((0, x.get("rank", 0), x.get("preview", False), x.get("remix", False), -x["quality"], 0)
+                                 if x.get("direct") else (1, 0, False, False, -x["quality"], -x["score"])))
     if not accepted:
         _fam_log(f"هیچ صفحهٔ قابل‌دانلودی با امتیاز ≥ {min_score} نبود")
         _fam_summary()
@@ -6192,7 +6203,7 @@ def _fam_find_and_download(title: str, artist: str = "", out_dir: str = "", max_
 
     _fam_log(f"مرحلهٔ انتخاب فایل: {time.monotonic() - _t2:.1f}s")
     # ── مرحلهٔ 5: دانلود (و راستی‌آزمایی با تگ‌های ID3) — چند فایل امتحان می‌شود
-    for cand in accepted[:6]:
+    for cand in accepted[:8]:
         if time.monotonic() > deadline - 6:
             break
         media = cand["media"]
@@ -6207,6 +6218,14 @@ def _fam_find_and_download(title: str, artist: str = "", out_dir: str = "", max_
             _st["rej"].append(re.sub(r"^https?://([^/]+).*$", r"\1", str(cand["page_url"])) + ": dl_fail")
             continue
         path, size = got
+        if size < _FAM_DIRECT_MIN_BYTES:
+            _fam_log(f"فایل فقط {size // 1024}KB است (نمونه/پیش‌نمایش) ⇒ رد شد و لینک بعدی امتحان می‌شود")
+            _st["rej"].append(re.sub(r"^https?://([^/]+).*$", r"\1", str(cand["page_url"])) + ": too_small")
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+            continue
         t_tag, a_tag = _fam_id3_tags(path)
         if (t_tag or a_tag) and not cand.get("direct"):
             # 1) تگِ داخلِ فایل باید با آهنگِ خواسته‌شده بخواند
@@ -35949,6 +35968,7 @@ def admin_manage_menu() -> InlineKeyboardMarkup:
         btn("⭐ پروکن", callback_data="adm:x:pro", style="success"),
         btn("📋 لیست پرو", callback_data="adm:x:prolist", style="primary"),
     )
+    kb.row(btn("👤 لیست اسم‌ها", callback_data="adm:x:names", style="primary"))
     kb.row(btn("📥 فایل اصلی عکس‌ها", callback_data="adm:x:hd", style="primary"))
     kb.row(btn("📤 خروجی CSV", callback_data="adm:x:export", style="success"))
     kb.row(btn("◄ برگشت", callback_data="adm:main", style="danger"))
@@ -42583,9 +42603,18 @@ def handle_help_cb(call: types.CallbackQuery):
 
 
 # ---------- کاربر: تنظیم پرامپت شخصی (پیوی) ----------
+_PP_NAME_WAIT = _LockedTTLCache(maxsize=5000, ttl=1200)      # uid -> True؛ منتظر اسمِ جدید (۲۰ دقیقه)
+
+
 def _pp_menu_view(user_id: int) -> tuple:
     cur = pp_get(user_id)
     text = render_text_or_default("pp_intro")
+    try:
+        _rn = (_real_name_get(user_id) or "").strip()          # اسمِ ثبت‌شده در دیتابیس ('' = هنوز نگفته)
+    except Exception:
+        _rn = ""
+    if _rn:
+        text += "\n\n👤 <b>اسم ثبت‌شده‌ت:</b> " + html.escape(_rn)
     kb = InlineKeyboardMarkup()
     if cur:
         text += "\n\n📌 <b>پرامپت فعلی تو:</b>\n<blockquote expandable>" + html.escape(cur) + "</blockquote>"
@@ -42594,6 +42623,8 @@ def _pp_menu_view(user_id: int) -> tuple:
     else:
         text += "\n\n📭 هنوز چیزی ثبت نکردی."
         kb.row(btn("✍️ ثبت پرامپت", callback_data="pp:edit", style="success"))
+    if _rn:                                                    # فقط وقتی اسمش قبلاً ثبت شده
+        kb.row(btn("✏️ تغییر اسم", callback_data="pp:name", style="primary"))
     kb.row(btn(_lbl("btn_back"), callback_data="hlp:back", style="danger"))
     return text, kb
 
@@ -42614,8 +42645,19 @@ def handle_pp_cb(call: types.CallbackQuery):
     try:
         if data == "pp:menu":
             _PP_WAIT.pop(uid, None)
+            _PP_NAME_WAIT.pop(uid, None)
             text, kb = _pp_menu_view(uid)
+        elif data == "pp:name":
+            _PP_WAIT.pop(uid, None)
+            _PP_NAME_WAIT[uid] = True
+            _cur_nm = (_real_name_get(uid) or "").strip()
+            text = ("✏️ <b>اسم جدیدت رو بفرست</b> (یک تا سه کلمه، مثلاً «سینا»).\n\n"
+                    + (f"اسم فعلی: <b>{html.escape(_cur_nm)}</b>\n" if _cur_nm else "")
+                    + "از این به بعد با همین اسم صدات می‌کنم.")
+            kb = InlineKeyboardMarkup()
+            kb.row(btn("✖ انصراف", callback_data="pp:menu", style="danger"))
         elif data == "pp:edit":
+            _PP_NAME_WAIT.pop(uid, None)
             _PP_WAIT[uid] = True
             cur = pp_get(uid)
             text = "✍️ <b>متن پرامپت شخصی‌ت رو بفرست</b> (حداکثر " + str(PP_MAX_CHARS) + " کاراکتر).\n\nاین متن جایگزین قبلی می‌شه."
@@ -42695,6 +42737,35 @@ def handle_pp_input(msg: types.Message):
         "✅ <b>ذخیره شد!</b> از این به بعد توی گروه‌ها جواب‌هام رو با این اطلاعات شخصی می‌کنم.\n\n" + text,
         kb,
     )
+
+
+def _pp_name_waiting_filter(m) -> bool:
+    if not m.from_user or _PP_NAME_WAIT.get(m.from_user.id) is None:
+        return False
+    t = (m.text or "").strip()
+    return not t.startswith("/") or t == "/cancel"
+
+
+@bot.message_handler(func=_pp_name_waiting_filter, content_types=["text"], chat_types=["private"])
+def handle_pp_name_input(msg: types.Message):
+    """اسمِ جدید بعد از زدنِ «✏️ تغییر اسم» در تنظیم پرامپت شخصی ← ذخیره در همان جدولِ اسم‌ها (user_ai_prefs.real_name)."""
+    uid = msg.from_user.id
+    t = (msg.text or "").strip()
+    if t == "/cancel":
+        _PP_NAME_WAIT.pop(uid, None)
+        text, kb = _pp_menu_view(uid)
+        _pv_send_menu(msg.chat.id, text, kb)
+        return
+    name = _name_clean(t)
+    if not name or not _name_looks_valid(name):
+        bot.send_message(msg.chat.id, "فقط خودِ اسم رو بنویس 🙂 (یک تا سه کلمه، مثلاً «سینا»)\nبرای انصراف /cancel")
+        return
+    if not _real_name_set(uid, name):
+        bot.send_message(msg.chat.id, "❌ ذخیره نشد. چند لحظهٔ دیگه دوباره امتحان کن.")
+        return
+    _PP_NAME_WAIT.pop(uid, None)
+    text, kb = _pp_menu_view(uid)
+    _pv_send_menu(msg.chat.id, f"✅ <b>اسمت شد «{html.escape(name)}».</b> از این به بعد با همین اسم صدات می‌کنم.\n\n" + text, kb)
 
 
 # ============================================================
@@ -45345,6 +45416,61 @@ def _x_ban_list_view():
     return "\n".join(lines), kb
 
 
+# ---------- 👤 لیست اسم‌ها (اسمی که خودِ کاربر به ربات گفته) ----------
+_X_NAMES_PER_PAGE = 20
+
+
+def _x_names_all() -> list:
+    """[(user_id, real_name, username, first_name)] از جدول user_ai_prefs (و ستون users.real_name در دیتابیس‌های قدیمی)."""
+    rows = {}
+    try:
+        with db_cursor() as c:
+            for sql in (
+                "SELECT p.user_id AS user_id, p.real_name AS real_name, u.username AS username, u.first_name AS first_name "
+                "FROM user_ai_prefs p LEFT JOIN users u ON u.user_id = p.user_id "
+                "WHERE p.real_name IS NOT NULL AND p.real_name <> '' ORDER BY p.updated_at DESC",
+                "SELECT user_id, real_name, username, first_name FROM users "
+                "WHERE real_name IS NOT NULL AND real_name <> '' ORDER BY joined_at DESC",
+            ):
+                try:
+                    c.execute(sql)
+                    for r in c.fetchall() or []:
+                        rows.setdefault(int(r["user_id"]), (int(r["user_id"]), (r.get("real_name") or "").strip(),
+                                                            r.get("username") or "", r.get("first_name") or ""))
+                except Exception:
+                    try:
+                        c.connection.rollback()
+                    except Exception:
+                        pass
+    except Exception as e:
+        logger.warning(f"[ADM-NAMES] خواندن ناموفق: {_err_cause(e)}")
+    return list(rows.values())
+
+
+def _x_names_view(page: int = 0):
+    allr = _x_names_all()
+    total = len(allr)
+    pages = max(1, (total + _X_NAMES_PER_PAGE - 1) // _X_NAMES_PER_PAGE)
+    page = max(0, min(page, pages - 1))
+    chunk = allr[page * _X_NAMES_PER_PAGE:(page + 1) * _X_NAMES_PER_PAGE]
+    lines = [f"👤 <b>اسم کاربران ({total})</b>" + (f" — صفحهٔ {page + 1} از {pages}" if pages > 1 else ""), ""]
+    if not chunk:
+        lines.append("هنوز هیچ کاربری اسمش رو نگفته.")
+    for i, (uid, nm, un, fn) in enumerate(chunk, page * _X_NAMES_PER_PAGE + 1):
+        un_s = f"@{html.escape(un)}" if un else "بدون یوزرنیم"
+        lines.append(f"{i}. <b>{html.escape(nm)}</b> — {un_s} — <code>{uid}</code>")
+    kb = InlineKeyboardMarkup()
+    nav = []
+    if page > 0:
+        nav.append(btn("◄ قبلی", callback_data=f"adm:x:names:{page - 1}", style="primary"))
+    if page < pages - 1:
+        nav.append(btn("بعدی ►", callback_data=f"adm:x:names:{page + 1}", style="primary"))
+    if nav:
+        kb.row(*nav)
+    kb.row(btn("◄ برگشت", callback_data="adm:manage", style="danger"))
+    return "\n".join(lines), kb
+
+
 # ---------- ⭐ پروکن ----------
 def _x_pro_name(uid: int) -> str:
     row = _x_user_row(uid) or {}
@@ -45648,6 +45774,9 @@ def _owner_ext_cb(call) -> bool:
             _x_show(cid, mid, t, kb)
         elif act == "banlist":
             t, kb = _x_ban_list_view()
+            _x_show(cid, mid, t, kb)
+        elif act == "names":
+            t, kb = _x_names_view(int(arg or 0))
             _x_show(cid, mid, t, kb)
         elif act == "dm":
             set_admin_state("x_dm_target", {"mid": mid})
