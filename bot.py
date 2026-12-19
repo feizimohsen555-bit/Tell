@@ -3486,35 +3486,47 @@ def _lwb_identify_phrase(phrase: str, search_fn: Callable[..., list], artist_hin
     _lwb_logger.info(f"[LWEB] {phrase[:30]!r}: {len(urls)} صفحهٔ کاندید ← {len(pages)} دانلود ← {n_page_ok} تأییدشده "
                 f"({', '.join(p['domain'] for p in ok if p not in sp)[:120]}) + {len(sp)} شاهد اسنیپت "
                 f"({', '.join(p['domain'] for p in sp)[:80]}) {time.time() - t0:.1f}s")
+    def _serp_recover():
+        """بازیابیِ (artist, title) از عنوان/اسنیپتِ ۶ نتیجهٔ اول جستجو با یک تماس سریع (سقف ۵ ثانیه).
+        هر وقت جفت معتبر از صفحه‌ها درنیامد (۰ تأییدشده یا تأییدشده با عنوانِ غیرقابل‌پارس) صدا زده می‌شود. None اگر نشد."""
+        if not llm_fn or sum(1 for u in urls if (u.get("title") or u.get("body"))) < 2:
+            return None
+        try:
+            _top6 = urls[:6]
+            _ev = "\n".join(f"- {(u.get('title') or '')[:120]} | {(u.get('body') or '')[:200]}" for u in _top6)
+            _prompt = (
+                "متن ورودی ممکن است خطای تبدیل ویس به متن یا غلط املایی داشته باشد (مثلاً کلمات هم‌آوا). "
+                "اگر دست‌کم ۲ نتیجهٔ جستجوی زیر به‌وضوح به یک آهنگ مشخص اشاره دارند (حتی با اصلاح خطای شنیداری)، "
+                'فقط JSON به شکل {"artist":"...","title":"...","conf":"high|med"} برگردان وگرنه {"artist":"","title":""}.\n'
+                f"متن ورودی: {phrase}\nنتایج جستجو:\n{_ev}")
+            import concurrent.futures as _cf
+            _ex = _cf.ThreadPoolExecutor(max_workers=1)
+            try:
+                _raw = _ex.submit(llm_fn, _prompt).result(timeout=5) or ""   # سقف ۵ ثانیه؛ گیر کردن روی مدل کند کل بازیابی را نمی‌خواباند
+            finally:
+                _ex.shutdown(wait=False)
+            _mm = re.search(r"\{.*\}", _raw, re.S)
+            _dd = json.loads(_mm.group(0)) if _mm else {}
+            _t = str(_dd.get("title") or "").strip()
+            _a = str(_dd.get("artist") or "").strip()
+            _blob = _lwb_norm(" ".join(f"{u.get('title') or ''} {u.get('body') or ''}" for u in _top6))
+            # ضدِ ساختن اسمِ الکی: هر دو اسم باید واقعاً در عنوان/اسنیپتِ نتایج باشند
+            if _t and _a and _lwb_norm(_t) in _blob and _lwb_norm(_a) in _blob and not _lwb_title_is_lyric(phrase, _t):
+                _lwb_logger.info(f"[LWEB] ✅ بازیابی از نتایج جستجو (اصلاح ویس/403): {_a!r} - {_t!r} conf={_dd.get('conf')}")
+                return {"title": _t, "artist": _a, "confidence": "high" if str(_dd.get("conf")).lower() == "high" else "low",
+                        "domains": [_lwb_domain(u["url"]) for u in _top6], "score": 0.0, "lyrics": "", "url": _top6[0]["url"]}
+        except Exception as e:
+            _lwb_logger.info(f"[LWEB] بازیابی از نتایج جستجو خطا: {type(e).__name__}: {str(e)[:80]}")
+        return None
     if not ok:
         top = sorted(pages, key=lambda p: p["score"], reverse=True)[:4]
         _lwb_logger.info(f"[LWEB] بیت در هیچ صفحه‌ای تأیید نشد (نیاز={need}) | بهترین‌ها: "
                     + (", ".join(f"{p['domain']}={p['score']:.2f}" for p in top) or "هیچ صفحه‌ای دانلود نشد"))
-        # بازیابی از نتایج جستجو: ویس با غلطِ شنیداری («قهری/آشتیم» ← «قهوه/کشتی هم») + 403 سایت‌های متن ⇒ تطابق دقیق نمی‌شود،
-        # ولی عنوان/اسنیپتِ نتایج هنوز به یک آهنگ اشاره می‌کنند. یک تماسِ سبکِ مدل با خطای احتمالیِ ویس.
-        if llm_fn and sum(1 for u in urls if (u.get("title") or u.get("body"))) >= 2:
-            try:
-                _top6 = urls[:6]
-                _ev = "\n".join(f"- {(u.get('title') or '')[:120]} | {(u.get('body') or '')[:200]}" for u in _top6)
-                _raw = llm_fn(
-                    "متن ورودی ممکن است خطای تبدیل ویس به متن یا غلط املایی داشته باشد (مثلاً کلمات هم‌آوا). "
-                    "اگر دست‌کم ۲ نتیجهٔ جستجوی زیر به‌وضوح به یک آهنگ مشخص اشاره دارند (حتی با اصلاح خطای شنیداری)، "
-                    'فقط JSON به شکل {"artist":"...","title":"...","conf":"high|med"} برگردان وگرنه {"artist":"","title":""}.\n'
-                    f"متن ورودی: {phrase}\nنتایج جستجو:\n{_ev}") or ""
-                _mm = re.search(r"\{.*\}", _raw, re.S)
-                _dd = json.loads(_mm.group(0)) if _mm else {}
-                _t = str(_dd.get("title") or "").strip()
-                _a = str(_dd.get("artist") or "").strip()
-                _blob = _lwb_norm(" ".join(f"{u.get('title') or ''} {u.get('body') or ''}" for u in _top6))
-                # ضدِ ساختن اسمِ الکی: هر دو اسم باید واقعاً در عنوان/اسنیپتِ نتایج باشند
-                if _t and _a and _lwb_norm(_t) in _blob and _lwb_norm(_a) in _blob and not _lwb_title_is_lyric(phrase, _t):
-                    _lwb_logger.info(f"[LWEB] ✅ بازیابی از نتایج جستجو (اصلاح ویس/403): {_a!r} - {_t!r} conf={_dd.get('conf')}")
-                    _rec = {"title": _t, "artist": _a, "confidence": "high" if str(_dd.get("conf")).lower() == "high" else "low",
-                            "domains": [_lwb_domain(u["url"]) for u in _top6], "score": 0.0, "lyrics": "", "url": _top6[0]["url"]}
-                    _lwb_ID_CACHE.set(ck, _rec)
-                    return _rec
-            except Exception as e:
-                _lwb_logger.info(f"[LWEB] بازیابی از نتایج جستجو خطا: {type(e).__name__}: {str(e)[:80]}")
+        # بازیابی از نتایج جستجو (ویس با غلط شنیداری / 403 سایت‌ها): عنوان/اسنیپت نتایج هنوز به یک آهنگ اشاره می‌کنند
+        _rec = _serp_recover()
+        if _rec:
+            _lwb_ID_CACHE.set(ck, _rec)
+            return _rec
         if pages:                                             # فقط وقتی واقعاً صفحه‌ای دیده شد؛ نبودِ صفحه = شکست موقت شبکه/جستجو ← کش نکن
             _lwb_NEG_CACHE.set(ck, {})
         return None
@@ -3531,6 +3543,11 @@ def _lwb_identify_phrase(phrase: str, search_fn: Callable[..., list], artist_hin
     if not res:
         # بیت تأیید شد ولی اسمِ قابل‌اعتماد درنیامد؛ متن را نگه می‌داریم (برای «متنشو بده») بدون ادعای اسم
         best = max(ok, key=lambda p: (bool(p["lyrics"]), p["score"]))
+        _rec = _serp_recover()                                # جفت معتبر درنیامد ← بازیابی سریع از عنوان/اسنیپت نتایج
+        if _rec:
+            out = dict(_rec, score=best["score"], lyrics=best["lyrics"], url=best["url"])
+            _lwb_ID_CACHE.set(ck, out)
+            return dict(out)
         out = {"title": "", "artist": artist_hint, "confidence": "none", "domains": [p["domain"] for p in ok],
                "score": best["score"], "lyrics": best["lyrics"], "url": best["url"]}
         _lwb_ID_CACHE.set(ck, out)
@@ -3538,6 +3555,11 @@ def _lwb_identify_phrase(phrase: str, search_fn: Callable[..., list], artist_hin
     if res and _lwb_title_is_lyric(phrase, res.get("title", ""), max((p.get("body_norm", "") for p in ok), key=len, default="")):
         _lwb_logger.info(f"[LWEB] عنوان نهایی شبیه مصرع است ← رد شد: {res.get('title')!r}")
         best = max(ok, key=lambda p: (bool(p["lyrics"]), p["score"]))
+        _rec = _serp_recover()                                # جفت معتبر درنیامد ← بازیابی سریع از عنوان/اسنیپت نتایج
+        if _rec:
+            out = dict(_rec, score=best["score"], lyrics=best["lyrics"], url=best["url"])
+            _lwb_ID_CACHE.set(ck, out)
+            return dict(out)
         out = {"title": "", "artist": artist_hint, "confidence": "none", "domains": [p["domain"] for p in ok],
                "score": best["score"], "lyrics": best["lyrics"], "url": best["url"]}
         _lwb_ID_CACHE.set(ck, out)
@@ -26407,6 +26429,22 @@ _BING_HEADERS = {
     "Accept-Language": "fa-IR,fa;q=0.9,en-US;q=0.8,en;q=0.7",
 }
 
+_ADULT_SITE_KEYS = ("pornhub", "xvideos", "xnxx", "xhamster", "redtube", "youporn", "spankbang", "brazzers")
+
+
+def _is_adult_url(url: str) -> bool:
+    """دامنهٔ نتیجه جزو سایت‌های مستهجن است؟"""
+    try:
+        host = (urllib.parse.urlparse(url or "").netloc or "").lower()
+    except Exception:
+        return False
+    return any(k in host for k in _ADULT_SITE_KEYS)
+
+
+def _drop_adult(results: list) -> list:
+    """نتایج وبی که href آن‌ها سایت مستهجن است حذف می‌شود."""
+    return [x for x in (results or []) if not _is_adult_url((x or {}).get("href") or "")]
+
 
 def _bing_unwrap_href(href: str) -> str:
     """لینک‌های بینگ گاهی redirect هستند (bing.com/ck/a?...&u=a1<base64>)؛ آدرس واقعی را درمی‌آورد."""
@@ -26428,7 +26466,7 @@ def _search_bing_html(query: str, max_results: int = 5) -> list:
         return []
     results = []
     try:
-        r = _web_session.get("https://www.bing.com/search", params={"q": query, "setlang": "fa"},
+        r = _web_session.get("https://www.bing.com/search", params={"q": query, "setlang": "fa", "adlt": "strict"},
                             headers=_BING_HEADERS, timeout=_WEB_HTTP_TIMEOUT)
         if r.status_code != 200:
             logger.warning(f"[WEB-BING-HTML] status={r.status_code}")
@@ -26455,7 +26493,7 @@ def _search_bing_rss(query: str, max_results: int = 5) -> list:
     اندپوینت رسمی/مستند نیست؛ اگر بینگ آن را ببندد یا خالی بدهد، _search_bing به اسکرپ HTML می‌رود."""
     results = []
     try:
-        r = _web_session.get("https://www.bing.com/search", params={"q": query, "format": "rss", "setlang": "fa"},
+        r = _web_session.get("https://www.bing.com/search", params={"q": query, "format": "rss", "setlang": "fa", "adlt": "strict"},
                             headers={**_BING_HEADERS,
                                      "Accept": "application/rss+xml, application/xml;q=0.9, text/xml;q=0.8, */*;q=0.7"},
                             timeout=_WEB_HTTP_TIMEOUT)
@@ -26481,7 +26519,7 @@ def _search_bing_rss(query: str, max_results: int = 5) -> list:
 
 def _search_bing(query: str, max_results: int = 5) -> list:
     """بینگ: اول فید RSS، اگر خالی بود اسکرپ HTML."""
-    return _search_bing_rss(query, max_results) or _search_bing_html(query, max_results)
+    return _drop_adult(_search_bing_rss(query, max_results)) or _drop_adult(_search_bing_html(query, max_results))
 
 
 _WEB_FRESH_RE = re.compile(
@@ -27181,7 +27219,7 @@ def _search_bing_reader(query: str, max_results: int = 5) -> list:
     لینک‌های ریدایرکتِ بینگ («/ck/a?…&u=a1…») دیکد می‌شوند تا آدرسِ واقعی به دست بیاید."""
     import base64
     try:
-        url = "https://www.bing.com/search?q=" + urllib.parse.quote(query)
+        url = "https://www.bing.com/search?adlt=strict&q=" + urllib.parse.quote(query)
         txt = _reader_get(url, timeout=16)
         if not txt:
             return []
@@ -27200,7 +27238,7 @@ def _search_bing_reader(query: str, max_results: int = 5) -> list:
                     continue
             else:
                 real = raw_u
-            if not real.startswith("http") or "bing.com" in real or "microsoft.com" in real:
+            if not real.startswith("http") or "bing.com" in real or "microsoft.com" in real or _is_adult_url(real):
                 continue
             if real in seen:
                 continue
@@ -28074,17 +28112,25 @@ def _song_gemini_ask(prompt: str, search_web: bool = False, max_tokens: int = 60
         _, key = slot
         if _AI_DEAD_KEYS.get(key, 0) > time.time():
             continue
-        for model in models:
+        for _mi, model in enumerate(models):
             if time.time() > deadline:
                 logger.warning("[SONG-GEMINI] بودجهٔ زمانی تمام شد")
                 return None
+            _is_lite = "lite" in model.lower()
+            _lite_later = (not _is_lite) and any("lite" in m_.lower() for m_ in models[_mi + 1:])
+            if _lite_later and time.time() > deadline - 4.0:
+                continue                                        # ۴ ثانیه برای flash-lite نگه داشته می‌شود؛ مدلِ کامل دیگر شروع نمی‌شود
+            _tmo = (4, 5)
+            if _lite_later:                                     # مدلِ کامل هم نباید از سهمِ lite بخورد
+                _rem = deadline - 4.0 - time.time()
+                _tmo = (min(4, max(1.0, _rem)), min(5, max(1.5, _rem)))
             if max(_AI_MODEL_COOLDOWN.get((_cdp, model), 0), _AI_MODEL_COOLDOWN.get((_cdp, model, key), 0),
                    _AI_MODEL_COOLDOWN.get(("gemini", model), 0),
                    _AI_MODEL_COOLDOWN.get(("gemini", model, key), 0)) > time.time():
                 continue                                        # مدلِ در کول‌داون (از جمله Timeout/503 اخیر) رد می‌شود
             try:
                 r = _ai_http_post("gemini", key, model, messages, max_tokens, 0.1,   # دمای پایین = کمتر توهم
-                                  (10, 8), vision=False, search_web=search_web)
+                                  _tmo, vision=False, search_web=search_web)
                 if r.status_code == 200:
                     data = r.json() or {}
                     content = (((data.get("choices") or [{}])[0].get("message") or {}).get("content") or "").strip()
@@ -28102,8 +28148,8 @@ def _song_gemini_ask(prompt: str, search_web: bool = False, max_tokens: int = 60
                 if r.status_code in (400, 404):
                     _AI_MODEL_COOLDOWN[(_cdp, model)] = time.time() + _AI_MODELGONE_SEC
                 elif r.status_code == 429:
-                    _AI_MODEL_COOLDOWN[(_cdp, model, key)] = time.time() + _AI_RATELIMIT_SEC
-                    _AI_MODEL_COOLDOWN[("gemini", model, key)] = time.time() + 120      # همین کلید روی این مدل ۲ دقیقه کنار
+                    _ai_cd_set((_cdp, model, key), 45, "SONG-GEMINI 429")
+                    _ai_cd_set(("gemini", model, key), 45, "SONG-GEMINI 429")           # همین کلید روی این مدل ۴۵ ثانیه کنار
                     if "quota" in (r.text or "").lower():                              # سهمیه تمام: کلِ مدل ۶۰ ثانیه کنار
                         _AI_MODEL_COOLDOWN[("gemini", model)] = time.time() + 60
                 elif r.status_code == 503:
@@ -28116,8 +28162,8 @@ def _song_gemini_ask(prompt: str, search_web: bool = False, max_tokens: int = 60
                 logger.warning(f"[SONG-GEMINI] خطای شبکه :: {_err_cause(e)}")
                 return None
             except requests.exceptions.Timeout:
-                _AI_MODEL_COOLDOWN[("gemini", model)] = time.time() + 45
-                _AI_MODEL_COOLDOWN[(_cdp, model)] = time.time() + _AI_BUSY_SEC
+                _ai_cd_set(("gemini", model), 45, "SONG-GEMINI timeout")
+                _ai_cd_set((_cdp, model), 45, "SONG-GEMINI timeout")
                 logger.warning(f"[SONG-GEMINI] {model} timeout")
             except Exception as e:
                 logger.warning(f"[SONG-GEMINI] خطا روی مدل {model}: {_err_cause(e)}")
@@ -28602,8 +28648,8 @@ def _song_ddg_gemini(phrase: str):
         return ans, None
     if singer:
         # خواننده معلوم است ولی اسم آهنگ نه → دور دوم با خواننده + بیت
-        _f1 = _WEB_OUTER_POOL.submit(_search_web, f'{singer} "{phrase}"', 5)
-        _f2 = _WEB_OUTER_POOL.submit(_search_web, f"متن آهنگ {singer} {phrase}", 4)
+        _f1 = _WEB_OUTER_POOL.submit(_search_web, f'{singer} "{phrase}"', 5, allow_fallback=False)
+        _f2 = _WEB_OUTER_POOL.submit(_search_web, f"متن آهنگ {singer} {phrase}", 4, allow_fallback=False)
         more = _web_merge(_f1.result(), _f2.result())
         ans2, _ = _ask(_web_merge(res, more), f"HINT: the singer is reportedly {singer}. Find the song's exact title.\n")
         if ans2:
@@ -38485,9 +38531,9 @@ def get_user_ai_style(uid) -> str:
     hit = _AI_STYLE_CACHE.get(uid)
     if hit and now - hit[1] < _AI_CHOICE_TTL:
         return hit[0]
-    val = _ai_pref_read(uid, "ai_style")
+    val = (_AI_PREF_RAM.get(uid) or {}).get("ai_style") or ""     # آخرین انتخابِ همین نشست (حتی اگر دیتابیس ننوشت)
     if not val:
-        val = (_AI_PREF_RAM.get(uid) or {}).get("ai_style") or ""
+        val = _ai_pref_read(uid, "ai_style")
     if val not in _AI_STYLES:
         val = "auto"        # نامعتبر یا ناموجود ⇒ خودکار
     _AI_STYLE_CACHE[uid] = (val, now)
@@ -38523,13 +38569,20 @@ _AUTO_SERIOUS_RE = re.compile(
     r"غمگین|افسرده|اضطراب|گریه|\bمرگ\b|مرده|مردن|فوت|بیمار|مریض|دکتر|بیمارستان|تصادف|میترسم|\bترس\b|خودکشی|\bدرد\b|"
     r"استعفا|اخراج|بدهی|\bوام\b|مالیات|دادگاه|وکیل|مشکل|کمک|راهنمایی|\bخطا\b|ارور|باگ|error|bug|traceback|"
     r"قیمت|\bنرخ\b|دلار|طلا|سکه|بیتکوین|هوای ?(?:امروز|فردا)|هوا ?چطور|ترجمه|\bکد\b|سورس|فایل|لینک|http", re.I)
-_INS = (r"احمق|خنگ|عوضی|بیشعور|بیعقل|الاغ|پدر ?سگ|کثافت|خفه ?شو|گم ?شو|چرت ?(?:میگی|نگو|و ?پرت)|مزخرف ?(?:گفتی|میگی)|"
-        r"گه ?نخور|برو ?بمیر|زر ?نزن|بیخاصیت|به ?درد ?نخور|زباله|آشغال|گاگول|نفهم|بیسواد")
-_VULG = r"گوه|(?<![ا-ی])کیر|(?<![ا-ی])کص|جنده"            # فحشِ عام: فقط وقتی رو به ربات باشد
+_INS = (r"احمق|خنگ|عوضی|بی ?شعور|بی ?عقل|الاغ|پدر ?سگ|کثافت|خفه ?شو|گم ?شو|چرت ?(?:میگی|نگو|و ?پرت)|مزخرف ?(?:گفتی|میگی)|"
+        r"گه ?نخور|برو ?بمیر|زر ?نزن|بی ?خاصیت|به ?درد ?نخور|زباله|آشغال|گاگول|نفهم|بی ?سواد|"
+        r"کسکش|کصکش|کیر ?خر|کسخل|کونی|لاشی|پفیوز|جاکش|دیوث|بی ?ناموس|بی ?شرف|حروم ?زاده|حرومی|"
+        r"ننه ?جنده|مادر ?جنده|عقب ?مونده|عقب ?افتاده|خرفت|کودن|ابله|مغز ?پوک|بی ?مصرف|کم ?عقل|خر ?مغز|"
+        r"خفه ?خون|بتمرگ|ببند ?دهنتو|دهنتو ?ببند|ببند ?اون ?دهنت")
+_VULG = (r"گوه|(?<![ا-ی])کیر|(?<![ا-ی])کص|جنده|"
+         r"(?<![ا-ی])کس ?(?:ننه|ننت|مادر|ناموس|عمت|خواهر)|(?<![ا-ی])کون(?![ا-ی])|کونده|"
+         r"گایید|گاییدم|بگامت|می ?گامت|بکنمت|بکنم ?تو|ریدم|ریدی|(?<![ا-ی])خایه|(?<![ا-ی])ننه ?قهبه")   # فحشِ عام: رو به ربات بودن یا کوتاه بودن
 _AUTO_INSULT_RE = re.compile(_INS)
 _AUTO_VULG_RE = re.compile(_VULG)
 _AUTO_INSULT_NEG = re.compile(r"(?:" + _INS + "|" + _VULG + r")\s*(?:نیستم|نیست|نیستی|نبودم|نبود|نشو|نباش)")
-_AUTO_ADDR_RE = re.compile(r"\bتو ?(?:خیلی|که|چرا|چی|هم|واقعا|دیگه|یه|یک|هیچ|فقط|اصلا|بی)\b|تویی|ربات|نخود|خودت|بهت|ازت|برات|خفه ?شو|گم ?شو|زر ?نزن|چرت ?(?:میگی|نگو)")
+_AUTO_ADDR_RE = re.compile(r"\bتو ?(?:خیلی|که|چرا|چی|هم|واقعا|دیگه|یه|یک|هیچ|فقط|اصلا|بی)\b|تویی|ربات|نخود|خودت|بهت|ازت|برات|خفه ?شو|گم ?شو|زر ?نزن|چرت ?(?:میگی|نگو)|"
+    r"دهنت|ننت|مادرت|خواهرت|کونت|کصت|بابات|پدرت|ناموست|(?<![ا-ی])تو ?رو\b|(?<![ا-ی])تورو\b|"
+    r"بگامت|گاییدمت|بکنمت|ریدم ?(?:تو|به)|دهنتو|ببند")
 _AUTO_LAS_STRONG = re.compile(
     r"عاشق ?(?:ت|تم|دم|م|م ?شدی|ت ?شدم)\b|عاشقدم|(?:نخود|ربات) ?عاشق\b|\bعاشق$|عاشقانه|دوستت ?دارم|دوست ?دارمت|دلم ?(?:برات|واست|برای ?تو)|دلتنگ|عشقم|ماچ|بوس|بغلت|💋|😘")
 _AUTO_LAS_NEG = re.compile(r"(?:عاشق\S*|دوستت ?دارم|دوست ?دارمت)\s*(?:نیستم|ندارم|نیست|نمیکنم)")
@@ -38592,9 +38645,19 @@ def _auto_decide(raw, uid, now):
     if _AUTO_EXPL_SHAB.search(t):
         return "shab", "درخواستِ صریحِ کاربر"
     ins = _AUTO_INSULT_NEG.sub("", t)
-    if ((_AUTO_INSULT_RE.search(ins) and (len(t) <= 60 or _AUTO_ADDR_RE.search(t)))
-            or (_AUTO_VULG_RE.search(ins) and _AUTO_ADDR_RE.search(t))):
+    _addr = bool(_AUTO_ADDR_RE.search(t))
+    _has_ins = bool(_AUTO_INSULT_RE.search(ins))
+    _has_vulg = bool(_AUTO_VULG_RE.search(ins))
+    if (_has_ins and (len(t) <= 60 or _addr)) or (_has_vulg and _addr):
         return "rude", "توهین"
+    if _has_vulg and len(t) <= 120:
+        # فحشِ عام بدونِ خطابِ صریح («کیر خر»، «کون»…): قبلاً کلاً «عادی» می‌شد؛ مدل تشخیص می‌دهد رو به ربات است یا نه،
+        # و اگر مدل جواب نداد و پیام کوتاه است (چتِ خصوصی/عصبانیت) بی‌ادب حساب می‌شود.
+        v = _auto_llm_pick(t, "")
+        if v:
+            return v, "مدل (فحش)"
+        if len(t) <= 50:
+            return "rude", "فحشِ کوتاه"
     if len(t) > 220 or _AUTO_SERIOUS_RE.search(t):
         return "normal", "جدی/کاری/بلند"
     if _AUTO_LAS_STRONG.search(t) and not _AUTO_LAS_NEG.search(t):
