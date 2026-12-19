@@ -4832,7 +4832,7 @@ _fam__TRANS = {
     "\u062c": "j", "\u0686": "ch", "\u062d": "h", "\u062e": "kh", "\u062f": "d", "\u0630": "z",
     "\u0631": "r", "\u0632": "z", "\u0698": "zh", "\u0633": "s", "\u0634": "sh", "\u0635": "s",
     "\u0636": "z", "\u0637": "t", "\u0638": "z", "\u0639": "", "\u063a": "gh", "\u0641": "f",
-    "\u0642": "gh", "\u0643": "k", "\u06af": "g", "\u0644": "l", "\u0645": "m", "\u0646": "n",
+    "\u0642": "gh", "\u0643": "k", "\u06a9": "k", "\u06af": "g", "\u0644": "l", "\u0645": "m", "\u0646": "n",
     "\u0648": "o", "\u0647": "h", "\u06cc": "i", "\u0626": "i", "\u0621": "", "\u0629": "h",
     "\u06c0": "h", "\u064a": "i",
 }
@@ -23779,7 +23779,7 @@ _AI_SELF_FEATURES = (
     "فقط پیام‌های خودم؛ عضو عادی فقط پیامی که در جواب خودش نوشته‌ام، ادمین‌ها هر پیامی از من. پیام‌های دارای دکمه (پنل و کارت) و مدیای بدون متن ویرایش نمی‌شوند. گاهی هم اگر اشتباهی در جواب قبلی‌ام ببینم خودم همان را اصلاح می‌کنم.\n"
     "نقشه: /map یا /لوکیشن یا /نقشه یا مثلاً «کافهٔ نزدیک ... کجاست». خواندن لینک: /read لینک و سؤال (یا ریپلای روی پیام لینک‌دار و /read).\n"
     "فایل: هر چیزی را می‌توانم به txt، md، html، json، csv، xml، yaml، pdf، docx، xlsx یا فایل کد تبدیل کنم؛ فایل pdf، docx، xlsx، csv، json، متنی و کد را هم می‌خوانم.\n"
-    "آهنگ بیشتر: «نخود آهنگ X رو بفرست» یا «نخود یه آهنگ دلی بفرست» (خودم انتخاب می‌کنم) فایل آهنگ را می‌فرستم؛ اگر نسخهٔ کاملش پیدا شود (از سایت‌های موزیک فارسی: موزیکدل، رز موزیک، آپ موزیک، آپارات موزیک، نیک موزیک، سویل موزیک، موزیکفا و … — یا SoundCloud/آرشیو با دانلود آزاد) خودِ فایل کامل ارسال می‌شود و اسم سایت در کپشن می‌آید، وگرنه پیش‌نمایش رسمی 30 ثانیه‌ای با دکمهٔ لینک اسپاتیفای/اپل‌موزیک (هرگز ادعا نکن فایل کامل فرستاده‌ای و اسم فایل داخل [ ] ننویس)؛ «آهنگ این ریل چیه» با لینک ریل یا ریپلای روی ویدیو.\n"
+    "آهنگ بیشتر: «نخود آهنگ X رو بفرست» یا «نخود یه آهنگ دلی بفرست» (خودم انتخاب می‌کنم) فایل آهنگ را می‌فرستم؛ اگر نسخهٔ کاملش پیدا شود (از سایت‌های موزیک فارسی: موزیکدل، رز موزیک، آپ موزیک، آپارات موزیک، نیک موزیک، سویل موزیک، موزیکفا و … — یا SoundCloud/آرشیو با دانلود آزاد) خودِ فایل کامل ارسال می‌شود و اسم سایت در کپشن می‌آید، وگرنه فایلِ پیش‌نمایش رسمی 30 ثانیه‌ای (اپل/دیزر) با دکمهٔ لینک اسپاتیفای/اپل‌موزیک فرستاده می‌شود — پس هیچ‌وقت فقط لینک نده و نگو «پیدا نشد» (هرگز ادعا نکن فایل کامل فرستاده‌ای و اسم فایل داخل [ ] ننویس)؛ «آهنگ این ریل چیه» با لینک ریل یا ریپلای روی ویدیو.\n"
     "حافظه: گفتگوی گروه را تا حدود 24 ساعت (40 پیام آخر) یادم می‌ماند. جوین اجباری و ضد اسپم هم دارم (5 درخواست در 5 ثانیه محدودیت موقت می‌آورد).\n"
     "مدیریت گروه (ادمین): «پنل» (قفل‌ها، امنیت، اعضا، خوشامد، امکانات ربات، روزنامهٔ شبانه)؛ /enforce وضعیت، /enforce on و /enforce off برای اقدام خودکار روی فایل خطرناک.\n"
     "فهرست کامل دستورها و راهنما: توی گروه فقط «/راهنما» (حتماً با اسلش) را بفرستد. «راهنما گروه» یا فقط «راهنما» توی گروه کار نمی‌کند؛ "
@@ -57660,6 +57660,51 @@ def _songsend_preview_resp(url: str, tries: int = 3):
     return _PreviewResp()
 
 
+def _songsend_deezer_preview(title: str, artist: str = ""):
+    """پیش‌نمایشِ 30 ثانیه‌ای از Deezer (وقتی اپل پیش‌نمایش ندارد/لینکش خراب است).
+    → (bytes, track_title, artist_name) | None"""
+    q = (f"{artist} {title}".strip() or str(title or "")).strip()
+    if not q:
+        return None
+    try:
+        r = _ai_session.get("https://api.deezer.com/search", params={"q": q[:120], "limit": 8}, timeout=10)
+        if r.status_code != 200:
+            return None
+        items = r.json().get("data") or []
+    except Exception as e:
+        logger.info(f"[SONG-SEND] deezer preview search failed: {_err_cause(e)}")
+        return None
+    want_t = _song_norm(title or "")
+    want_a = _song_norm(artist or "")
+    best = None
+    for it in items:
+        pv = it.get("preview")
+        tt = str(it.get("title") or "")
+        aa = str((it.get("artist") or {}).get("name") or "")
+        if not pv or not tt:
+            continue
+        st = _song_norm(tt)
+        sa = _song_norm(aa)
+        sc = 0.0
+        if want_t and st:
+            sc += 0.6 if st == want_t else (0.4 if want_t in st or st in want_t else 0.0)
+        if want_a and sa:
+            sc += 0.4 if sa == want_a else (0.25 if want_a in sa or sa in want_a else 0.0)
+        if not want_a:
+            sc = max(sc, 0.5)
+        if sc >= 0.7 and (best is None or sc > best[0]):
+            best = (sc, pv, tt, aa)
+    if not best:
+        return None
+    try:
+        rr = _ai_session.get(best[1], timeout=(5, 20))
+        if rr.status_code == 200 and 10_000 < len(rr.content) < 6_000_000:
+            return rr.content, best[2], best[3]
+    except Exception as e:
+        logger.info(f"[SONG-SEND] deezer preview GET failed: {_err_cause(e)}")
+    return None
+
+
 def _songsend_send_audio(chat_id: int, anchor_id, data: bytes, fname: str, caption: str, title: str, performer: str,
                          reply_markup=None, timeout=None, thumbnail=None):
     for style in (("rp", "legacy", "none") if anchor_id else ("none",)):
@@ -57778,7 +57823,7 @@ def _song_pick_for_chat(st: "_AgentState", mood: str):
 #      جستجوی نام آهنگ در خودِ سایت ← صفحهٔ آهنگ ← لینک مستقیم mp3/m4a ← دانلود (ماژول fa_music.py)
 #   1) SoundCloud (با yt-dlp): ترکِ هم‌خوان؛ فرمت `download` (آزادشده توسط آپلودکننده) اولویت دارد، وگرنه استریم عمومی و در کپشن همین نوشته می‌شود
 #   2) Internet Archive: فقط آیتم‌های Creative Commons / Public Domain
-#   هیچ‌کدام پیدا نشد ← همان رفتار قبلی: پیش‌نمایش رسمی 30 ثانیه‌ای + دکمهٔ لینک‌ها (و در کپشن صادقانه نوشته می‌شود)
+#   هیچ‌کدام پیدا نشد ← پیش‌نمایش رسمی 30 ثانیه‌ای (به‌صورت فایل صوتی) + دکمهٔ لینک‌ها (و در کپشن صادقانه نوشته می‌شود)
 #   تطبیق سخت‌گیرانه: اسم + خواننده باید بخوانَد؛ ریمیکس/کاور/لایو/اسلو و … فقط اگر خودِ کاربر خواسته باشد.
 #   .env:  FULL_SONG=0 خاموش | FULL_SONG_MAX_MB=45 (سقف ارسال به تلگرام) | FULL_SONG_DL_MAX_MB=100 (سقف دانلود خام)
 #          FULL_SONG_MAX_MIN=12 (سقف طول آهنگ)   نیازمندی: yt-dlp (+ ffmpeg برای تبدیل wav/flac به mp3)
@@ -57790,7 +57835,7 @@ _FULLSONG_MAX_BYTES = _env_int_simple("FULL_SONG_MAX_MB", 45, 5, 49) * 1024 * 10
 _FULLSONG_DL_MAX_BYTES = _env_int_simple("FULL_SONG_DL_MAX_MB", 100, 10, 400) * 1024 * 1024
 _FULLSONG_MAX_SEC = _env_int_simple("FULL_SONG_MAX_MIN", 12, 1, 30) * 60
 _FULLSONG_MIN_SCORE = 0.7
-_FULLSONG_BUDGET_SEC = 85
+_FULLSONG_BUDGET_SEC = 115
 _FULLSONG_SEM = threading.Semaphore(2)
 # سایت‌های موزیک فارسی (ماژول fa_music.py)
 _FAMUSIC_ON = os.environ.get("FA_MUSIC", "1").strip().lower() not in ("0", "false", "off", "no")
@@ -58230,6 +58275,28 @@ def _fullsong_yt(titles, artists, tmpd, deadline):
     return None
 
 
+def _fs_skeleton(s: str) -> str:
+    """کلیدِ آواییِ یک اسم: فقط حروفِ هم‌صدا (بدون واکاه) — «برکه»→«brkh»، «Berkeh»→«brkh»، «برکت»→«brkt».
+
+    برای تشخیصِ این استفاده می‌شود که نامِ فارسیِ پیشنهادیِ مدل واقعاً همان آهنگ است یا
+    مدل آن را از روی «معنا» ساخته و اشتباه گرفته (مثل «Berkeh» → «برکت» به‌جای «برکه»)."""
+    try:
+        t = _fam_translit(s or "")
+    except Exception:
+        t = re.sub(r"[^A-Za-z0-9]", "", str(s or "").lower())
+    t = re.sub(r"[^a-z0-9]", "", str(t).lower())
+    return re.sub(r"[aeiou]", "", t)
+
+
+def _fs_skel_ratio(a: str, b: str) -> float:
+    """۰..۱ — شباهتِ آواییِ دو اسم (کلیدِ اسکلتی + SequenceMatcher)."""
+    ka, kb = _fs_skeleton(a), _fs_skeleton(b)
+    if not ka or not kb:
+        return 0.0
+    import difflib as _dl
+    return _dl.SequenceMatcher(None, ka, kb).ratio()
+
+
 def _fullsong_fetch(names, persian_hint: bool = False):
     """names: [(title, artist), ...] ← dict(data, fname, source, title, performer) یا None (منبع پیدا نشد).
     persian_hint: بیت/درخواستِ اصلیِ کاربر فارسی بوده (حتی اگر اسم‌ها در مرحلهٔ شناسایی لاتین شده باشند)."""
@@ -58249,26 +58316,56 @@ def _fullsong_fetch(names, persian_hint: bool = False):
     import re as _re_fs
     _fa_rx = _re_fs.compile(r"[\u0600-\u06FF]")
     if not any(_fa_rx.search(x or "") for x in (titles + artists)):
-        try:
-            _q = (f"Song title: {titles[0]}\nArtist: {artists[0] if artists else ''}\n"
-                  "If this is a Persian (Farsi) song/artist, possibly written in Latin letters (Finglish), "
-                  "reply with ONLY the Persian-script names in exactly this format: TITLE | ARTIST\n"
-                  "IMPORTANT: if you do not know the exact Persian spelling, or a word is just Finglish, NEVER translate it "
-                  "into an unrelated Persian word by meaning; write ONLY the exact Persian phonetic transliteration of the same "
-                  "pronunciation (e.g. 'Ghahri' -> 'قهری', NOT 'عمیق'). If you are not sure, reply with ONLY: NONE\n"
-                  "If it is not a Persian song, reply with ONLY: NONE")
-            _ans = _song_gemini_ask(_q, max_tokens=80)
-            _ans = (_ans or "").strip().strip("`\"' \n")
-            _ans = _ans.splitlines()[0].strip() if _ans else ""
-            if _ans and "NONE" not in _ans.upper() and "|" in _ans:
-                _t_fa, _a_fa = [x.strip().strip("`\"' ") for x in _ans.split("|", 1)]
-                if _t_fa and _fa_rx.search(_t_fa):
-                    titles.insert(0, _t_fa)
-                    if _a_fa and _fa_rx.search(_a_fa) and _a_fa not in artists:
-                        artists.insert(0, _a_fa)
-                    logger.info(f"[FULLSONG] نام فارسی از Gemini :: {_t_fa} | {_a_fa}")
-        except Exception as _e_fs:
-            logger.info(f"[FULLSONG] نام فارسی از Gemini نشد :: {type(_e_fs).__name__}")
+        # مدل یک نامِ فارسی می‌دهد؛ ولی ممکن است آن را از روی «معنا» بسازد و اشتباه بگیرد
+        # (مثل «Berkeh» → «برکت» به‌جای «برکه»). پس چند نامزد می‌گیریم و با مقایسهٔ آوایی
+        # (برکه/berkeh ⇒ brkh) بهترین را انتخاب می‌کنیم؛ نامزدِ ناهم‌خوان اصلاً واردِ لیست نمی‌شود.
+        _lat_t = [t for t in titles if not _fa_rx.search(t or "")] or titles
+        _lat_a = [a for a in artists if not _fa_rx.search(a or "")] or artists
+        _cands = []
+        for _ask in (0, 1):
+            try:
+                if _ask == 0:
+                    _q = (f"Song title: {titles[0]}\nArtist: {artists[0] if artists else ''}\n"
+                          "If this is a Persian (Farsi) song/artist, possibly written in Latin letters (Finglish), "
+                          "give up to 5 candidate Persian spellings, ONE PER LINE, in exactly this format: TITLE | ARTIST\n"
+                          "IMPORTANT: if you do not know the exact Persian spelling, or a word is just Finglish, NEVER "
+                          "translate it into an unrelated Persian word by meaning; write ONLY the exact Persian phonetic "
+                          "transliteration of the same pronunciation (e.g. 'Ghahri' -> 'قهری', NOT 'عمیق'). "
+                          "If you are not sure, reply with ONLY: NONE\n"
+                          "If it is not a Persian song, reply with ONLY: NONE")
+                else:
+                    _q = (f"Persian spelling of the song '{titles[0]}' by {artists[0] if artists else ''}.\n"
+                          "Reply with 5 DIFFERENT candidate Persian spellings (one per line, format: TITLE | ARTIST) of the "
+                          "SAME Persian song. These are literal spellings/transliterations of the same pronunciation — "
+                          "NOT different words with different meanings. If the song is not Persian, reply with ONLY: NONE")
+                _ans = _song_gemini_ask(_q, max_tokens=200 if _ask == 0 else 160)
+            except Exception as _e_fs:
+                logger.info(f"[FULLSONG] نام فارسی از Gemini نشد :: {type(_e_fs).__name__}")
+                break
+            for _line in (_ans or "").splitlines():
+                _line = _line.strip().strip("`\"' ")
+                if not _line or "|" not in _line or "NONE" in _line.upper():
+                    continue
+                _t, _a = [x.strip().strip("`\"' ") for x in _line.split("|", 1)]
+                if _t and _fa_rx.search(_t) and (not _a or _fa_rx.search(_a)):
+                    _cands.append((_t, _a))
+            if _cands:
+                break
+        _best_t = max(_cands, key=lambda c: max((_fs_skel_ratio(c[0], x) for x in _lat_t), default=0.0)) if _cands else None
+        _best_a = max(_cands, key=lambda c: max((_fs_skel_ratio(c[1], x) for x in _lat_a), default=0.0)) if _cands else None
+        _r_t = max((_fs_skel_ratio(_best_t[0], x) for x in _lat_t), default=0.0) if _best_t else 0.0
+        _r_a = max((_fs_skel_ratio(_best_a[1], x) for x in _lat_a), default=0.0) if _best_a else 0.0
+        if _best_t and _r_t >= 0.8:
+            if _best_t[0] not in titles:
+                titles.insert(0, _best_t[0])
+            logger.info(f"[FULLSONG] نام فارسی از Gemini :: {_best_t[0]} (شباهتِ آوایی {_r_t:.2f})")
+        elif _cands:
+            logger.info(f"[FULLSONG] نام فارسیِ Gemini با نام لاتین نخواند ({_r_t:.2f}) ⇒ رد شد")
+        # نامِ فارسیِ خواننده جداگانه سنجیده می‌شود: حتی اگر عنوان رد شد، خواننده لازم است
+        # (تطبیقِ سایت‌های موزیک فارسی با نامِ فارسیٔ خواننده کار می‌کند، با نامِ لاتین نه)
+        if _best_a and _r_a >= 0.6 and _best_a[1] and _best_a[1] not in artists:
+            artists.insert(0, _best_a[1])
+            logger.info(f"[FULLSONG] نام فارسیِ خواننده از Gemini :: {_best_a[1]} (شباهتِ آوایی {_r_a:.2f})")
     # اگر از قبل عنوانِ لاتین داریم و titles[0] فارسی است، نسخهٔ فارسی (که ممکن است از Gemini آمده باشد) دوباره
     # لاتین‌سازی نمی‌شود (_song_bilingual روی ورودیِ فارسی _song_latinize را صدا می‌زند ⇒ اسمِ توهمی لاتین می‌شد).
     _has_latin_t = any(_re_fs.search(r"[A-Za-z]", x or "") for x in titles)
@@ -58299,19 +58396,31 @@ def _fullsong_fetch(names, persian_hint: bool = False):
     try:
         deadline = time.monotonic() + _FULLSONG_BUDGET_SEC
         fa_label = "سایت‌های موزیک فارسی (موزیکدل / رز موزیک / آپ موزیک …)"
-        # فقط سایت‌های موزیک/جستجوی وب با کیفیت اصلی؛ یوتیوب / ساوندکلود / Internet Archive حذف شدند
-        chain = [(fa_label, _fullsong_fa)]
+        # فقط سایت‌های موزیکِ فارسی + منابعِ آزادِ مجاز (SoundCloud با دانلودِ آزادِ آپلودکننده / Internet Archive)
+        chain = [(fa_label, _fullsong_fa),
+                 ("SoundCloud (دانلودِ آزادِ خودِ آپلودکننده)", _fullsong_sc),
+                 ("Internet Archive (مجوزِ آزاد)", _fullsong_ia)]
         for label, fn in chain:
             if time.monotonic() > deadline - 15:
                 break
             try:
                 if fn is _fullsong_fa:
-                    # اگر ترد داخلیِ fa_music روی شبکه/DDGS گیر کرد، بعد از ۴۸ ثانیه رها می‌شود
+                    # اگر ترد داخلیِ fa_music روی شبکه/DDGS گیر کند، بعد از ۴۸ ثانیه رها می‌شود
                     from concurrent.futures import ThreadPoolExecutor as _TPE
                     _ex = _TPE(max_workers=1)
                     try:
                         _fut = _ex.submit(fn, titles, artists, tmpd, deadline)
                         res = _fut.result(timeout=48)
+                    finally:
+                        _ex.shutdown(wait=False)
+                elif fn is _fullsong_sc:
+                    # سایت‌های موزیک فارسی همه‌ی امید را می‌بندند ⇒ SoundCloud (که خودِ هنرمند
+                    # آهنگ را گذاشته) بهترین شانسِ بعدی است؛ سقفِ زمانش را هم جدا می‌گیریم
+                    from concurrent.futures import ThreadPoolExecutor as _TPE
+                    _ex = _TPE(max_workers=1)
+                    try:
+                        _fut = _ex.submit(fn, titles, artists, tmpd, deadline)
+                        res = _fut.result(timeout=min(60, max(10, deadline - time.monotonic() - 5)))
                     finally:
                         _ex.shutdown(wait=False)
                 else:
@@ -58543,14 +58652,13 @@ def _agent_t_send_song(st: "_AgentState", args: dict) -> str:
         want_preview = bool(args.get("preview")) and bool(
             re.search(r"نمونه|دمو|پیش ?نمایش|تیکه ?اوت|试听|试听|sample|preview|demo|30\s*ثانیه|بخشی ازش",
                        _ai_norm_fa(st.question or ""), re.I))
-        if sent is None and not want_preview and hit and hit.get("previewUrl"):
-            # کاربر نسخهٔ کامل خواسته ⇒ دموی 30 ثانیه‌ای جایگزینِ فایل کامل نمی‌شود
-            _agent_drop_wait(st)
-            st.done, st.handled = True, True
-            _agent_send_long(st, head + "\nفقط نسخهٔ کاملش رو می‌فرستم؛ ولی پیدا نشد 😕 "
-                                + (("اینم لینک‌هاش:\n" + links) if links else ""))
-            return "done"
-        if sent is None and want_preview and hit and hit.get("previewUrl"):
+        # نسخهٔ کامل پیدا نشد ⇒ به‌جای «هیچی نفرست، فقط لینک بده»، خودِ فایلِ پیش‌نمایشِ رسمی
+        # فرستاده می‌شود (کاربر آهنگ خواسته بود؛ پیش‌نمایش هم فایلِ صوتیِ واقعی است، نه فقط لینک)
+        _can_preview = bool(hit and hit.get("previewUrl"))
+        if sent is None and not want_preview:
+            want_preview = True
+            logger.info("[SONG-SEND] فایلِ کامل آماده نشد ⇒ پیش‌نمایش رسمی 30 ثانیه‌ای فرستاده می‌شود")
+        if sent is None and want_preview and _can_preview:
             try:
                 rr = _songsend_preview_resp(hit["previewUrl"])
                 if rr.status_code == 200 and 10_000 < len(rr.content) < 6_000_000:
@@ -58571,6 +58679,20 @@ def _agent_t_send_song(st: "_AgentState", args: dict) -> str:
                                                 reply_markup=kb, thumbnail=_cov)
             except Exception as e:
                 logger.warning(f"[SONG-SEND] preview failed: {_err_cause(e)}")
+        if sent is None and want_preview:      # اپل پیش‌نمایش نداد/لینکش خراب بود ⇒ Deezer
+            try:
+                _dz = _songsend_deezer_preview(title, artist)
+                if _dz:
+                    _ddata, _dt, _da = _dz
+                    fname = _mkf_safe_name(f"{_da or artist} - {_dt or title}", "mp3")
+                    cap = (html.escape(head, quote=False)
+                           + ("\n🎁 این رو خودم برات انتخاب کردم" if pick else "")
+                           + ("\n⚠️ نسخهٔ کامل پیدا نشد؛ این پیش‌نمایش رسمی 30 ثانیه‌ای است" if _FULLSONG_ON else "")
+                           + "\n🎧 پیش‌نمایش رسمی 30 ثانیه‌ای (Deezer)")
+                    sent = _songsend_send_audio(st.msg.chat.id, st.msg.message_id, _ddata, fname, cap,
+                                                _dt or title, _da or artist, reply_markup=kb)
+            except Exception as e:
+                logger.warning(f"[SONG-SEND] deezer preview failed: {_err_cause(e)}")
         if sent is not None:
             _agent_drop_wait(st)
             st.done, st.handled = True, True
