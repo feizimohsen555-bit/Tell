@@ -6005,6 +6005,143 @@ def _fam_direct_mp3(url: str, out_dir: str, referer: str, max_bytes: int, deadli
     return None
 
 
+# ============================================================
+# گیت‌های ضدِ دانلودِ آهنگِ اشتباه (fa-music):
+#   • صفحهٔ آرشیو/گلچین/پلی‌لیست/ریمیکس باز نمی‌شود (مگر کاربر ریمیکس خواسته باشد)
+#   • نامِ فایلِ هر MP3 باید با عنوانِ آهنگ بخواند (عینی یا فازی ≥ 0.72)
+# ============================================================
+import re
+import difflib as _fam_difflib
+from urllib.parse import unquote as _fam_unq
+
+
+def _fam_norm_txt(s, unq: bool = True) -> str:
+    s = str(s or "")
+    if unq:
+        s = _fam_unq(s)
+    s = s.lower().replace("\u064a", "\u06cc").replace("\u0643", "\u06a9")
+    return s.replace("\u200c", " ").replace("\u200f", "").replace("\u200e", "")
+
+
+_FAM_ARCHIVE_NORM = tuple(dict.fromkeys(_fam_norm_txt(_t, False) for _t in (
+    "گلچین", "آرشیو", "بهترین", "برترین", "پلی\u200cلیست", "پلی لیست", "پلیلیست",
+    "playlist", "archive", "best-of", "best_of", "best of",
+    "/music/", "/single-tracks/", "/turkish/")))
+_FAM_REMIX_NORM = tuple(_fam_norm_txt(_t, False) for _t in ("ریمیکس", "میکس", "remix", "mix"))
+_FAM_SEP_RE = r"[^0-9a-z\u00c0-\u024f\u0600-\u06ff]+"
+_FAM_Q_RE = r"(?<!\d)(?:64|96|128|192|256|320)(?!\d)|kbps|kbit"
+
+
+def _fam_archive_hit(hay, want_remix: bool = False) -> str:
+    """اگر عنوان/URL نشانهٔ صفحهٔ آرشیو/گلچین/ریمیکس داشت، نشانه را برمی‌گرداند؛ وگرنه ''."""
+    h = _fam_norm_txt(hay)
+    h = re.sub(r"(?:بهترین|برترین)\s+کیفیت", " ", h)      # «با بهترین کیفیت» تبلیغِ کیفیت است، نه گلچین
+    for t in _FAM_ARCHIVE_NORM:
+        if t in h:
+            return t
+    if not want_remix:
+        for t in _FAM_REMIX_NORM:
+            if t in h:
+                return t
+    return ""
+
+
+def _fam_fname_of(url) -> str:
+    """نامِ فایل = آخرین بخشِ مسیرِ unquote(url).lower() (بدون query)."""
+    p = _fam_unq(str(url or "")).lower()
+    p = re.split(r"[?#]", p, maxsplit=1)[0].rstrip("/")
+    return p.rsplit("/", 1)[-1]
+
+
+def _fam_toks(s) -> list:
+    s = re.sub(r"\.(?:mp3|m4a|aac|wav|flac|opus|ogg)$", "", _fam_norm_txt(s, False).strip())
+    return [w for w in re.split(_FAM_SEP_RE, s) if w]
+
+
+def _fam_name_matches(fname: str, titles: list) -> bool:
+    """نامِ فایل باید با یکی از عنوان‌ها بخواند: عنوانِ کامل داخلِ نام باشد، یا همهٔ کلماتِ کلیدیِ عنوان (طول ≥ 4)
+    عیناً/فازی (SequenceMatcher ≥ 0.72 روی کلماتِ ≥ 4 حرفیِ نامِ فایل) در نامِ فایل باشند."""
+    f_toks = _fam_toks(fname)
+    if not f_toks:
+        return False
+    f_str = " " + " ".join(f_toks) + " "
+    f_flat = "".join(f_toks)
+    f_words = [w for w in f_toks if len(w) >= 4]
+    for t in titles or []:
+        t_toks = _fam_toks(t)
+        if not t_toks:
+            continue
+        t_flat = "".join(t_toks)
+        if (" " + " ".join(t_toks) + " ") in f_str or (len(t_flat) >= 5 and t_flat in f_flat):
+            return True
+        keys = [w for w in t_toks if len(w) >= 4]
+        if not keys:
+            continue
+        ok_all = True
+        for k in keys:
+            hit = (k in f_words) or (len(k) >= 5 and k in f_flat)
+            if not hit and len(k) >= 5:
+                hit = any(_fam_difflib.SequenceMatcher(None, k, w).ratio() >= 0.72 for w in f_words)
+            if not hit:
+                ok_all = False
+                break
+        if ok_all:
+            return True
+    return False
+
+
+def _fam_mp3_key(u) -> str:
+    k = _fam_unq(str(u or "")).lower().strip()
+    k = re.sub(r"^(?:https?:)?//[^/]+", "", k)
+    base = re.split(r"[?#]", k, maxsplit=1)[0]
+    if base.endswith(".mp3"):
+        return base.rstrip("/")
+    return k.split("#")[0].rstrip("/")
+
+
+def _fam_html_mp3_urls(html, extra=None) -> list:
+    """کلیدِ یکتای همهٔ لینک‌های MP3 در کلِ HTML (+ لینک‌های صوتیِ استخراج‌شده)."""
+    h = str(html or "").replace("\\/", "/")
+    found = re.findall(r"""[^\s"'<>()=,;\[\]{}]+?\.mp3(?=[?#&"'\s<>()\]]|$)""", h, flags=re.I)
+    seen, out = set(), []
+    for u in list(found) + [x for x in (extra or []) if x]:
+        k = _fam_mp3_key(u)
+        if k and k not in seen:
+            seen.add(k)
+            out.append(k)
+    return out
+
+
+def _fam_same_track(keys: list) -> bool:
+    """۱ لینک ⇒ بله؛ ۲ لینک ⇒ فقط اگر شناسهٔ عددیِ مشترک یا نامِ یکسان (بدون 128/320) داشته باشند."""
+    if len(keys) <= 1:
+        return True
+    if len(keys) > 2:
+        return False
+    a, b = keys
+    ta, tb = a.rsplit("/", 1)[-1], b.rsplit("/", 1)[-1]
+    qa, qb = re.sub(_FAM_Q_RE, " ", ta), re.sub(_FAM_Q_RE, " ", tb)
+    if re.sub(_FAM_SEP_RE, "", qa) == re.sub(_FAM_SEP_RE, "", qb):
+        return True
+    return bool(set(re.findall(r"\d{3,}", qa)) & set(re.findall(r"\d{3,}", qb)))
+
+
+def _fam_mp3_gate(mp3_url, titles, want_remix, page_sc, html_keys):
+    """→ (ok, علت). نامِ فایل باید با عنوان بخواند؛ تنها استثنا: صفحهٔ page_sc ≥ 0.8 با حداکثر ۲ لینکِ هم‌شناسه."""
+    fname = _fam_fname_of(mp3_url)
+    if not fname:
+        return False, "no_fname"
+    if (not want_remix) and any(t in _fam_norm_txt(fname, False) for t in _FAM_REMIX_NORM):
+        return False, "remix_file"
+    if _fam_name_matches(fname, titles):
+        return True, "name"
+    if (page_sc >= 0.8 and html_keys is not None and len(html_keys) <= 2
+            and _fam_same_track(html_keys) and _fam_mp3_key(mp3_url) in html_keys):
+        return True, "single_track_page"
+    return False, "name_mismatch"
+
+
+
 def _fam_find_and_download(title: str, artist: str = "", out_dir: str = "", max_bytes: int = 50 * 1024 * 1024,
                            deadline: float = 0.0, sites: list = None, allow_variant: bool = False,
                            extra_queries: list = None, min_score: float = 0.55,
@@ -6026,6 +6163,10 @@ def _fam_find_and_download(title: str, artist: str = "", out_dir: str = "", max_
     artists = [a for a in ([artist] + list(extra_artists or [])) if a]
     site_list = sites if sites else _fam_SITES
     queries = _fam_queries(title, artist, extra_queries)
+    # ریمیکس/میکس فقط وقتی مجاز است که خودِ کاربر خواسته باشد (allow_variant یا نشانهٔ آن در عنوان/کوئری)
+    _want_remix = bool(allow_variant) or any(
+        any(_t in _fam_norm_txt(_x, False) for _t in _FAM_REMIX_NORM)
+        for _x in (list(titles) + [str(_q) for _q in (extra_queries or [])]))
     _st = {"opened": 0, "mp3": 0, "rej": []}
     _dbg, picked, all_cands = [], [], []
 
@@ -6049,238 +6190,279 @@ def _fam_find_and_download(title: str, artist: str = "", out_dir: str = "", max_
     all_cands = _fam_collect(site_list, queries, deadline, allow_variant, titles, artists,
                               web_queries=web_q, min_score=min_score)
     _fam_log(f"مرحلهٔ جستجو: {time.monotonic() - _t0:.1f}s، {len(all_cands)} کاندیدا")
-    if (not all_cands or (all_cands and all_cands[0]["score"] < 0.5)) and time.monotonic() < deadline - 15:
-        # ── مرحلهٔ 2: موتور جستجو با قید site: (فقط سایت‌هایی که چیزی ندادند)
-        eng_sites = [s for s in site_list if s.get("engine")][:6]
-        with ThreadPoolExecutor(max_workers=min(6, max(1, len(eng_sites)))) as ex:
-            futs = [ex.submit(_fam_engine_search, s, queries[0], 8) for s in eng_sites]
-            for f in futs:
-                try:
-                    for u, t in (f.result() or []):
-                        sc = _fam_score_text(t, titles, artists, allow_variant)
-                        all_cands.append({"site": "engine", "label": "جستجوی وب", "page_url": u,
-                                          "text": t, "score": sc})
-                except Exception:
-                    pass
+    _tried_pages = set()
+    for _wave in (1, 2):
+        if _wave == 2:
+            # ── موج دوم: جستجوی موتور با قید site: (musicdel / roz-music / upmusics / …)
+            #    فقط وقتی موج اول (جستجوهای عمومی) هیچ فایل معتبری دانلود نکرد
+            if time.monotonic() >= deadline - 15:
+                break
+            _t0 = time.monotonic()
+            eng_sites = [s for s in site_list if s.get("engine")][:6]
+            all_cands = []
+            with ThreadPoolExecutor(max_workers=min(6, max(1, len(eng_sites)))) as ex:
+                futs = [ex.submit(_fam_engine_search, s, queries[0], 8) for s in eng_sites]
+                for f in futs:
+                    try:
+                        for u, t in (f.result() or []):
+                            sc = _fam_score_text(t, titles, artists, allow_variant)
+                            all_cands.append({"site": "engine", "label": "جستجوی وب", "page_url": u,
+                                              "text": t, "score": sc})
+                    except Exception:
+                        pass
+            all_cands = [c for c in all_cands if c["page_url"] not in _tried_pages]
+            _fam_log(f"موج دوم (site:): {time.monotonic() - _t0:.1f}s، {len(all_cands)} کاندیدا")
+        if not all_cands:
+            _fam_log("هیچ کاندیدایی پیدا نشد")
+            continue
         all_cands.sort(key=lambda c: -c["score"])
 
-    if not all_cands:
-        _fam_log("هیچ کاندیدایی پیدا نشد")
-        _fam_summary()
-        _fam_dbg()
-        return None
-    all_cands.sort(key=lambda c: -c["score"])
-
-    _t1 = time.monotonic()
-    # ── مرحلهٔ 3: فقط چند صفحهٔ محتمل را باز می‌کنیم (هم‌زمان)
-    picked, seen_pages, _ranked = [], set(), []
-    for c in all_cands:
-        if c["page_url"] in seen_pages:
-            continue
-        seen_pages.add(c["page_url"])
-        if _fam_is_listing_url(c["page_url"]):
-            continue                       # صفحهٔ دسته‌بندی/لیست؛ سهمیهٔ باز کردن مالِ صفحهٔ خودِ آهنگ است
-        try:
-            _u_txt = _fam_up.unquote(str(c["page_url"])).replace("-", " ").replace("_", " ").replace("/", " ")
-            _m_sc = max(float(c.get("score") or 0), _fam_score_text(f"{_u_txt} {c.get('text', '')}", titles, artists, allow_variant))
-        except Exception:
-            _m_sc = float(c.get("score") or 0)
-        _ranked.append((_m_sc, c))
-    _ranked.sort(key=lambda x: -x[0])      # مرتب‌سازیِ پایدار: عنوان/URL شبیه‌تر به آهنگ+خواننده اول
-    picked = [c for _s, c in _ranked[:6]]
-    _fam_log(f"{len(picked)} صفحهٔ محتمل باز می‌شود (بهترین امتیاز {all_cands[0]['score']:.2f})")
-
-    pages = {}
-    with ThreadPoolExecutor(max_workers=min(6, len(picked))) as ex:
-        futs = {ex.submit(_fam_fetch_page, c["page_url"], "", deadline): c for c in picked}
-        for f, c in futs.items():
-            try:
-                pages[c["page_url"]] = f.result()
-            except Exception:
-                pages[c["page_url"]] = (0, "")
-            if time.monotonic() > deadline - 20:
-                for f2 in futs:
-                    f2.cancel()
-                break
-
-    _fam_log(f"مرحلهٔ صفحه‌ها: {time.monotonic() - _t1:.1f}s")
-    _t2 = time.monotonic()
-    # ── مرحلهٔ 4: انتخاب لینکِ صوتیِ درست (با نسبت‌دادن به پستِ خودش)
-    accepted = []
-    for c in picked:
-        if time.monotonic() > deadline - 12:
-            break
-        st, html = pages.get(c["page_url"], (0, ""))
-        _h = re.sub(r"^https?://([^/]+).*$", r"\1", str(c["page_url"]))
-        if st == 200 and html:
-            _st["opened"] += 1
-            medias = _fam_media_links(html, c["page_url"])
-        else:
-            medias = list(c.get("media") or [])     # نتیجهٔ وب: لینک از قبل درآورده شده
-        _st["mp3"] += len(medias)
-        _dbg.append([c["page_url"], (st if st else "err/timeout"), c["score"], len(medias)])
-        _dbg_i = len(_dbg) - 1
-        if not medias:
-            _st["rej"].append(f"{_h}: " + ("no_mp3" if st == 200 else ("timeout" if not st else f"http {st}")))
-            continue
-        meta = _fam_parse_page_meta(html)
-        page_hay = " ".join([meta.get("og", ""), meta.get("title", ""), meta.get("desc", ""),
-                             c.get("text", ""),
-                             _fam_up.unquote(str(c["page_url"])).replace("-", " ").replace("_", " ").replace("/", " ")])
-        page_sc = _fam_score_text(page_hay, titles, artists, allow_variant)
-        _dbg[_dbg_i][2] = page_sc
-        if page_sc < min_score:
-            # اگر متنِ صفحه با نامِ خواسته‌شده (فازی و خط‌مستقل) می‌خواند ⇒ امتیاز می‌گیرد
-            mt, ma = _fam_parse_owner(meta.get("og") or meta.get("title") or "", artists)
-            fm = _fam_name_match(mt, titles)
-            fa = _fam_name_match(ma, artists) if ma else 0.0
-            if fm >= 0.62 and (fa >= 0.6 or not artists):
-                page_sc = max(page_sc, 0.85)
-                _dbg[_dbg_i][2] = page_sc
-        # ── صفحه واقعاً همین آهنگ است و .mp3 دارد ⇒ بدون هیچ فیلترِ owner/اسمِ فایل/امتیازِ فایل؛ فقط ترتیب:
-        #    غیرریمیکس و 320 اول، بعد 128، بعد هر mp3 دیگرِ همان صفحه
-        _mp3s = [m for m in medias if re.search(r"\.mp3(?:$|[?#&])", str(m.get("url") or ""), re.I)]
-        if page_sc >= 0.5 and _mp3s:
-            _seen_u, _ord = set(), []
-            for m in _mp3s:
-                if m["url"] not in _seen_u:
-                    _seen_u.add(m["url"])
-                    _ord.append(m)
-            _ord.sort(key=lambda m: (bool(_FAM_PREVIEW_RE.search(_fam_up.unquote(m["url"]))),
-                                     bool(_FAM_REMIX_RE.search(_fam_up.unquote(m["url"]))), -_fam_quality(m["url"])))
-            _rank = picked.index(c) if c in picked else 0
-            for m in _ord[:6]:
-                accepted.append({"site": c["site"], "label": c["label"], "page_url": c["page_url"],
-                                 "media": m["url"], "meta": meta, "score": max(page_sc, 0.5),
-                                 "quality": _fam_quality(m["url"]), "direct": True, "rank": _rank,
-                                 "preview": bool(_FAM_PREVIEW_RE.search(_fam_up.unquote(m["url"]))),
-                                 "remix": bool(_FAM_REMIX_RE.search(_fam_up.unquote(m["url"])))})
-            continue
-        distinct = {_fam_up.unquote(m["url"]).lower() for m in medias}
-        scored = []
-        for m in medias:
-            ok, sc = _fam_media_ok(m, titles, artists)
-            if not ok and len(distinct) == 1 and page_sc >= 0.9 and m.get("own"):
-                ok, sc = True, page_sc          # فقط یک فایل در صفحه و خودِ صفحه قطعی است
-            if not ok and not m.get("ctx") and page_sc >= 0.9:
-                ok, sc = True, page_sc          # صفحه همان آهنگ است ⇒ فایلِ داخلش هم همان است
-                                                  # (برای صفحه‌هایی که از راهِ خواننده آمده‌اند تیترِ پست در دسترس نیست)
-            if ok:
-                scored.append((sc, m))
-        if not scored:
-            _st["rej"].append(f"{_h}: low_score")
-            try:
-                _m0 = medias[0]
-                _o0 = _fam_parse_owner(_m0.get("ctx") or "", artists)
-                _f0 = _fam_parse_owner(_fam_up.unquote(_m0.get("url") or ""), artists)
-                logger.info("[FA-MUSIC-DBG] همهٔ فایل‌ها رد شد page=%s page_sc=%.2f ctx=%r owner=%r file_owner=%r own=%s",
-                            str(c["page_url"])[:70], page_sc, (_m0.get("ctx") or "")[:70], _o0, _f0, _m0.get("own"))
-            except Exception:
-                pass
-            continue
-        # کیفیت 320 در اولویت قطعی؛ 128 فقط وقتی 320 نبود (یا دانلودش شکست خورد)
-        scored.sort(key=lambda x: (-_fam_quality(x[1]["url"]), -x[0]))
-        if page_sc < min_score:
-            _st["rej"].append(f"{_h}: low_score")
-            continue                      # خودِ صفحه آهنگِ خواسته‌شده نیست ⇒ فایل‌هایش هم نیست
-        _added = 0
-        for top_sc, top_m in scored[:3]:
-            if top_sc < min_score:
+        _t1 = time.monotonic()
+        # ── مرحلهٔ 3: فقط چند صفحهٔ محتمل را باز می‌کنیم (هم‌زمان)
+        picked, _ranked = [], []
+        seen_pages = set(_tried_pages)
+        for c in all_cands:
+            if c["page_url"] in seen_pages:
                 continue
-            accepted.append({"site": c["site"], "label": c["label"], "page_url": c["page_url"],
-                             "media": top_m["url"], "meta": meta, "score": max(top_sc, page_sc),
-                             "quality": _fam_quality(top_m["url"])})
-            _added += 1
-        if not _added:
-            _st["rej"].append(f"{_h}: low_score")
-    accepted.sort(key=lambda x: ((0, x.get("rank", 0), x.get("preview", False), x.get("remix", False), -x["quality"], 0)
-                                 if x.get("direct") else (1, 0, False, False, -x["quality"], -x["score"])))
-    if not accepted:
-        _fam_log(f"هیچ صفحهٔ قابل‌دانلودی با امتیاز ≥ {min_score} نبود")
-        _fam_summary()
-        _fam_dbg()
-        return None
-
-    _fam_log(f"مرحلهٔ انتخاب فایل: {time.monotonic() - _t2:.1f}s")
-    # ── مرحلهٔ 5: دانلود (و راستی‌آزمایی با تگ‌های ID3) — چند فایل امتحان می‌شود
-    for cand in accepted[:8]:
-        if time.monotonic() > deadline - 6:
-            break
-        media = cand["media"]
-        if not os.path.isdir(out_dir):
-            os.makedirs(out_dir, exist_ok=True)
-        _fam_log(f"دانلود: {media[:120]}")
-        if cand.get("direct"):
-            got = _fam_direct_mp3(media, out_dir, cand["page_url"], max_bytes, deadline)
-        else:
-            got = _fam_download(media, out_dir, max_bytes, referer=cand["page_url"], deadline=deadline)
-        if not got:
-            _st["rej"].append(re.sub(r"^https?://([^/]+).*$", r"\1", str(cand["page_url"])) + ": dl_fail")
-            continue
-        path, size = got
-        if size < _FAM_DIRECT_MIN_BYTES:
-            _fam_log(f"فایل فقط {size // 1024}KB است (نمونه/پیش‌نمایش) ⇒ رد شد و لینک بعدی امتحان می‌شود")
-            _st["rej"].append(re.sub(r"^https?://([^/]+).*$", r"\1", str(cand["page_url"])) + ": too_small")
+            seen_pages.add(c["page_url"])
+            if _fam_is_listing_url(c["page_url"]):
+                continue                       # صفحهٔ دسته‌بندی/لیست؛ سهمیهٔ باز کردن مالِ صفحهٔ خودِ آهنگ است
+            _hit = _fam_archive_hit(f"{c['page_url']} {c.get('text', '')}", _want_remix)
+            if _hit:
+                _st["rej"].append(re.sub(r"^https?://([^/]+).*$", r"\1", str(c["page_url"])) + f": archive({_hit})")
+                continue                       # گلچین/آرشیو/پلی‌لیست/ریمیکس ⇒ اصلاً باز نمی‌شود
             try:
-                os.remove(path)
-            except OSError:
-                pass
+                _u_txt = _fam_up.unquote(str(c["page_url"])).replace("-", " ").replace("_", " ").replace("/", " ")
+                _m_sc = max(float(c.get("score") or 0), _fam_score_text(f"{_u_txt} {c.get('text', '')}", titles, artists, allow_variant))
+            except Exception:
+                _m_sc = float(c.get("score") or 0)
+            if _m_sc <= 0:
+                _st["rej"].append(re.sub(r"^https?://([^/]+).*$", r"\1", str(c["page_url"])) + ": page_sc0")
+                continue                       # امتیازِ صفحه ≤ 0 ⇒ باز نمی‌شود
+            _ranked.append((_m_sc, c))
+        _ranked.sort(key=lambda x: -x[0])      # مرتب‌سازیِ پایدار: عنوان/URL شبیه‌تر به آهنگ+خواننده اول
+        picked = [c for _s, c in _ranked[:6]]
+        if not picked:
+            _fam_log("هیچ صفحهٔ مجازی برای باز کردن نبود (آرشیو/گلچین/ریمیکس/امتیاز صفر)")
             continue
-        t_tag, a_tag = _fam_id3_tags(path)
-        if (t_tag or a_tag) and not cand.get("direct"):
-            # 1) تگِ داخلِ فایل باید با آهنگِ خواسته‌شده بخواند
-            t_c = _fam_clean_tag(t_tag)
-            a_c = _fam_clean_tag(a_tag)
-            same_sc = _fam_same_script_score(t_c, a_c, titles, artists)
-            # 2) و با نامِ فایل سازگار باشد (تشخیص فایلِ خراب/جایگزین)
-            stem = os.path.basename(_fam_up.unquote(media))
-            stem = re.sub(r"\.(mp3|m4a|opus|aac|wav|flac)$", "", stem, flags=re.I)
-            tag_file = _fam_score_text(f"{t_c} {a_c}", [stem], [])
-            # اگر نامِ خواسته‌شده و تگِ فایل در دو خطِ متفاوت‌اند ⇒ قابل‌سنجش نیست و
-            # فقط به سازگاریِ تگ با نامِ فایل تکیه می‌کنیم
-            _bad = not _fam_tag_ok(t_c, a_c, titles, artists)
-            if not _bad and same_sc is not None and same_sc < 0.25:
-                _bad = tag_file < 0.45
-            if _bad:
-                _fam_log(f"تگِ فایل نخواند ({t_tag!r}/{a_tag!r}) ⇒ کنار گذاشته شد")
-                _st["rej"].append(re.sub(r"^https?://([^/]+).*$", r"\1", str(cand["page_url"])) + ": low_score (tag_mismatch)")
+        _tried_pages.update(c["page_url"] for c in picked)
+        _fam_log(f"{len(picked)} صفحهٔ محتمل باز می‌شود (بهترین امتیاز {all_cands[0]['score']:.2f})")
+
+        pages = {}
+        with ThreadPoolExecutor(max_workers=min(6, len(picked))) as ex:
+            futs = {ex.submit(_fam_fetch_page, c["page_url"], "", deadline): c for c in picked}
+            for f, c in futs.items():
+                try:
+                    pages[c["page_url"]] = f.result()
+                except Exception:
+                    pages[c["page_url"]] = (0, "")
+                if time.monotonic() > deadline - 20:
+                    for f2 in futs:
+                        f2.cancel()
+                    break
+
+        _fam_log(f"مرحلهٔ صفحه‌ها: {time.monotonic() - _t1:.1f}s")
+        _t2 = time.monotonic()
+        # ── مرحلهٔ 4: انتخاب لینکِ صوتیِ درست (با نسبت‌دادن به پستِ خودش)
+        accepted = []
+        for c in picked:
+            if time.monotonic() > deadline - 12:
+                break
+            st, html = pages.get(c["page_url"], (0, ""))
+            _h = re.sub(r"^https?://([^/]+).*$", r"\1", str(c["page_url"]))
+            if st == 200 and html:
+                _st["opened"] += 1
+                medias = _fam_media_links(html, c["page_url"])
+            else:
+                medias = list(c.get("media") or [])     # نتیجهٔ وب: لینک از قبل درآورده شده
+            _st["mp3"] += len(medias)
+            _dbg.append([c["page_url"], (st if st else "err/timeout"), c["score"], len(medias)])
+            _dbg_i = len(_dbg) - 1
+            if not medias:
+                _st["rej"].append(f"{_h}: " + ("no_mp3" if st == 200 else ("timeout" if not st else f"http {st}")))
+                continue
+            meta = _fam_parse_page_meta(html)
+            page_hay = " ".join([meta.get("og", ""), meta.get("title", ""), meta.get("desc", ""),
+                                 c.get("text", ""),
+                                 _fam_up.unquote(str(c["page_url"])).replace("-", " ").replace("_", " ").replace("/", " ")])
+            page_sc = _fam_score_text(page_hay, titles, artists, allow_variant)
+            _dbg[_dbg_i][2] = page_sc
+            if page_sc < min_score:
+                # اگر متنِ صفحه با نامِ خواسته‌شده (فازی و خط‌مستقل) می‌خواند ⇒ امتیاز می‌گیرد
+                mt, ma = _fam_parse_owner(meta.get("og") or meta.get("title") or "", artists)
+                fm = _fam_name_match(mt, titles)
+                fa = _fam_name_match(ma, artists) if ma else 0.0
+                if fm >= 0.62 and (fa >= 0.6 or not artists):
+                    page_sc = max(page_sc, 0.85)
+                    _dbg[_dbg_i][2] = page_sc
+            # ── گیتِ ضدِ آهنگِ اشتباه (قبل از هر انتخاب/دانلود):
+            #    1) تیترِ واقعیِ صفحه آرشیو/گلچین/ریمیکس نباشد  2) page_sc > 0
+            #    3) نامِ فایلِ هر MP3 باید با عنوانِ آهنگ بخواند (یا استثنای تک‌آهنگِ page_sc≥0.8 با حداکثر ۲ لینک)
+            _hit2 = _fam_archive_hit(f"{c['page_url']} {meta.get('og', '')} {meta.get('title', '')}", _want_remix)
+            if _hit2:
+                _st["rej"].append(f"{_h}: archive({_hit2})")
+                continue
+            if page_sc <= 0:
+                _st["rej"].append(f"{_h}: page_sc0")
+                continue
+            _html_keys = (_fam_html_mp3_urls(html, [m.get("url") for m in medias])
+                          if (st == 200 and html) else None)
+            _kept, _why_last = [], ""
+            for m in medias:
+                _ok, _why = _fam_mp3_gate(m.get("url"), titles, _want_remix, page_sc, _html_keys)
+                if _ok:
+                    _kept.append(m)
+                else:
+                    _why_last = _why
+                    _fam_log(f"فایل رد شد ({_why}): {_fam_fname_of(m.get('url'))[:80]}")
+            if not _kept:
+                _st["rej"].append(f"{_h}: {_why_last or 'name_mismatch'}")
+                continue
+            medias = _kept
+            # ── صفحه همین آهنگ است و فایل(ها)یش نامِ درست دارند ⇒ فقط ترتیب:
+            #    غیرریمیکس و 320 اول، بعد 128، بعد هر mp3 دیگرِ همان صفحه
+            _mp3s = [m for m in medias if re.search(r"\.mp3(?:$|[?#&])", str(m.get("url") or ""), re.I)]
+            if page_sc >= 0.5 and _mp3s:
+                _seen_u, _ord = set(), []
+                for m in _mp3s:
+                    if m["url"] not in _seen_u:
+                        _seen_u.add(m["url"])
+                        _ord.append(m)
+                _ord.sort(key=lambda m: (bool(_FAM_PREVIEW_RE.search(_fam_up.unquote(m["url"]))),
+                                         bool(_FAM_REMIX_RE.search(_fam_up.unquote(m["url"]))), -_fam_quality(m["url"])))
+                _rank = picked.index(c) if c in picked else 0
+                for m in _ord[:6]:
+                    accepted.append({"site": c["site"], "label": c["label"], "page_url": c["page_url"],
+                                     "media": m["url"], "meta": meta, "score": max(page_sc, 0.5),
+                                     "quality": _fam_quality(m["url"]), "direct": True, "rank": _rank,
+                                     "preview": bool(_FAM_PREVIEW_RE.search(_fam_up.unquote(m["url"]))),
+                                     "remix": bool(_FAM_REMIX_RE.search(_fam_up.unquote(m["url"])))})
+                continue
+            distinct = {_fam_up.unquote(m["url"]).lower() for m in medias}
+            scored = []
+            for m in medias:
+                ok, sc = _fam_media_ok(m, titles, artists)
+                if not ok and len(distinct) == 1 and page_sc >= 0.9 and m.get("own"):
+                    ok, sc = True, page_sc          # فقط یک فایل در صفحه و خودِ صفحه قطعی است
+                if not ok and not m.get("ctx") and page_sc >= 0.9:
+                    ok, sc = True, page_sc          # صفحه همان آهنگ است ⇒ فایلِ داخلش هم همان است
+                                                      # (برای صفحه‌هایی که از راهِ خواننده آمده‌اند تیترِ پست در دسترس نیست)
+                if ok:
+                    scored.append((sc, m))
+            if not scored:
+                _st["rej"].append(f"{_h}: low_score")
+                try:
+                    _m0 = medias[0]
+                    _o0 = _fam_parse_owner(_m0.get("ctx") or "", artists)
+                    _f0 = _fam_parse_owner(_fam_up.unquote(_m0.get("url") or ""), artists)
+                    logger.info("[FA-MUSIC-DBG] همهٔ فایل‌ها رد شد page=%s page_sc=%.2f ctx=%r owner=%r file_owner=%r own=%s",
+                                str(c["page_url"])[:70], page_sc, (_m0.get("ctx") or "")[:70], _o0, _f0, _m0.get("own"))
+                except Exception:
+                    pass
+                continue
+            # کیفیت 320 در اولویت قطعی؛ 128 فقط وقتی 320 نبود (یا دانلودش شکست خورد)
+            scored.sort(key=lambda x: (-_fam_quality(x[1]["url"]), -x[0]))
+            if page_sc < min_score:
+                _st["rej"].append(f"{_h}: low_score")
+                continue                      # خودِ صفحه آهنگِ خواسته‌شده نیست ⇒ فایل‌هایش هم نیست
+            _added = 0
+            for top_sc, top_m in scored[:3]:
+                if top_sc < min_score:
+                    continue
+                accepted.append({"site": c["site"], "label": c["label"], "page_url": c["page_url"],
+                                 "media": top_m["url"], "meta": meta, "score": max(top_sc, page_sc),
+                                 "quality": _fam_quality(top_m["url"])})
+                _added += 1
+            if not _added:
+                _st["rej"].append(f"{_h}: low_score")
+        accepted.sort(key=lambda x: ((0, x.get("rank", 0), x.get("preview", False), x.get("remix", False), -x["quality"], 0)
+                                     if x.get("direct") else (1, 0, False, False, -x["quality"], -x["score"])))
+        if not accepted:
+            _fam_log(f"هیچ صفحهٔ قابل‌دانلودی با امتیاز ≥ {min_score} نبود")
+            continue
+
+        _fam_log(f"مرحلهٔ انتخاب فایل: {time.monotonic() - _t2:.1f}s")
+        # ── مرحلهٔ 5: دانلود (و راستی‌آزمایی با تگ‌های ID3) — چند فایل امتحان می‌شود
+        for cand in accepted[:8]:
+            if time.monotonic() > deadline - 6:
+                break
+            media = cand["media"]
+            if not os.path.isdir(out_dir):
+                os.makedirs(out_dir, exist_ok=True)
+            _fam_log(f"دانلود: {media[:120]}")
+            if cand.get("direct"):
+                got = _fam_direct_mp3(media, out_dir, cand["page_url"], max_bytes, deadline)
+            else:
+                got = _fam_download(media, out_dir, max_bytes, referer=cand["page_url"], deadline=deadline)
+            if not got:
+                _st["rej"].append(re.sub(r"^https?://([^/]+).*$", r"\1", str(cand["page_url"])) + ": dl_fail")
+                continue
+            path, size = got
+            if size < _FAM_DIRECT_MIN_BYTES:
+                _fam_log(f"فایل فقط {size // 1024}KB است (نمونه/پیش‌نمایش) ⇒ رد شد و لینک بعدی امتحان می‌شود")
+                _st["rej"].append(re.sub(r"^https?://([^/]+).*$", r"\1", str(cand["page_url"])) + ": too_small")
                 try:
                     os.remove(path)
                 except OSError:
                     pass
                 continue
-        t, a = _fam_guess_title_artist(cand["meta"], media)
-        t, a = _fam_clean_tag(t), _fam_clean_tag(a)
-        t_tag = _fam_clean_tag(t_tag)
-        a_tag = _fam_clean_tag(a_tag)
-        # اگر تگِ فایل با نامِ خواسته‌شده می‌خواند ⇒ همان نامِ خواسته‌شده (ترجیحاً فارسی) نمایش داده می‌شود
-        if t_tag:
-            mt = _fam_pick_name(t_tag, titles)
-            ma = _fam_pick_name(a_tag, artists)
-            if mt:
-                t = mt
-                if (titles and mt != titles[0] and _fam_has_persian(titles[0])
-                        and not _fam_has_persian(mt)):
-                    t = titles[0]                     # نامِ فارسیِ اصلی نمایش داده می‌شود
-            if ma:
-                a = ma
-                if (artists and ma != artists[0] and _fam_has_persian(artists[0])
-                        and not _fam_has_persian(ma)):
-                    a = artists[0]
-        if not t or t.startswith("دانلود") or t.startswith("Download"):
-            t = t_tag or title
-        if not a:
-            a = a_tag or artist
-        if cand.get("direct"):                       # صفحهٔ درست + فایلِ صوتیِ سالم: همان نامِ خواسته‌شده نمایش داده می‌شود
-            t = title or t
-            a = artist or a
-        _fam_log(f"✔ {cand['label']}: {a!r} / {t!r} — {size // 1024}KB (امتیاز {cand['score']:.2f})")
-        return {"path": path, "title": t, "artist": a, "source": cand["label"], "site": cand["site"],
-                "page_url": cand["page_url"], "quality": _fam_quality(media), "size": size,
-                "score": cand["score"]}
+            t_tag, a_tag = _fam_id3_tags(path)
+            if (t_tag or a_tag) and not cand.get("direct"):
+                # 1) تگِ داخلِ فایل باید با آهنگِ خواسته‌شده بخواند
+                t_c = _fam_clean_tag(t_tag)
+                a_c = _fam_clean_tag(a_tag)
+                same_sc = _fam_same_script_score(t_c, a_c, titles, artists)
+                # 2) و با نامِ فایل سازگار باشد (تشخیص فایلِ خراب/جایگزین)
+                stem = os.path.basename(_fam_up.unquote(media))
+                stem = re.sub(r"\.(mp3|m4a|opus|aac|wav|flac)$", "", stem, flags=re.I)
+                tag_file = _fam_score_text(f"{t_c} {a_c}", [stem], [])
+                # اگر نامِ خواسته‌شده و تگِ فایل در دو خطِ متفاوت‌اند ⇒ قابل‌سنجش نیست و
+                # فقط به سازگاریِ تگ با نامِ فایل تکیه می‌کنیم
+                _bad = not _fam_tag_ok(t_c, a_c, titles, artists)
+                if not _bad and same_sc is not None and same_sc < 0.25:
+                    _bad = tag_file < 0.45
+                if _bad:
+                    _fam_log(f"تگِ فایل نخواند ({t_tag!r}/{a_tag!r}) ⇒ کنار گذاشته شد")
+                    _st["rej"].append(re.sub(r"^https?://([^/]+).*$", r"\1", str(cand["page_url"])) + ": low_score (tag_mismatch)")
+                    try:
+                        os.remove(path)
+                    except OSError:
+                        pass
+                    continue
+            t, a = _fam_guess_title_artist(cand["meta"], media)
+            t, a = _fam_clean_tag(t), _fam_clean_tag(a)
+            t_tag = _fam_clean_tag(t_tag)
+            a_tag = _fam_clean_tag(a_tag)
+            # اگر تگِ فایل با نامِ خواسته‌شده می‌خواند ⇒ همان نامِ خواسته‌شده (ترجیحاً فارسی) نمایش داده می‌شود
+            if t_tag:
+                mt = _fam_pick_name(t_tag, titles)
+                ma = _fam_pick_name(a_tag, artists)
+                if mt:
+                    t = mt
+                    if (titles and mt != titles[0] and _fam_has_persian(titles[0])
+                            and not _fam_has_persian(mt)):
+                        t = titles[0]                     # نامِ فارسیِ اصلی نمایش داده می‌شود
+                if ma:
+                    a = ma
+                    if (artists and ma != artists[0] and _fam_has_persian(artists[0])
+                            and not _fam_has_persian(ma)):
+                        a = artists[0]
+            if not t or t.startswith("دانلود") or t.startswith("Download"):
+                t = t_tag or title
+            if not a:
+                a = a_tag or artist
+            if cand.get("direct"):                       # صفحهٔ درست + فایلِ صوتیِ سالم: همان نامِ خواسته‌شده نمایش داده می‌شود
+                t = title or t
+                a = artist or a
+            _fam_log(f"✔ {cand['label']}: {a!r} / {t!r} — {size // 1024}KB (امتیاز {cand['score']:.2f}) "
+                     f"url={media} page={cand['page_url']}")
+            return {"path": path, "title": t, "artist": a, "source": cand["label"], "site": cand["site"],
+                    "page_url": cand["page_url"], "quality": _fam_quality(media), "size": size,
+                    "score": cand["score"], "url": media}
     _fam_summary()
     _fam_dbg()
     return None
+
 
 _HAS_FAMUSIC = True
 
@@ -27009,9 +27191,13 @@ def _search_mojeek(query: str, max_results: int = 5) -> list:
     return out
 
 
+# ddg-html (html.duckduckgo.com) به‌طور پیش‌فرض غیرفعال است (حدود ۲۸ ثانیه اتلاف وقت)؛ فقط با ENABLE_DDG_HTML=1 فعال می‌شود.
+_DDG_HTML_ENABLED = (os.environ.get("ENABLE_DDG_HTML", "0") or "0").strip().lower() in ("1", "true", "yes", "on")
+
+
 def _search_ddg_html(query: str, max_results: int = 5) -> list:
     """DuckDuckGo نسخهٔ HTML — فالبکِ وقتی پکیج ddgs نصب نیست یا ریت‌لیمیت شده."""
-    if not (_HAS_BS4 and _WEB_EXTRA_ON and _web_eng_ok("ddg-html")):
+    if not (_DDG_HTML_ENABLED and _HAS_BS4 and _WEB_EXTRA_ON and _web_eng_ok("ddg-html")):
         return []
     txt = _web_get_html("ddg-html", "https://html.duckduckgo.com/html/", data={"q": query, "kl": "wt-wt"})
     if txt is None:
@@ -27897,7 +28083,7 @@ def _search_web_run(query: str, max_results: int, fresh: bool, event: bool, allo
             if not done:
                 break
             for f in done:
-                if f is jobs.get("ddg") and not _res(f) and _WEB_EXTRA_ON and "ddg-html" not in jobs and _web_eng_ok("ddg-html"):
+                if f is jobs.get("ddg") and not _res(f) and _WEB_EXTRA_ON and "ddg-html" not in jobs and _DDG_HTML_ENABLED and _web_eng_ok("ddg-html"):
                     jobs["ddg-html"] = _WEB_POOL.submit(_web_timed, "ddg-html", _search_ddg_html, query, fetch_n)      # DDG خالی/ریت‌لیمیت ← نسخهٔ HTML
                     pending.add(jobs["ddg-html"])
                 if _is_hit(_res(f)):
@@ -39381,15 +39567,121 @@ def _real_name_set(uid, name: str) -> bool:
 
 
 
-def _name_clean(text: str) -> str:
-    """پاک‌سازیِ اسم: حذفِ اضافه‌ها، نگه‌داشتنِ ۱ تا ۳ واژه."""
+# اسم‌هایِ رایج (برای تشخیصِ «محسنم/علیم/سینام/محسنه» ⇒ محسن/علی/سینا). اسم‌هایی که خودشان به «م/ه» ختم می‌شوند
+# (مریم، ابراهیم، بهنام، فاطمه، …) هم اینجا هستند تا اشتباهی بریده نشوند.
+_NAME_KNOWN_RAW = """
+علی محسن محمد احمد حسین حسن رضا مهدی امیر امین سجاد سینا آرین آرش کیان کیوان کیارش پویا پوریا پارسا پدرام بهنام بهزاد
+بهروز بابک بنیامین آرمان آرمین آریا ایمان امید اکبر اصغر اسماعیل ابوالفضل ابراهیم اسحاق یوسف یعقوب یاسین یاسر یحیی یونس
+حامد حمید حمیدرضا حمزه حیدر خسرو داود دانیال دانش داریوش رامین رامتین رسول رحمان روزبه سامان ساسان سعید سلمان سهیل سورن
+شاهین شایان شهرام شهاب شهروز صادق صابر طاها عباس عرفان عماد عمار عمر فرزاد فرهاد فرشاد فرید فریبرز فربد فرزین قاسم کامران
+کامیار کاوه کوروش کورش کیهان مازیار مجتبی مجید محمود مرتضی مسعود مصطفی مهرداد مهران میثم میلاد ناصر نادر نیما نوید هادی
+هاشم هامون هومن وحید ولی سروش سیاوش سیامک شهریار شروین آیدین پیمان پژمان ماکان ماهان مانی ارسلان اردلان اردشیر ارشیا
+ارمیا افشین البرز الیاس بردیا بهراد تیام جواد جعفر جمشید جلال حسام حبیب خلیل دارا رحیم رستم رهام رادین ریان سامیار ستار
+سلیمان شاهرخ شاپور صمد طاهر عادل عبدالله عبدالرضا علیرضا عطا عزیز غلامرضا فرامرز فرخ فیروز کمال مبین متین مهیار موسی
+منصور منوچهر مهرشاد نصیر نیکان هژیر همایون یاشار یزدان پرهام کریم حکیم سلیم عظیم حلیم نعیم ندیم کاظم حاتم مسلم آدم سالم
+عالم سام بهرام آرام هشام نظام عصام وسام همام فهیم پرویز فرشید کیانوش آرتین آرمیتا نیکی
+فاطمه زهرا مریم سارا نازنین نرگس نیلوفر مینا مهسا مهنوش مهتاب مائده ملیکا ملینا سحر سمیرا سمیه سپیده سوگند سوده سیما شیما
+شیرین شادی شهناز شبنم شقایق شیوا ندا نسترن نغمه نفیسه نگار نگین نازی نسیم نهال هانیه هستی هلیا هدیه هلن هما پریسا پرستو
+پروین پریا پگاه پانیذ تارا ترانه ثمین دنیا دریا دینا رها رویا ریحانه زینب ژاله ژیلا ساناز ساغر سایه ستاره سلما سمانه سوسن
+سهیلا صبا صدف صفورا طناز طاهره عاطفه عسل غزل فرزانه فرناز فریبا فرشته فروغ فرانک کیانا کیمیا گلنار گلناز لعیا لیلا لیلی
+ماهرخ مبینا مرجان مرضیه مژگان مهدیه مهرناز مهشید مهلا مهین میترا نازیلا نرمین نسرین نوشین نیلا هاجر هنگامه هیلدا یاسمن
+یاسمین یلدا الهام الناز الهه آتنا آذر آزاده آسمان آیدا آرزو آناهیتا آوا ارغوان اکرم افسانه اعظم المیرا ثریا بهاره بهار
+بیتا بنفشه بتول پروانه نگین پانته‌آ
+"""
+_NAME_KNOWN_SET = None
+_NAME_ANYWHERE_RE = re.compile(r"\b(?:اسمم|اسمش|اسم|نامم|نام|من|منم|منو|هستم|هستش|هست|است|بنده|اینجانب|به اسم)\b")
+_NAME_STRONG_RE = re.compile(
+    r"(?:^|\s)(?:اسمم|اسمش|اسم|نامم|نام|من|منم|منو|بنده|اینجانب|هستم|هستش|هست|است|میگن|صدام|صدا"
+    r"|می گن|می گند|می زنن|می کنن)(?:\s|$)")
+_NAME_EXPLICIT_RE = re.compile(r"اسم|نامم|نام من|میگن|می گن|می گند|صدام|صدا")
+_NAME_EDGE_W = frozenset(
+    "به رو را همه همگی سلام درود hi hello hey صدا کن کنید کنین بزن بزنید صدام می گن گند زنن کنن میگن میزنن میکنن "
+    "بگو بگید بگین دیگه دیگر".split())
+_NAME_FEELING_W = frozenset(
+    "خوبم خوبی خوب بدم خستم خسته عالیم عالی ناراحتم خوشحالم مریضم اینجام بیکارم گرسنمه گشنمه تشنمه سلامم".split())
+
+
+def _name_known(s: str) -> bool:
+    global _NAME_KNOWN_SET
+    if _NAME_KNOWN_SET is None:
+        _NAME_KNOWN_SET = {_ai_norm_fa(x).strip() for x in _NAME_KNOWN_RAW.split()}
+    s = (s or "").strip()
+    if not s:
+        return False
+    if s in _NAME_KNOWN_SET:
+        return True
+    for p in ("محمد", "امیر", "علی", "میر", "سید", "ابوال", "عبدال"):      # محمدرضا، امیرحسین، علیرضا، …
+        if s.startswith(p) and len(s) > len(p) and s[len(p):] in _NAME_KNOWN_SET:
+            return True
+    return False
+
+
+def _name_strip_copula(w: str, strong: bool, hint: str = "") -> str:
+    """«محسنم/علیم/سینام/محسنه/رضاست» ⇒ «محسن/علی/سینا/محسن/رضا»؛ اسم‌هایی که خودشان به م/ه ختم می‌شوند دست‌نخورده می‌مانند."""
+    if len(w) < 3 or _name_known(w):
+        return w
+    h = _ai_norm_fa(hint or "").strip()
+    h1 = h.split(" ")[0] if h else ""
+    if h1 and w == h1:
+        return w                         # همان اسمِ پروفایلِ تلگرام
+    cands = []
+    if w.endswith("ام") and len(w) >= 5:
+        cands.append(w[:-2])
+    if w.endswith("م"):
+        cands.append(w[:-1])
+    if w.endswith("ست") and len(w) >= 5:
+        cands.append(w[:-2])
+    if w.endswith("ه"):
+        cands.append(w[:-1])
+    cands = [c for c in cands if len(c) >= 2]
+    for c in cands:
+        if _name_known(c):
+            return c
+    if h1:
+        for c in cands:
+            if len(c) >= 3 and c == h1:
+                return c
+    # اسمِ ناشناخته: فقط وقتی نشانهٔ قوی داریم («من/اسمم/هستم …») و پسوندِ «م» است (نه «ام»/«ه»: اسم‌های واقعیِ زیادی به آن‌ها ختم می‌شوند)
+    if strong and w.endswith("م") and not w.endswith("ام") and len(w) >= 4:
+        return w[:-1]
+    return w
+
+
+def _name_clean(text: str, hint: str = "") -> str:
+    """پاک‌سازیِ اسم: حذفِ فیلرها («اسمم/من/هستم/صدام کن/به من … میگن») و پسوندِ «م/ه/ست»، نگه‌داشتنِ ۱ تا ۳ واژه.
+    hint = first_name پروفایل (اختیاری، برای اسم‌های ناشناخته)."""
     t = _ai_norm_fa(text or "")
     t = re.sub(r"[\u200c\u200f\u202a-\u202e]", " ", t)
-    t = re.sub(r"[\s.,!?;:/\\|]+", " ", t).strip()
-    t = re.sub(r"\b(اسمم|اسم|من|هستم|هست|است|به اسم)\b", " ", t, flags=re.I).strip()
-    t = re.sub(r"\s+", " ", t).strip()
-    parts = [w for w in t.split(" ") if w][:3]
-    return " ".join(parts)[:_NAME_MAX]
+    t = re.sub(r"[\s.,!?;:/\\|،؛؟«»\"()…~]+", " ", t).strip()
+    strong = bool(_NAME_STRONG_RE.search(t))
+    t = _NAME_ANYWHERE_RE.sub(" ", t)
+    toks = [w for w in t.split(" ") if w]
+    while toks and toks[0] in _NAME_EDGE_W:
+        toks.pop(0)
+    while toks and toks[-1] in _NAME_EDGE_W:
+        toks.pop()
+    toks = toks[:3]
+    if toks:
+        toks[-1] = _name_strip_copula(toks[-1], strong, hint)
+    return " ".join(toks)[:_NAME_MAX]
+
+
+def _name_intro_like(text: str) -> bool:
+    """جملهٔ معرفی که خودش (بعد از حذفِ فیلرها) اسم است: «سلام من علی هستم»، «به من محسن میگن»، «اسمم محسنه»."""
+    try:
+        t = (text or "").strip()
+        if not t or len(t) > 80 or t.startswith("/") or re.search(r"[؟?]|https?://|www\.|@", t):
+            return False
+        n = re.sub(r"[\s.,!;:،؛]+", " ", _ai_norm_fa(t)).strip()
+        if len(n.split(" ")) > 8 or not _NAME_STRONG_RE.search(n):
+            return False
+        cand = _name_clean(t)
+        if not cand or not _name_looks_valid(cand):
+            return False
+        # جملهٔ آزاد مثل «من سوالمو پرسیدم» اسم نیست: یا عبارتِ صریحِ معرفی باشد یا همهٔ واژه‌ها اسمِ شناخته‌شده
+        return bool(_NAME_EXPLICIT_RE.search(n)) or all(_name_known(w) for w in cand.split(" "))
+    except Exception:
+        return False
 
 
 def _name_looks_valid(text: str) -> bool:
@@ -39407,6 +39699,8 @@ def _name_looks_valid(text: str) -> bool:
         words = [w for w in re.split(r"\s+", t) if w]
         if not (1 <= len(words) <= 3):
             return False
+        if any(_ai_norm_fa(w) in _NAME_FEELING_W for w in words):
+            return False                    # «خوبم/خستم/…» حالِ کاربر است، اسم نیست
         for w in words:
             if len(w) < 2 or len(w) > 24:
                 return False
@@ -39455,7 +39749,8 @@ def _name_capture_filter(m) -> bool:
         pend = _NAME_PENDING.get(uid)
         if not pend:
             return False
-        return _name_looks_valid(getattr(m, "text", "") or "")
+        _txt = getattr(m, "text", "") or ""
+        return _name_looks_valid(_txt) or _name_intro_like(_txt)
     except Exception:
         return False
 
@@ -39467,7 +39762,7 @@ def handle_name_capture(msg: types.Message):
         return
     uid = int(u.id)
     raw = (msg.text or "").strip()
-    name = _name_clean(raw)
+    name = _name_clean(raw, hint=getattr(u, "first_name", "") or "")
     if not name or not _name_looks_valid(name):
         try:
             bot.reply_to(msg, "فقط خودِ اسم رو بنویس 🙂 (یک تا سه کلمه، مثلاً «سینا»)")
