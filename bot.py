@@ -8689,6 +8689,57 @@ def _ai_post_retry(url, **kw):
         raise
 
 
+_GEM_DATAURL_RE = re.compile(r"^data:([^;,]+);base64,(.+)$", re.S)
+
+
+def _gem_plain_text(content) -> str:
+    """content پیام (str یا لیستِ بخش‌های OpenAI-style) ← متنِ ساده (برای systemInstruction)."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        out = []
+        for p in content:
+            if isinstance(p, str):
+                out.append(p)
+            elif isinstance(p, dict) and isinstance(p.get("text"), str):
+                out.append(p["text"])
+        return "\n".join(x for x in out if x)
+    return "" if content is None else str(content)
+
+
+def _gem_content_parts(content) -> list:
+    """content پیام ← parts جمینی.
+    باگ قبلی: وقتی content لیستِ [{"type":"text"},{"type":"image_url"}] بود، کل لیست داخل یک
+    {"text": [...]} گذاشته می‌شد و جمینی 400 «Proto field is not repeating» می‌داد (همهٔ مدل‌ها/کلیدها)."""
+    if isinstance(content, list):
+        parts = []
+        for p in content:
+            if isinstance(p, str):
+                if p:
+                    parts.append({"text": p})
+                continue
+            if not isinstance(p, dict):
+                continue
+            if "inlineData" in p or "inline_data" in p:
+                parts.append(p)
+                continue
+            t = p.get("type")
+            if t == "image_url" or "image_url" in p:
+                u = p.get("image_url")
+                u = u.get("url") if isinstance(u, dict) else u
+                mm = _GEM_DATAURL_RE.match((u or "").strip()) if isinstance(u, str) else None
+                if mm:
+                    parts.append({"inlineData": {"mimeType": mm.group(1), "data": mm.group(2)}})
+                continue
+            if t == "image" and p.get("b64"):
+                parts.append({"inlineData": {"mimeType": p.get("mime") or "image/jpeg", "data": p["b64"]}})
+                continue
+            if isinstance(p.get("text"), str):
+                parts.append({"text": p["text"]})
+        return parts or [{"text": ""}]
+    return [{"text": content or ""}]
+
+
 def _ai_http_post_raw(provider, key, model, messages, max_tokens, temperature, timeout, vision: bool = False,
                       search_web: bool = False, think=None, img_think=None):
     """یک درخواست چت. گروک: OpenAI-style. جمینی: generateContent بومی.
@@ -8735,7 +8786,7 @@ def _ai_http_post_raw(provider, key, model, messages, max_tokens, temperature, t
             # مدلِ خارج از پلن/اکانت (مثلاً مدل‌های فقط-پولی): «مدل در دسترس نیست» حساب شود تا مدل بعدی امتحان شود، نه اینکه کل کلید رها شود
             return _NormResp(404, r.text)
         return r
-    system_parts = [m.get("content") or "" for m in messages if m.get("role") == "system"]
+    system_parts = [_gem_plain_text(m.get("content")) for m in messages if m.get("role") == "system"]
     contents = []
     for m in messages:
         if m.get("role") == "system":
@@ -8746,7 +8797,7 @@ def _ai_http_post_raw(provider, key, model, messages, max_tokens, temperature, t
             if len(imgs) > 1:
                 parts.append({"text": f"[عکس {i}]"})
             parts.append({"inlineData": {"mimeType": im["mime"], "data": im["b64"]}})
-        parts.append({"text": m.get("content") or ""})
+        parts.extend(_gem_content_parts(m.get("content")))
         contents.append({"role": "model" if m.get("role") == "assistant" else "user", "parts": parts})
     body = {
         "contents": contents,
@@ -62687,6 +62738,21 @@ def _ms_resp_text(res) -> str:
         return ""
     if isinstance(res, str):
         return res.strip()
+    if hasattr(res, "status_code") and hasattr(res, "json"):
+        # _NormResp (جمینی) / requests.Response (بقیهٔ سرویس‌ها): ‌_ai_http_post همین را برمی‌گرداند، نه str/dict.
+        # قبلاً اینجا همیشه "" برمی‌گشت و حتی با جوابِ 200 هم «حل» شکست می‌خورد.
+        try:
+            sc = int(getattr(res, "status_code", 0) or 0)
+        except Exception:
+            sc = 0
+        if sc >= 400:
+            return str(getattr(res, "text", "") or "")[:600]
+        try:
+            d = res.json()
+        except Exception:
+            d = None
+        t = _ms_resp_text(d) if isinstance(d, dict) else ""
+        return t or ""
     if isinstance(res, (tuple, list)):
         for v in res:
             t = _ms_resp_text(v)
@@ -62714,6 +62780,9 @@ def _ms_resp_text(res) -> str:
 
 
 def _ms_res_status(res) -> int:
+    _sc = getattr(res, "status_code", None)
+    if isinstance(_sc, int) and not isinstance(_sc, bool):
+        return _sc
     if isinstance(res, (tuple, list)) and res and isinstance(res[0], int) and not isinstance(res[0], bool):
         return res[0]
     if isinstance(res, dict):
@@ -62812,6 +62881,9 @@ def _ms_img_part(x):
     if isinstance(x, (tuple, list)):
         x = next((v for v in x if isinstance(v, (bytes, bytearray, str)) or hasattr(v, "save")), None)
     if isinstance(x, dict):
+        _bm, _bb = (x.get("mime") or x.get("mimeType")), (x.get("b64") or x.get("base64"))
+        if isinstance(_bb, str) and _bb and not _bb.startswith(("data:", "http")):
+            return {"type": "image_url", "image_url": {"url": "data:%s;base64,%s" % (_bm or "image/jpeg", _bb)}}
         found = None
         for k in ("url", "data_url", "bytes", "data", "b64", "base64", "image", "content"):
             if x.get(k):
@@ -62873,12 +62945,16 @@ def _ms_vision_solve(user_txt: str, imgs: list) -> str:
                     code = _ms_res_status(res)
                     text = _ms_resp_text(res)
                     if code >= 400:
+                        if code == 400 and "Invalid JSON payload" in (text or ""):
+                            # باگ در ساختِ درخواست (نه کلید/مدل/سهمیه): با کلید یا مدل دیگر هم همین است؛ ده‌ها تلاش بی‌فایده نکن
+                            _ms_log.warning("[MATH] vision payload 400 (%s) — توقف بدون تکرار :: %s", model, (text or "")[:200])
+                            return ""
                         act = _ms_classify(code, text, False)
                     elif text:
                         return text
                 except Exception as e:
                     act = _ms_classify(_ms_err_code(e), str(e), _ms_is_timeout(e))
-                    _ms_log.debug("vision %s failed: %s", model, e)
+                    _ms_log.warning("[MATH] vision %s failed: %s", model, str(e)[:200])
                 if act == "model":
                     _ms_cd_set(model, 60)
                     break
@@ -62890,7 +62966,7 @@ def _ms_vision_solve(user_txt: str, imgs: list) -> str:
                 if rate_hits >= len(keys):
                     _ms_cd_set(model, 45)
     except Exception as e:
-        _ms_log.debug("vision_solve failed: %s", e)
+        _ms_log.warning("[MATH] vision_solve failed: %s", e, exc_info=True)
     return ""
 
 
@@ -63035,7 +63111,7 @@ def _agent_t_solve_math_sheet(st: "_AgentState", args: dict) -> str:
                      {"role": "user", "content": pt}],
                     max_tokens=6000, temperature=0.1))
             except Exception as e:
-                _ms_log.debug("solve run failed: %s", e)
+                _ms_log.warning("[MATH] solve run failed: %s", e, exc_info=True)
                 return ""
 
         sol = _ms_parse_json(run())
@@ -63043,7 +63119,9 @@ def _agent_t_solve_math_sheet(st: "_AgentState", args: dict) -> str:
             sol = _ms_parse_json(run(
                 "\n\nتوجه: پاسخ قبلی JSON معتبر نبود. این‌بار فقط یک شیء JSON خام با بک‌اسلش‌های دوتایی در LaTeX برگردان؛ حل را فشرده‌تر بنویس (حداکثر ۸ مرحله) تا JSON کامل بسته شود."))
         if sol is None:
-            return "ERROR: could not solve or parse the math problem."
+            return ("ERROR: the math worksheet service had a temporary problem reading/solving the problem. "
+                    "Tell the user briefly that the worksheet could not be made right now and that they can send the same "
+                    "request again in a minute; do NOT tell them to ask for a PDF explicitly (the PDF is the default).")
 
         # ── اگر خودِ مدل گفت «ورودی ناخواناست» ⇒ برگهٔ بی‌محتوا نساز؛ صادقانه بگو عکس واضح نیست
         _sol_txt = " ".join(str(sol.get(k) or "") for k in ("title", "final_answer_text", "problem_text"))
@@ -63071,7 +63149,7 @@ def _agent_t_solve_math_sheet(st: "_AgentState", args: dict) -> str:
         try:
             pdf_bytes, png_bytes = _ms_build_pdf(sol)
         except Exception as e:
-            _ms_log.debug("build_pdf failed: %s", e)
+            _ms_log.warning("[MATH] build_pdf failed: %s", e, exc_info=True)
             return "ERROR: could not build the math sheet file."
 
         title = re.sub(r"[<>&]", " ", str(sol.get("title") or "")).strip()[:200] or "حل مسئله"
@@ -63088,7 +63166,7 @@ def _agent_t_solve_math_sheet(st: "_AgentState", args: dict) -> str:
                 if ok is False:
                     return "ERROR: failed to send the math sheet."
         except Exception as e:
-            _ms_log.debug("send failed: %s", e)
+            _ms_log.warning("[MATH] send failed: %s", e, exc_info=True)
             return "ERROR: failed to send the math sheet."
 
         try:
@@ -63099,7 +63177,7 @@ def _agent_t_solve_math_sheet(st: "_AgentState", args: dict) -> str:
         _ms_mem_add(chat_id, "برگهٔ حل مسئله «%s» ارسال شد." % title)
         return "done"
     except Exception as e:
-        _ms_log.debug("solve_math_sheet failed: %s", e)
+        _ms_log.warning("[MATH] solve_math_sheet failed: %s", e, exc_info=True)
         return "ERROR: math sheet failed (%s)." % type(e).__name__
 
 # ==== MATHSHEET-END ====
@@ -72407,7 +72485,8 @@ def setup_scheduler():
 #   /dev ai | /dev all   فقط درخواست‌های هوش مصنوعی (پیش‌فرض) | هر پیامی که ربات به آن جواب داد
 #   /dev errors          فقط درخواست‌هایی که خطا یا ERROR/WARNING داشتند
 #   /devstats            آمار سرعت (میانگین، میانه، p95، کندترین‌ها) از آخرین درخواست‌ها
-# .env: DEV_TRACE_MAX_SEC=600 ، DEV_IDLE_SEC=15 ، DEV_MAX_LOG_LINES=4000
+# .env: DEV_TRACE_MAX_SEC=600 ، DEV_IDLE_SEC=90 ، DEV_SETTLE_SEC=3 ، DEV_PENDING_GRACE=20 ، DEV_PENDING_IDLE=180 ، DEV_MAX_LOG_LINES=4000
+# (v5.0.9) گزارش تا «جواب نهایی» صبر می‌کند؛ هر چه بعد از ارسال برسد به‌صورت «ادامهٔ گزارش» می‌آید؛ خطاها همیشه گزارش می‌شوند.
 # ============================================================
 import contextvars as _dev_cv
 import queue as _dev_queue
@@ -72417,7 +72496,14 @@ from collections import deque as _dev_deque
 
 _DEV_CUR = _dev_cv.ContextVar("dev_trace", default=None)
 _DEV_MAX_SEC = float(os.environ.get("DEV_TRACE_MAX_SEC", "600") or 600)
-_DEV_IDLE_SEC = float(os.environ.get("DEV_IDLE_SEC", "15") or 15)
+_DEV_IDLE_SEC = float(os.environ.get("DEV_IDLE_SEC", "90") or 90)          # ترد/کار هنوز زنده ولی بدون هیچ لاگ: بعد از این‌همه سکوت گزارش بسته می‌شود
+_DEV_SETTLE_SEC = float(os.environ.get("DEV_SETTLE_SEC", "3") or 3)        # بعد از تمام شدنِ همهٔ کارها این‌قدر صبر کن (لاگ‌های دیررس)
+_DEV_PENDING_GRACE = float(os.environ.get("DEV_PENDING_GRACE", "20") or 20)  # کارتِ انتظار هنوز باز است ولی کاری در جریان نیست
+_DEV_PENDING_IDLE = float(os.environ.get("DEV_PENDING_IDLE", "180") or 180)  # کارتِ انتظار/ابزار طولانی در جریان است: تا این‌همه سکوت صبر کن
+# ترد‌های «همیشه‌زنده» (تیکر کارت، واچ‌داگ، …) نباید ردگیری/شمارش شوند وگرنه ref هیچ‌وقت صفر نمی‌شود
+_DEV_SKIP_THREAD_RE = re.compile(r"ticker|watchdog|sender|poller|scheduler|keepalive|updater|janitor|cleaner|_loop$|^loop", re.I)
+_DEV_FAIL_MARKS = ("نتونستم", "مشکلی پیش اومد", "مشکلی در تحلیل", "شرمنده", "کمی بعد دوباره")
+_DEV_LATE = set()           # گزارش‌هایی که بعد از ارسال هم لاگ/جواب تازه گرفتند
 _DEV_MAX_LINES = int(os.environ.get("DEV_MAX_LOG_LINES", "4000") or 4000)
 _DEV_MSG_LIMIT = 3900
 _DEV_SEQ = [0]
@@ -72467,7 +72553,8 @@ def _dev_upd_chat_id(upd):
 
 class _DevTrace:
     __slots__ = ("id", "t0", "wall0", "kind", "chat", "user", "req", "msg_link", "is_ai", "handlers",
-                 "outs", "errors", "logs", "refs", "root_done", "done", "last", "lock", "warn", "dropped")
+                 "outs", "errors", "logs", "refs", "root_done", "done", "last", "lock", "warn", "dropped",
+                 "reported", "late", "late_t")
 
     def __init__(self, upd, kind):
         with _DEV_SEQ_LOCK:
@@ -72488,6 +72575,9 @@ class _DevTrace:
         self.lock = threading.Lock()
         self.warn = False
         self.dropped = 0
+        self.reported = False
+        self.late = []
+        self.late_t = 0.0
         self.chat = self.user = self.req = self.msg_link = None
         try:
             m = upd.message if kind == "callback" else upd
@@ -72525,8 +72615,21 @@ class _DevTrace:
             self.refs = max(0, self.refs - 1)
             self.last = time.perf_counter()
 
+    def _add_late(self, kind, payload):
+        """بعد از بسته شدنِ گزارش هم چیزی گم نشود: در بافر می‌رود و به‌صورت «ادامهٔ گزارش» فرستاده می‌شود."""
+        with self.lock:
+            if len(self.late) >= 600:
+                return
+            self.late.append((self.off(), kind, payload))
+            self.late_t = time.perf_counter()
+            if kind == "log" and payload[1] >= logging.WARNING:
+                self.warn = True
+        with _DEV_ACTIVE_LOCK:
+            _DEV_LATE.add(self)
+
     def add_log(self, line: str, levelno: int):
         if self.done:
+            self._add_late("log", (line, levelno))
             return
         with self.lock:
             if len(self.logs) >= _DEV_MAX_LINES:
@@ -72539,6 +72642,7 @@ class _DevTrace:
 
     def add_out(self, method, text, chat_id, dt, err=None):
         if self.done:
+            self._add_late("out", (method, text, chat_id, dt, err))
             return
         with self.lock:
             self.outs.append((self.off(), method, text, chat_id, dt, err))
@@ -72673,6 +72777,13 @@ def _dev_install():
 
         def _start(self):
             tr = _DEV_CUR.get()
+            try:
+                _nm = str(getattr(self, "name", "") or "")
+                _tg = str(getattr(getattr(self, "_target", None), "__name__", "") or "")
+                if _DEV_SKIP_THREAD_RE.search(_nm) or _DEV_SKIP_THREAD_RE.search(_tg):
+                    tr = None                      # مثلاً trace-ticker که از داخل اولین درخواست شروع می‌شد و ref را برای همیشه نگه می‌داشت
+            except Exception:
+                pass
             if tr is not None and not tr.done and not getattr(self, "_dev_wrapped", False):
                 self._dev_wrapped = True
                 ctx = _dev_cv.copy_context()
@@ -72777,24 +72888,102 @@ def _dev_install():
         logger.error(f"[DEV] نصب ردگیری شکست خورد (ربات بدون آن ادامه می‌دهد): {e}", exc_info=True)
 
 
+def _dev_pending_work(tr) -> bool:
+    """True = ربات هنوز جواب نهاییِ همین درخواست را نداده: کارتِ انتظار (با دکمهٔ لغو) باز است یا یک ابزار طولانی در جریان است."""
+    try:
+        cid = tr.chat[0] if tr.chat else None
+        if cid is None:
+            return False
+        for key, card in list(_TRACES.items()):
+            if (key[0] == cid and not getattr(card, "closed", True)
+                    and tr.wall0 - 2 <= getattr(card, "t0", 0) <= tr.wall0 + 20):
+                return True
+        with _LONG_JOB_LOCK:
+            for key, e in list(_LONG_JOB_ACTIVE.items()):
+                if key[0] == cid and e.get("n", 0) > 0 and e.get("t0", 0) >= tr.wall0 - 2:
+                    return True
+    except Exception:
+        pass
+    return False
+
+
 def _dev_watchdog():
+    """گزارش فقط وقتی بسته می‌شود که ربات واقعاً کارش را تمام کرده باشد (جواب نهایی رفته، هیچ ترد/کاری باز نیست)
+    و چند ثانیه‌ای هم هیچ لاگ تازه‌ای نیامده باشد. قبلاً بعد از 15 ثانیه سکوتِ لاگ (مثلاً وسط یک تماسِ کندِ مدل) گزارشِ نیمه‌کاره
+    فرستاده می‌شد و جواب/خطای بعدی (مثل «الان نتونستم جواب بدم») هرگز در هیچ گزارشی نمی‌آمد."""
     while True:
         time.sleep(1.0)
         now = time.perf_counter()
         fin = []
+        late = []
         with _DEV_ACTIVE_LOCK:
             for tr in list(_DEV_ACTIVE):
                 age = now - tr.t0
                 idle = now - tr.last
-                if (tr.root_done and (tr.refs <= 0 or idle > _DEV_IDLE_SEC)) or age > _DEV_MAX_SEC:
+                force = age > _DEV_MAX_SEC
+                ready = False
+                if not force and tr.root_done:
+                    pending = _dev_pending_work(tr)
+                    if tr.refs <= 0:
+                        ready = idle >= (_DEV_PENDING_GRACE if pending else _DEV_SETTLE_SEC)
+                    else:
+                        ready = idle > (_DEV_PENDING_IDLE if pending else _DEV_IDLE_SEC)
+                if force or ready:
                     tr.done = True
                     _DEV_ACTIVE.discard(tr)
                     fin.append(tr)
+            for tr in list(_DEV_LATE):
+                if not tr.late:
+                    _DEV_LATE.discard(tr)
+                elif now - tr.late_t >= max(_DEV_SETTLE_SEC, 4.0) and tr.reported:
+                    _DEV_LATE.discard(tr)
+                    late.append(tr)
+                elif not tr.reported and now - tr.late_t > 120:
+                    _DEV_LATE.discard(tr)
         for tr in fin:
             try:
                 _dev_finalize(tr)
             except Exception as e:
                 logger.warning(f"[DEV] ساخت گزارش #{tr.id} شکست خورد: {e}")
+        for tr in late:
+            try:
+                _dev_finalize_late(tr)
+            except Exception as e:
+                logger.warning(f"[DEV] ساخت ادامهٔ گزارش #{tr.id} شکست خورد: {e}")
+
+
+def _dev_finalize_late(tr: "_DevTrace"):
+    """اتفاقاتی که بعد از ارسال گزارش افتاد (مثلاً واچ‌داگ پیام خطا را بعد از کلی صبر ویرایش کرد)."""
+    with tr.lock:
+        items, tr.late = list(tr.late), []
+    if not items:
+        return
+    P = [f"NOKHOD DEV TRACE #{tr.id}  — ادامهٔ گزارش (اتفاقات بعد از ارسال)"]
+    H = [f"🧪 <b>ادامهٔ گزارش #{tr.id}</b> — اتفاقات بعد از ارسال گزارش اصلی"]
+    outs_txt, logs_txt = [], []
+    for (t, kind, pl) in items:
+        if kind == "out":
+            m, txt, cid, dt, err = pl
+            outs_txt.append(f"[+{t:.3f}s] {m} → chat {cid} ({_dev_fmt_s(dt)}){'  ❌ ' + err if err else ''}"
+                            + (("\n    " + str(txt).replace("\n", "\n    ")) if txt else ""))
+        else:
+            logs_txt.append(f"[+{t:.3f}s] {pl[0]}")
+    if outs_txt:
+        P.append("── جواب‌ها و کارهای ربات ──")
+        P.extend(outs_txt)
+        H.append("🤖 <b>جواب‌ها:</b>")
+        H.append(f"<blockquote expandable>{html.escape(chr(10).join(outs_txt))}</blockquote>")
+    if logs_txt:
+        P.append("── لاگ ──")
+        P.extend(logs_txt)
+        H.append(f"📜 <b>لاگ ({len(logs_txt)} خط):</b>")
+        H.append(f"<pre>{html.escape(chr(10).join(logs_txt))}</pre>")
+    msg = "\n".join(H)
+    if len(msg) <= _DEV_MSG_LIMIT:
+        _DEV_OUT_Q.put(("msg", msg, None, f"{tr.id}-late"))
+    else:
+        _DEV_OUT_Q.put(("file", "\n".join(H[:1] + [f"📎 {len(items)} رویداد بعد از ارسال گزارش — داخل فایل"]),
+                        "\n".join(P), f"{tr.id}-late"))
 
 
 def _dev_finalize(tr: "_DevTrace"):
@@ -72804,15 +72993,35 @@ def _dev_finalize(tr: "_DevTrace"):
     if not tr.chat or tr.chat[0] != gid:
         return  # گزارش فقط برای درخواست‌هایی است که توی خودِ گروه دولوپر داده شده
     scope = _dev_scope()
+    # رویدادهایی که تا همین لحظه دیررس ثبت شده‌اند به خودِ گزارش برگردند
+    with tr.lock:
+        _pre = list(tr.late)
+        tr.late = []
+        for (t, kind, pl) in _pre:
+            if kind == "log":
+                tr.logs.append((t, pl[0]))
+            else:
+                tr.outs.append((t, pl[0], pl[1], pl[2], pl[3], pl[4]))
+    # ربات به کاربر گفته «نتونستم جواب بدم» / خطا داده ⇒ این درخواست همیشه گزارش می‌شود (حتی اگر هندلرش AI شناخته نشده)
+    try:
+        _fail = {str(render_text_or_default("ai_fail_msg") or "").strip()} - {""}
+    except Exception:
+        _fail = set()
+    for o in tr.outs:
+        _t = str(o[2] or "")
+        if o[5] or any(f and f in _t for f in _fail) or any(mk in _t for mk in _DEV_FAIL_MARKS):
+            tr.warn = True
+            break
     # پیام‌هایی که ربات هیچ کاری رویشان نکرد گزارش نمی‌شوند
-    if not tr.outs and not tr.errors and not tr.is_ai:
+    if not tr.outs and not tr.errors and not tr.is_ai and not tr.warn:
         return
-    if scope == "ai" and not tr.is_ai:
+    if scope == "ai" and not tr.is_ai and not (tr.errors or tr.warn):
         return
     if scope == "errors" and not (tr.errors or tr.warn):
         return
-    if tr.chat and tr.chat[0] == gid and not tr.is_ai and not tr.errors:
+    if tr.chat and tr.chat[0] == gid and not tr.is_ai and not tr.errors and not tr.warn:
         return  # کارهای معمولیِ داخلِ خودِ گروه دولوپر (مثل /dev) گزارش نمی‌شود
+    tr.reported = True
     first = next((o[0] for o in tr.outs if o[1] not in ("delete_message", "answer_callback_query") and not o[5]), None)
     last = max((o[0] for o in tr.outs), default=None)
     total = max(tr.last - tr.t0, last or 0)
