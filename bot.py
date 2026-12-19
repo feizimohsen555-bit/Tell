@@ -10,6 +10,7 @@ NOKHOD BOT v5.0.8  (نخود)
 پیام‌هایش صدا زده می‌شود.
 
 امکانات اصلی:
+— CHAT_MODEL (اختیاری، در .env): یک متغیر برای کل مدل چت/متن؛ در صدر لیست گروک/جمینی/پولیناشنز می‌نشیند (نام شامل gemini فقط به جمینی)
 — عامل هوشمند (Agent): مدل خودش از معنای پیام می‌فهمد چه ابزارهایی لازم است (خواندن لینک، دیدن عکس، جستجوی وب،
   پینترست) و آن‌ها را زنجیره‌ای اجرا می‌کند؛ مثلاً «این لینک چیه؟» = باز کردن لینک ← تحلیل عکس ← جواب
   (AGENT_MODE=0 خاموشش می‌کند)
@@ -8059,18 +8060,23 @@ AI_PROVIDERS["gemini"].update(icon="✨", example="AQ.Ab_xxx,AQ.Ab_yyy")
 # در مسیر چت بعد از جمینی و گروک می‌آید (ترتیب با AI_CHAT_ORDER قابل‌تغییر است).
 # اگر روزی اوپن‌روتر واقعی خواستی: OPENROUTER_BASE_URL=https://openrouter.ai/api/v1 و OPENROUTER_API_KEYS=sk-or-...
 _OR_BASE = ((os.environ.get("OPENROUTER_BASE_URL", "") or "https://gen.pollinations.ai/v1").strip().rstrip("/"))
+_OR_IS_SAMBA = "sambanova" in _OR_BASE.lower()
+_OR_NAME_FA, _OR_NAME_EN = (("سمبانوا", "SambaNova") if _OR_IS_SAMBA else ("پولیناشنز", "Pollinations"))
 AI_PROVIDERS["openrouter"] = {
-    "label": "پولیناشنز (Pollinations)",
-    "short": "Pollinations",
+    "label": f"{_OR_NAME_FA} ({_OR_NAME_EN})",
+    "short": _OR_NAME_EN,
     "env": "OPENROUTER_API_KEYS",
     "prefix": "sk_",
     "prefixes": ("sk_", "sk-"),
+    # علاوه بر sk_/sk- کلیدِ UUID (مثل SambaNova Cloud) هم پذیرفته می‌شود
+    "key_re": r"(?:sk[_-][A-Za-z0-9_\-]{8,}|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})",
+    "key_hint": "sk_… / sk-… یا کلید UUID (مثل SambaNova)",
     "url": _OR_BASE + "/chat/completions",
     "ping_url": _OR_BASE + "/models",      # عمومی؛ فقط برای تست دسترسی شبکه
     "key_url": _OR_BASE + "/key",          # اگر واسطه نداشته باشد 404 می‌دهد و با یک درخواست آزمایشی ادامه می‌دهیم
-    "console": "https://enter.pollinations.ai/keys",
-    "icon": "🌸",
-    "example": "sk_xxx,sk_yyy",
+    "console": "https://cloud.sambanova.ai/apis" if _OR_IS_SAMBA else "https://enter.pollinations.ai/keys",
+    "icon": "🦣" if _OR_IS_SAMBA else "🌸",
+    "example": "6f341285-xxxx-xxxx-xxxx-xxxxxxxxxxxx,…" if _OR_IS_SAMBA else "sk_xxx,sk_yyy",
 }
 
 # Cloudflare Workers AI — فقط «ساخت عکس» (FLUX / Leonardo)، نه چت. هر «کلید» = «ACCOUNT_ID:TOKEN» (شناسهٔ اکانت 32 کاراکتری + توکن cfut_...).
@@ -8228,7 +8234,22 @@ def _parse_groq_keys_env() -> list:
     return _extract_ai_keys("groq")
 
 
-def _parse_model_list(primary_name: str, fallbacks_name: str, default_csv: str, bad_prefixes: tuple) -> list:
+def _chat_model_override(provider: str, bad_prefixes: tuple) -> str:
+    """CHAT_MODEL — یک متغیر برای «کل مدل چت/متن»: هر مدلی اینجا بگذاری، در صدرِ لیستِ همهٔ سرویس‌های چت (گروک، جمینی، پولیناشنز)
+    می‌نشیند و روی GROQ_MODEL / GEMINI_MODEL / OPENROUTER_MODEL اولویت دارد؛ بقیهٔ لیست همان فالبک می‌ماند.
+    نام شامل «gemini» فقط به جمینی می‌رود و به بقیه نمی‌رود؛ هر نامِ دیگر به گروک و پولیناشنز (اگر برای سرویسی وجود نداشت 404 ← خودکار مدل بعدی).
+    مدلِ مسیر وب (GROQ_WEB_MODEL) و مدل‌های عکس دست‌نخورده‌اند."""
+    m = (_env_get("CHAT_MODEL") or "").strip().strip('"').strip("'").strip()
+    if not m or m.startswith(bad_prefixes):
+        return ""
+    is_gem = "gemini" in m.lower()
+    if (provider == "gemini") != is_gem:
+        return ""
+    return m
+
+
+def _parse_model_list(primary_name: str, fallbacks_name: str, default_csv: str, bad_prefixes: tuple,
+                      chat_provider: str = "") -> list:
     models, seen = [], set()
     raw = _env_get(fallbacks_name) or default_csv
     for part in _split_env_list(raw):
@@ -8242,6 +8263,12 @@ def _parse_model_list(primary_name: str, fallbacks_name: str, default_csv: str, 
         if primary in models:
             models.remove(primary)
         models.insert(0, primary)
+    if chat_provider:
+        _ov = _chat_model_override(chat_provider, bad_prefixes)
+        if _ov:
+            if _ov in models:
+                models.remove(_ov)
+            models.insert(0, _ov)
     if not models:
         models = [default_csv.split(",")[0]]
     return models
@@ -8253,6 +8280,7 @@ def _parse_groq_models_env() -> list:
         "GROQ_MODEL", "GROQ_MODEL_FALLBACKS",
         "qwen/qwen3.8-27b,openai/gpt-oss-120b,openai/gpt-oss-20b",
         ("gsk_", "sk-or-"),
+        chat_provider="groq",
     )
 
 
@@ -8287,6 +8315,7 @@ def _parse_gemini_models_env() -> list:
         # 3.8 دوم: کیفیت بالاتر ولی کندتر (مهلتِ تلاشِ مدل اول را می‌خورد)؛ برای امتحانش GEMINI_MODEL=gemini-3.8-flash را در .env بگذار.
         "gemini-3.6-flash,gemini-3.8-flash,gemini-3.5-flash-lite,gemini-3.1-flash-lite",
         ("gsk_", "sk-or-", "AIza", "AQ."),
+        chat_provider="gemini",
     )
     try:
         _fl = next((i for i, m in enumerate(models) if "lite" in m.lower()), None)
@@ -8307,6 +8336,7 @@ def _parse_openrouter_models_env() -> list:
         # ارزان‌ترها اول (در حالت «خودکار» اگر جمینی و گروک جواب ندادند همین‌ها مصرف می‌شوند)؛ گران‌ها با انتخاب از منوی /مدل
         "deepseek/deepseek-v4-pro,qwen/qwen3.7-plus,moonshotai/kimi-k3,openai/gpt-5.5,anthropic/claude-sonnet-5,x-ai/grok-4.7,x-ai/grok-4.3",
         ("gsk_", "AIza", "AQ.", "sk-", "sk_"),
+        chat_provider="openrouter",
     )
 
 
@@ -32355,7 +32385,7 @@ _AI_CTX_TIMEOUT = _env_float("AI_CTX_TIMEOUT_SEC", 40.0)
 # مدلی که واقعاً جواب داد (بعد از فالبک‌ها) در ترد-لوکال ذخیره می‌شود و هندلر ته جوابِ متنی می‌چسباند. به ویس/OCR اضافه نمی‌شود.
 # برای عوض‌کردن اسم نمایشی، همین دیکشنری را ویرایش کن.
 _AI_SHOW_MODEL = os.environ.get("AI_SHOW_MODEL", "1").strip().lower() not in ("0", "false", "off", "no")
-_AI_PROVIDER_LABEL = {"groq": "Groq", "gemini": "Gemini", "openrouter": "Pollinations", "cloudflare": "Cloudflare"}   # فقط برای لاگ؛ ته جواب اسم مدل می‌آید
+_AI_PROVIDER_LABEL = {"groq": "Groq", "gemini": "Gemini", "openrouter": _OR_NAME_EN, "cloudflare": "Cloudflare"}   # فقط برای لاگ؛ ته جواب اسم مدل می‌آید
 _AI_MODEL_TL = threading.local()
 # ته جواب فقط «اسم مدل» می‌آید («— DeepSeek V4 Pro»)؛ برچسب‌های قدیمی («— Groq · ...») هم با همین الگو پاک می‌شوند
 _AI_MODEL_TAG_RE = re.compile(r"\n+— [^\n<>]{1,60}\s*$")
@@ -39449,7 +39479,7 @@ def flow_generate_image(prompt: str, size=None, refs=None, progress=None):
 #   • ذخیره: users.ai_choice (مدل) و users.ai_style (استایل)؛ کش ۵ دقیقه‌ای.
 #   • دکمه‌ها فقط برای همان کسی که پنل را باز کرده کار می‌کنند (آیدی داخل callback_data).
 # ============================================================
-_AI_CHOICE_LABELS = {"gemini": "جمینی", "groq": "گروک", "openrouter": "پولیناشنز"}   # فقط برای حالت‌های قدیمیِ ذخیره‌شده
+_AI_CHOICE_LABELS = {"gemini": "جمینی", "groq": "گروک", "openrouter": _OR_NAME_FA}   # فقط برای حالت‌های قدیمیِ ذخیره‌شده
 _AI_CHOICE_CMDS = ()          # دستور /مدل حذف شد؛ فقط پنل با کلمهٔ «نخود» باز می‌شود
 _AI_MENU_CHAT_PROVIDERS = ("gemini", "groq")
 _AI_CHOICE_CB = "aim:"        # دکمه‌های بخش «مدل‌ها»
