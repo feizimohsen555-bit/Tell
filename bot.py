@@ -58815,6 +58815,9 @@ _FULLSONG_DL_MAX_BYTES = _env_int_simple("FULL_SONG_DL_MAX_MB", 100, 10, 400) * 
 _FULLSONG_MAX_SEC = _env_int_simple("FULL_SONG_MAX_MIN", 12, 1, 30) * 60
 _FULLSONG_MIN_SCORE = 0.7
 _FULLSONG_BUDGET_SEC = 110
+# سقفِ خودِ شکار: کاربر نباید بیش از این منتظر بماند (بعدش پیش‌نمایشِ رسمی فرستاده می‌شود).
+# منابع هم‌زمان اجرا می‌شوند ⇒ این سقف = بدترین منبع، نه مجموعِ آنها.
+_FULLSONG_HUNT_SEC = int(_env_int_simple("FULL_SONG_HUNT_SEC", 45, 10, 180))
 _FULLSONG_SEM = threading.Semaphore(2)
 # سایت‌های موزیک فارسی (ماژول fa_music.py)
 _FAMUSIC_ON = os.environ.get("FA_MUSIC", "1").strip().lower() not in ("0", "false", "off", "no")
@@ -59526,10 +59529,13 @@ def _fullsong_web_full(titles, artists, tmpd, deadline):
 
 
 def _fullsong_browser_exact(titles, artists, tmpd, deadline):
-    """«نتیجهٔ اپل/دیزر/شزم را عیناً ببر سرچ کن» — بدونِ افزودن یا کاستن.
+    """«نتیجهٔ اپل/دیزر/شزم را عیناً ببر سرچ کن» — بدونِ افزودن یا کم‌کردنِ خودِ اسم.
 
-    اینجا هیچ تبدیلی انجام نمی‌شود: همان عنوان و همان خواننده‌ای که سرویس داده، بدونِ
-    حذفِ «(feat. …)»، بدونِ ترجمه/لاتین‌سازی/تطبیقِ سخت، مستقیم به موتورِ جستجوی وب می‌رود.
+    نکتهٔ کلیدی: موتورِ جستجو با «(feat. X)» خراب می‌شود — سرچِ «Do You Love Me (feat. Bendalys)»
+    نتیجهٔ «Do - Wikipedia» و «DO | English meaning» میدهد (یعنی کلمهٔ «Do» را تنها گرفته).
+    پس «عیناً» یعنی: همان عنوان و خواننده، بدونِ هیچ تبدیلی — ولی پرانتزِ feat که موتور را
+    خراب می‌کند جدا می‌شود و اولویت می‌گیرد. نتیجهٔ اپل/دیزر هنوز مرجعِ تطبیق است.
+
     مرورگر هرچه برگرداند، اولین سایتی که لینکِ صوتی دارد گرفته می‌شود، فایلش دانلود و
     فرستاده می‌شود. (کنترل‌ها فقط ضدِ «دمو/تیزر» است، نه ضدِ تطبیقِ سخت.)
 
@@ -59547,18 +59553,22 @@ def _fullsong_browser_exact(titles, artists, tmpd, deadline):
         if q and q not in queries:
             queries.append(q)
 
+    # «عیناً» ولی بدونِ پرانتزِ feat (پرانتز موتورِ جستجو را خراب می‌کند) ⇒ اولویت اول
+    _tc = _fs_clean_title(t0) or t0
     if a0:
-        _add(f"{t0} {a0}")
-        _add(f"{t0} {a0} mp3")
-        _add(f"{a0} {t0} mp3 download")
-    _add(f"{t0} mp3 download")
-    # نسخهٔ «بدونِ (feat. …)» هم سرچ می‌شود: بیشترِ سایت‌ها نامِ ساده را می‌نویسند
-    _tc = _fs_clean_title(t0)
-    if _tc and _tc != t0:
+        _add(f"{_tc} {a0}")
+        _add(f"{_tc} {a0} mp3")
+        _add(f"{a0} - {_tc} mp3 download")
+    else:
+        _add(f"{_tc}")
+    _add(f"{_tc} mp3 download")
+    # اگر عنوانِ اصلی feat دارد، خودِ آن هم یک‌بار امتحان می‌شود (بعضی سایت‌ها همین را نوشته‌اند)
+    if _tc != t0:
         if a0:
-            _add(f"{_tc} {a0} mp3")
-        _add(f"{_tc} mp3 download")
+            _add(f"{t0} {a0}")
+        _add(f"{t0} mp3 download")
     urls = []
+    _junk = []
     for q in queries[:5]:
         if time.monotonic() > deadline - 14:
             break
@@ -59574,76 +59584,93 @@ def _fullsong_browser_exact(titles, artists, tmpd, deadline):
                 continue
             if "archive.org" in _fam_host(u):
                 continue
-            if u not in [x[0] for x in urls]:
-                urls.append((u, str(txt or "")[:200]))
+            # ربط: نتیجه‌ای که عنوانش اصلاً به آهنگ اشاره ندارد («Do - Wikipedia»،
+            # «Goa bypolls») فقط وقتِ ربات را می‌خورد ⇒ جدا می‌شود تا آخر امتحان شود.
+            if _fs_browser_hay_ok(str(txt or ""), _tc, a0):
+                if u not in [x[0] for x in urls]:
+                    urls.append((u, str(txt or "")[:200]))
+            else:
+                if u not in [x[0] for x in _junk]:
+                    _junk.append((u, str(txt or "")[:200]))
         if len(urls) >= 8:
             break
+    if not urls:                       # هیچ نتیجهٔ مرتبطی نبود ⇒ بی‌ربط‌ها هم امتحان شوند (فقط آخر)
+        urls = _junk[:5]
     if not urls:
         logger.info("[BROWSER] هیچ نتیجه‌ای از سرچ نیامد")
         return None
     fallback = None
-    for u, txt in urls[:8]:
-        if time.monotonic() > deadline - 12:
-            break
-        cands = []
-        try:
-            if _FAM__DIRECT_AUDIO_RE.match(u):
-                cands.append((u, "", txt, u))
-            else:
-                st, html = _fam_fetch_page(u, "", deadline)
-                if st == 200 and html:
-                    meta = _fam_parse_page_meta(html)
-                    hay = " ".join([meta.get("og", ""), meta.get("title", ""), meta.get("desc", ""), txt])
-                    for m in (_fam_media_links(html, u) or []):
-                        mu = m.get("url") if isinstance(m, dict) else m
-                        if mu:
-                            cands.append((mu, u, hay, u))
-        except BaseException as e:
-            logger.info(f"[BROWSER] صفحه خطا :: {_err_cause(e)}")
-            continue
-        if not cands:
-            continue
-        for mu, page_u, hay, src in cands:
-            low = str(mu or "").lower()
-            if not re.search(r"\.(mp3|m4a|opus|aac)(?:\?|#|$)", low):
-                continue
-            fname = _fam_fname_of(mu)
-            if not fname or _FULLSONG_BAD_FILE_RE.search(fname) or _FULLSONG_BAD_FILE_RE.search(low):
-                continue
-            if _fam_archive_hit(hay, False):
-                continue
-            try:
-                dl = _fam_direct_mp3(mu, tmpd, page_u or src,
-                                     min(_FULLSONG_DL_MAX_BYTES, _FULLSONG_MAX_BYTES), deadline,
-                                     min_bytes=_FULLSONG_MIN_SOFT_BYTES)
-            except BaseException as e:
-                logger.info(f"[BROWSER] دانلود خطا :: {_err_cause(e)}")
-                dl = None
-            if not dl:
-                continue
-            path, size = dl[0], int(dl[1] or 0)
-            dur = 0.0
-            try:
-                dur = float((_song_probe(path) or (0.0, False))[0] or 0.0)
-            except Exception:
-                dur = 0.0
-            if dur and dur > _FULLSONG_MAX_SEC:
-                continue
-            if dur and dur < 20:
+    # صفحه‌ها هم‌زمان باز می‌شوند: باز کردنِ ۸ صفحهٔ کند پشت‌سرهم (هرکدام تا ۳۰ ثانیه) یعنی ۴ دقیقه
+    # انتظار برای کاربر. اینجا موازی است ⇒ سقفِ واقعی ≈ بدترین صفحه، نه مجموعِ آنها.
+    from concurrent.futures import ThreadPoolExecutor as _TPE
+    _cands_all = []
+    _page_budget = max(8, min(25, int(deadline - time.monotonic() - 8)))
+    try:
+        with _TPE(max_workers=min(5, len(urls[:8]))) as _pex:
+            _futs = {_pex.submit(_fam_fetch_page, u, "", min(deadline, time.monotonic() + _page_budget)): (u, txt)
+                     for u, txt in urls[:8]}
+            for _f in _futs:
+                u, txt = _futs[_f]
                 try:
-                    os.remove(path)
-                except OSError:
-                    pass
-                continue
-            host = _fam_host(mu)
-            # اولویت با نتیجه‌ای که صفحه‌اش همان آهنگ را نشان می‌دهد
-            if _fs_browser_hay_ok(hay, t0, a0):
-                logger.info(f"[BROWSER] ✔ {host} · {size // 1024}KB · {dur:.0f}s · {fname[:50]!r}")
-                return (path, t0, a0, f"وب ({host})")
-            # «اولین نتیجه» فقط وقتی معتبر است که دستِ‌کم یک کلمهٔ مشترک داشته باشد؛
-            # وگرنه آهنگِ کاملاً متفاوتی فرستاده می‌شد.
-            if fallback is None and _fs_browser_token_overlap(fname, f"{t0} {a0}"):
-                fallback = (path, size, dur, fname, host)
+                    st, html = _f.result(timeout=max(1.0, deadline - time.monotonic() - 6))
+                except Exception as e:
+                    logger.info(f"[BROWSER] صفحه خطا/timeout :: {_err_cause(e)}")
+                    continue
+                if st != 200 or not html:
+                    continue
+                meta = _fam_parse_page_meta(html)
+                hay = " ".join([meta.get("og", ""), meta.get("title", ""), meta.get("desc", ""), txt])
+                for m in (_fam_media_links(html, u) or []):
+                    mu = m.get("url") if isinstance(m, dict) else m
+                    if mu:
+                        _cands_all.append((mu, u, hay, u))
+    except Exception as e:
+        logger.info(f"[BROWSER] خطای موازی :: {_err_cause(e)}")
+    # نتیجه‌هایی که متنشان به آهنگ اشاره دارد اول؛ بقیه بعد (تا فایلِ درست جلوتر بیفتد)
+    _cands_all.sort(key=lambda c: 0 if _fs_browser_hay_ok(c[2], t0, a0) else 1)
+    for mu, page_u, hay, src in _cands_all:
+        if time.monotonic() > deadline - 8:
+            break
+        low = str(mu or "").lower()
+        if not re.search(r"\.(mp3|m4a|opus|aac)(?:\?|#|$)", low):
+            continue
+        fname = _fam_fname_of(mu)
+        if not fname or _FULLSONG_BAD_FILE_RE.search(fname) or _FULLSONG_BAD_FILE_RE.search(low):
+            continue
+        if _fam_archive_hit(hay, False):
+            continue
+        try:
+            dl = _fam_direct_mp3(mu, tmpd, page_u or src,
+                                 min(_FULLSONG_DL_MAX_BYTES, _FULLSONG_MAX_BYTES), deadline,
+                                 min_bytes=_FULLSONG_MIN_SOFT_BYTES)
+        except BaseException as e:
+            logger.info(f"[BROWSER] دانلود خطا :: {_err_cause(e)}")
+            dl = None
+        if not dl:
+            continue
+        path, size = dl[0], int(dl[1] or 0)
+        dur = 0.0
+        try:
+            dur = float((_song_probe(path) or (0.0, False))[0] or 0.0)
+        except Exception:
+            dur = 0.0
+        if dur and dur > _FULLSONG_MAX_SEC:
+            continue
+        if dur and dur < 20:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+            continue
+        host = _fam_host(mu)
+        # اولویت با نتیجه‌ای که صفحه‌اش همان آهنگ را نشان می‌دهد
+        if _fs_browser_hay_ok(hay, t0, a0):
+            logger.info(f"[BROWSER] ✔ {host} · {size // 1024}KB · {dur:.0f}s · {fname[:50]!r}")
+            return (path, t0, a0, f"وب ({host})")
+        # «اولین نتیجه» فقط وقتی معتبر است که دستِ‌کم یک کلمهٔ مشترک داشته باشد؛
+        # وگرنه آهنگِ کاملاً متفاوتی فرستاده می‌شد.
+        if fallback is None and _fs_browser_token_overlap(fname, f"{t0} {a0}"):
+            fallback = (path, size, dur, fname, host)
     if fallback:
         path, size, dur, fname, host = fallback
         logger.info(f"[BROWSER] ✔ (اولین نتیجه) {host} · {size // 1024}KB · {dur:.0f}s · {fname[:50]!r}")
@@ -59764,100 +59791,73 @@ def _fullsong_fetch(names, persian_hint: bool = False, deadline: float = 0.0, ex
     try:
         deadline = float(deadline or 0.0) or (time.monotonic() + _FULLSONG_BUDGET_SEC)
         fa_label = "سایت‌های موزیک فارسی (موزیکدل / رز موزیک / آپ موزیک …)"
-        # فقط سایت‌های موزیکِ فارسی + منابعِ آزادِ مجاز (SoundCloud با دانلودِ آزادِ آپلودکننده / Internet Archive)
-        # اول «نتیجهٔ اپل را ببر سرچ کن» (سریع‌ترین راه به فایلِ کامل)، بعد سایت‌های موزیکِ فارسی،
-        # بعد منابعِ آزادِ مجاز (SoundCloud / Internet Archive)
-        chain = [("وب (سرچِ نامِ اپل)", _fullsong_web_full),
-                 ("YouTube (کلیپِ رسمی)", _fullsong_yt),
-                 (fa_label, _fullsong_fa),
-                 ("SoundCloud (دانلودِ آزادِ خودِ آپلودکننده)", _fullsong_sc),
-                 ("Internet Archive (مجوزِ آزاد)", _fullsong_ia)]
+        # ── همهٔ منابع هم‌زمان اجرا می‌شوند و اولین موفق برنده است.
+        #    قبلاً پشت‌سرهم بودند: مرورگر(۴۰) + وب(۴۵) + یوتیوب(۶۰) + فارسی(۳۵) + ساوند(۴۰) + آرشیو
+        #    ⇒ ۸۸ ثانیه انتظار برای کاربر. حالا سقف = بدترین منبع، نه مجموعشان.
+        from concurrent.futures import ThreadPoolExecutor as _TPE
+        from concurrent.futures import as_completed as _as_completed
+        _plan = []           # (label, callable)
+        # هر منبع پوشهٔ خودش را دارد ⇒ دو منبعِ هم‌زمان روی یک فایل نیفتند
+        def _sub(tag):
+            _d = os.path.join(tmpd, tag)
+            try:
+                os.makedirs(_d, exist_ok=True)
+            except OSError:
+                return tmpd
+            return _d
         if _exact_pair:
             # مرحلهٔ اول: همان رشتهٔ اپل/دیزر/شزم، بدونِ هیچ تبدیلی، در مرورگر
-            chain = [("مرورگر (عینِ نتیجهٔ اپل/دیزر/شزم)", _fullsong_browser_exact),
-                     ("وب (سرچِ نامِ اپل)", _fullsong_web_full),
-                     ("YouTube (کلیپِ رسمی)", _fullsong_yt),
-                     (fa_label, _fullsong_fa),
-                     ("SoundCloud (دانلودِ آزادِ خودِ آپلودکننده)", _fullsong_sc),
-                     ("Internet Archive (مجوزِ آزاد)", _fullsong_ia)]
-        for label, fn in chain:
-            if time.monotonic() > deadline - 15:
-                break
+            _plan.append(("مرورگر (عینِ نتیجهٔ اپل/دیزر/شزم)",
+                          lambda d=_sub("br"): _fullsong_browser_exact(_exact_titles, _exact_artists, d, deadline)))
+        _plan.append(("وب (سرچِ نامِ اپل)", lambda d=_sub("wf"): _fullsong_web_full(titles, artists, d, deadline)))
+        _plan.append(("YouTube (کلیپِ رسمی)", lambda d=_sub("yt"): _fullsong_yt(titles, artists, d, deadline)))
+        _plan.append((fa_label, lambda d=_sub("fa"): _fullsong_fa(titles, artists, d, deadline)))
+        _plan.append(("SoundCloud (دانلودِ آزادِ خودِ آپلودکننده)", lambda d=_sub("sc"): _fullsong_sc(titles, artists, d, deadline)))
+        _plan.append(("Internet Archive (مجوزِ آزاد)", lambda d=_sub("ia"): _fullsong_ia(titles, artists, d, deadline)))
+        # سقفِ کلِ شکار: هرچقدر بودجه ماند، ولی نه بیش از این ⇒ کاربر منتظر نمی‌ماند
+        _hunt_left = max(8.0, min(deadline - time.monotonic(), _FULLSONG_HUNT_SEC))
+        # «با» استفاده نمی‌شود: خروجِ زودهنگام باید منتظرِ بقیهٔ آینده‌ها نماند
+        # (shutdown(wait=True) دوباره همان انتظارِ طولانی را می‌ساخت).
+        _hex = _TPE(max_workers=len(_plan))
+        try:
+            _futures = {}
+            for _lbl, _fn in _plan:
+                try:
+                    _futures[_hex.submit(_fn)] = _lbl
+                except Exception as e:
+                    logger.info(f"[FULLSONG] {_lbl} شروع نشد :: {_err_cause(e)}")
+            _t_start = time.monotonic()
             try:
-                if fn is _fullsong_browser_exact:
-                    # مرورگر با نامِ «عیناً» (نه نامِ ترجمه‌شده/لاتین‌شده)
-                    from concurrent.futures import ThreadPoolExecutor as _TPE
-                    _ex = _TPE(max_workers=1)
+                for _f in _as_completed(_futures, timeout=_hunt_left):
+                    _lbl = _futures[_f]
                     try:
-                        _fut = _ex.submit(fn, _exact_titles, _exact_artists, tmpd, deadline)
-                        res = _fut.result(timeout=min(40, max(15, deadline - time.monotonic() - 5)))
-                    finally:
-                        _ex.shutdown(wait=False)
-                elif fn is _fullsong_yt:
-                    # یوتیوب پوشششِ بسیار بیشتری از سایت‌های دانلود دارد ⇒ ولی وقتِ زیادی می‌برد؛
-                    # فقط اگر بودجهٔ کافی مانده باشد اجرا می‌شود (تا ربات معطلِ شکار نماند).
-                    _left = deadline - time.monotonic()
-                    if _left < 40:
-                        logger.info("[FULLSONG] YouTube: بودجهٔ زمان کافی نیست ⇒ رد شد")
+                        res = _f.result()
+                    except BaseException as e:      # CancelledError هم BaseException است
+                        logger.warning(f"[FULLSONG] {_lbl.split()[0]} خطا :: {_err_cause(e) or type(e).__name__}")
                         continue
-                    from concurrent.futures import ThreadPoolExecutor as _TPE
-                    _ex = _TPE(max_workers=1)
-                    try:
-                        _fut = _ex.submit(fn, titles, artists, tmpd, deadline)
-                        res = _fut.result(timeout=min(60, max(20, _left - 5)))
-                    finally:
-                        _ex.shutdown(wait=False)
-                elif fn is _fullsong_fa:
-                    # اگر ترد داخلیِ fa_music روی شبکه/DDGS گیر کند، بعد از ۴۸ ثانیه رها می‌شود
-                    from concurrent.futures import ThreadPoolExecutor as _TPE
-                    _ex = _TPE(max_workers=1)
-                    try:
-                        _fut = _ex.submit(fn, titles, artists, tmpd, deadline)
-                        res = _fut.result(timeout=35)
-                    finally:
-                        _ex.shutdown(wait=False)
-                elif fn is _fullsong_sc:
-                    # سایت‌های موزیک فارسی همه‌ی امید را می‌بندند ⇒ SoundCloud (که خودِ هنرمند
-                    # آهنگ را گذاشته) بهترین شانسِ بعدی است؛ سقفِ زمانش را هم جدا می‌گیریم
-                    from concurrent.futures import ThreadPoolExecutor as _TPE
-                    _ex = _TPE(max_workers=1)
-                    try:
-                        _fut = _ex.submit(fn, titles, artists, tmpd, deadline)
-                        res = _fut.result(timeout=min(40, max(10, deadline - time.monotonic() - 5)))
-                    finally:
-                        _ex.shutdown(wait=False)
-                elif fn is _fullsong_web_full:
-                    # «نتیجهٔ اپل را ببر سرچ کن» — سهمِ زمانیِ مستقل تا فرصتِ سرچ/دانلود داشته باشد
-                    from concurrent.futures import ThreadPoolExecutor as _TPE
-                    _ex = _TPE(max_workers=1)
-                    try:
-                        _fut = _ex.submit(fn, titles, artists, tmpd, deadline)
-                        res = _fut.result(timeout=min(45, max(15, deadline - time.monotonic() - 5)))
-                    finally:
-                        _ex.shutdown(wait=False)
-                else:
-                    res = fn(titles, artists, tmpd, deadline)
-            except BaseException as e:      # CancelledError هم BaseException است
-                logger.warning(f"[FULLSONG] {label.split()[0]} خطا :: {_err_cause(e) or type(e).__name__}")
-                res = None
-            if not res:
-                continue
-            if len(res) >= 4:
-                path, got_title, got_artist, src_label = res[0], res[1], res[2], res[3]
-            else:
-                path, got_title, got_artist = res[0], res[1], res[2]
-                src_label = label
-            path = _fullsong_normalize_file(path, tmpd)
-            if not path:
-                continue
-            with open(path, "rb") as fh:
-                data = fh.read()
-            if not (10_000 < len(data) <= _FULLSONG_MAX_BYTES):
-                continue
-            ext = path.rsplit(".", 1)[-1].lower()
-            logger.info(f"[FULLSONG] ✔ {src_label} {got_artist!r}/{got_title!r} {len(data) // 1024}KB")
-            return {"data": data, "fname": _mkf_safe_name(f"{got_artist} - {got_title}", ext),
-                    "source": src_label, "title": got_title, "performer": got_artist}
+                    if not res:
+                        continue
+                    if len(res) >= 4:
+                        path, got_title, got_artist, src_label = res[0], res[1], res[2], res[3]
+                    else:
+                        path, got_title, got_artist = res[0], res[1], res[2]
+                        src_label = _lbl
+                    path = _fullsong_normalize_file(path, tmpd)
+                    if not path:
+                        continue
+                    with open(path, "rb") as fh:
+                        data = fh.read()
+                    if not (10_000 < len(data) <= _FULLSONG_MAX_BYTES):
+                        continue
+                    ext = path.rsplit(".", 1)[-1].lower()
+                    logger.info(f"[FULLSONG] ✔ {src_label} {got_artist!r}/{got_title!r} {len(data) // 1024}KB")
+                    return {"data": data, "fname": _mkf_safe_name(f"{got_artist} - {got_title}", ext),
+                            "source": src_label, "title": got_title, "performer": got_artist}
+            except Exception as e:
+                logger.info(f"[FULLSONG] پایانِ بودجه: {_err_cause(e) or type(e).__name__}")
+            logger.info(f"[FULLSONG] شکار تمام شد ({time.monotonic() - _t_start:.0f}s از بودجهٔ {_hunt_left:.0f}s)")
+        finally:
+            _hex.shutdown(wait=False)          # بقیهٔ آینده‌ها کشته نمی‌شوند ولی منتظرشان نمی‌مانیم
         logger.info(f"[FULLSONG] منبع پیدا نشد برای {artists[:1]}/{titles[:1]}")
         return None
     finally:
@@ -60029,8 +60029,10 @@ def _agent_t_send_song(st: "_AgentState", args: dict) -> str:
             _use_browser = bool(exact) or bool(_hit)
             if not _use_browser:
                 exact = False
-            # سقفِ زمانِ شکار: هم بودجهٔ خودِ شکار، هم باقی‌ماندهٔ وقتِ کارِ ربات (تا ربات بی‌جواب نماند)
-            _dl = time.monotonic() + _FULLSONG_BUDGET_SEC
+            # سقفِ زمانِ شکار: هم بودجهٔ خودِ شکار، هم باقی‌ماندهٔ وقتِ کارِ ربات (تا ربات بی‌جواب نماند).
+            # سقفِ شکارِ نسخهٔ کامل جداست (_FULLSONG_HUNT_SEC): کاربر نباید یک دقیقه منتظر بماند
+            # تا آخرش فقط پیش‌نمایشِ ۳۰ ثانیه‌ای بگیرد.
+            _dl = time.monotonic() + min(_FULLSONG_BUDGET_SEC, _FULLSONG_HUNT_SEC + 10)
             try:
                 _t_end = float(getattr(st, "t_end", 0) or 0)
                 if _t_end:
@@ -60044,8 +60046,13 @@ def _agent_t_send_song(st: "_AgentState", args: dict) -> str:
                 f_full = None
             # ارسالِ آهنگِ آماده نباید منتظرِ لینک‌ها بماند: اول نسخهٔ کامل، بعد اپل (حداکثر ۵ ثانیه)، بعد لینک‌ها (حداکثر ۲ ثانیه)
             if f_full is not None:
+                # سقفِ سخت: شکارِ نسخهٔ کامل هرگز نباید کارِ ربات را معطل کند.
+                # (قبلاً result() بدونِ timeout بود ⇒ ۸۸ ثانیه انتظار و در نهایت فقط پیش‌نمایش.)
                 try:
-                    _full = f_full.result()
+                    _full = f_full.result(timeout=max(3.0, _dl - time.monotonic()))
+                except _FutTimeout:
+                    logger.warning("[SONG-SEND] شکارِ نسخهٔ کامل به سقفِ زمان رسید ⇒ ادامه نمی‌دهیم")
+                    _full = None
                 except Exception as e:
                     logger.warning(f"[SONG-SEND] full failed: {_err_cause(e)}")
             if f_it is not None:
