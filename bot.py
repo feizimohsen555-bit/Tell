@@ -30277,7 +30277,7 @@ def _song_music_of_node(node) -> tuple:
     return "", ""
 
 
-def _song_link_music(raw: str) -> tuple:
+def _song_link_music(raw: str, code: str = "", host: str = "") -> tuple:
     """از HTML/JSON صفحهٔ اینستاگرام یا تیک‌تاک: (آهنگ, خواننده) ثبت‌شده؛ ('','') اگر نبود یا «صدای اصلی» بود.
 
     نکته: برای اینستاگرام فقط از «گرهٔ خودِ پست» آهنگ برداشته می‌شود؛ قبلاً اولین «song_name»
@@ -30285,11 +30285,16 @@ def _song_link_music(raw: str) -> tuple:
     txt = html.unescape(raw or "").replace('\\"', '"')
     node = _song_node_from_html(raw or "")
     if node is not None:
+        _sc = str(node.get("shortcode") or node.get("code") or "")
+        if code and _sc and _sc != code:       # گره مالِ پستِ دیگری در همان صفحه است ⇒ آهنگش را قبول نکن
+            return "", ""
         t, a = _song_music_of_node(node)
         low = t.lower()
         if not t or low.startswith(("original audio", "original sound", "صدای اصلی", "صدا اصلی")):
             return "", ""
         return t, a
+    if "instagram" in (host or ""):            # الگوی «music» مالِ تیک‌تاک است؛ روی صفحهٔ اینستا آهنگِ اتفاقیِ پستِ دیگری برمی‌داشت
+        return "", ""
     title = artist = ""
     mm = re.search(r'"music"\s*:\s*\{', txt)                                       # تیک‌تاک
     if mm:
@@ -30314,7 +30319,7 @@ def _song_link_music(raw: str) -> tuple:
 # فایل requirements.txt:  yt-dlp  /  shazamio (یا AUDD_API_TOKEN)  /  imageio-ffmpeg   (ffmpeg سیستمی لازم نیست)
 _SONG_AUDIO_ON = os.environ.get("SONG_AUDIO_ID", "1").strip().lower() not in ("0", "false", "off", "no")
 _AUDD_TOKEN = os.environ.get("AUDD_API_TOKEN", "").strip()
-_YTDLP_COOKIES = os.environ.get("YTDLP_COOKIES", "").strip()
+_YTDLP_COOKIES = os.environ.get("YTDLP_COOKIES", "").strip() or _IG_COOKIES     # یک فایل کوکی برای هر دو بخش
 try:
     _SONG_AUDIO_MAX_BYTES = int(float(os.environ.get("SONG_AUDIO_MAX_MB", "15")) * 1024 * 1024)
 except ValueError:
@@ -30441,7 +30446,7 @@ _SONG_LYR_FALLBACK = os.environ.get("SONG_LYRICS_FALLBACK", "1").strip().lower()
 
 def _song_fingerprint(path: str):
     """یک فایل صوتی کوتاه → (آهنگ, خواننده) با AudD (اگر توکن هست) و بعد shazamio؛ یا None."""
-    for fn in ((_song_audd,) if _AUDD_TOKEN else ()) + (_song_shazam,):
+    for fn in (_song_shazam,) + ((_song_audd,) if _AUDD_TOKEN else ()):      # اولویت اول: شزم؛ AudD فقط فالبک
         try:
             r = fn(path)
         except Exception as e:
@@ -30559,11 +30564,46 @@ def _song_identify_audio_file(path: str):
         _sh.rmtree(tmpd, ignore_errors=True)
 
 
+def _song_ig_fetch_video(url: str, outdir: str) -> str:
+    """ریل/پست اینستاگرام → فایل ویدیو با همان استخراج‌گرِ دانلودرِ ربات (embed / HTML / yt-dlp)؛ بدون نیاز به کوکی.
+    قبلاً آهنگ‌یاب فقط yt-dlp را مستقیم روی لینک اینستا اجرا می‌کرد که بدون کوکی تقریباً همیشه «login required» می‌داد."""
+    try:
+        items, _cap, aud = _ig_resolve(url)
+    except Exception as e:
+        logger.info(f"[SONG-AUDIO] _ig_resolve: {_err_cause(e)}")
+        return ""
+    vids = [it for it in (items or []) if it.get("type") == "video" and it.get("url") and not it.get("cover")]
+    if not vids:
+        return ""
+    deadline = time.monotonic() + 60
+    path = os.path.join(outdir, "a.mp4")
+    size = _ig_download_to_file(vids[0]["url"], path, max(_SONG_AUDIO_MAX_BYTES, 60 * 1024 * 1024), deadline)
+    if not size:
+        return ""
+    try:
+        if aud and not _ig_file_has_audio(path):          # صدا جدا از تصویر بود
+            apath = os.path.join(outdir, "a_audio.m4a")
+            if _ig_download_to_file(aud, apath, 20 * 1024 * 1024, deadline):
+                return apath
+    except Exception:
+        pass
+    logger.info(f"[SONG-AUDIO] ویدیوی اینستا با استخراج‌گرِ دانلودر گرفته شد ({size // 1024}KB)")
+    return path
+
+
 def _song_download_audio(url: str, outdir: str):
     """صدای لینک را با yt-dlp می‌گیرد (فقط صدا؛ حجم کم). مسیر فایل یا None."""
     import glob as _glob
     import importlib.util as _iu
     import shutil as _sh
+    try:
+        _h0 = (urllib.parse.urlparse(url).hostname or "").lower()
+    except Exception:
+        _h0 = ""
+    if _h0 in ("instagram.com", "instagr.am") or _h0.endswith(".instagram.com"):
+        _p0 = _song_ig_fetch_video(url, outdir)
+        if _p0:
+            return _p0
     if _iu.find_spec("yt_dlp") is not None:
         base = [sys.executable, "-m", "yt_dlp"]
     elif _sh.which("yt-dlp"):
@@ -30604,6 +30644,7 @@ def _song_audio_from_url(url: str):
     import tempfile as _tf
     import shutil as _sh
     tmpd = _tf.mkdtemp(prefix="songdl_")
+    r0 = None
     try:
         f = _song_download_audio(url, tmpd)
         if not f:
@@ -30619,14 +30660,15 @@ def _song_audio_from_url(url: str):
                 if _tr and not _tr.lower().startswith(("original audio", "original sound", "صدای اصلی")):
                     logger.info(f"[SONG-AUDIO] آهنگ ثبت‌شده در متادیتا: {_ar!r} / {_tr!r}")
                     r0 = (_tr[:120], _ar[:120])
-                    _SONG_AUDIO_CACHE[url] = r0
-                    return "ok", r0
         except Exception as e:
             logger.info(f"[SONG-AUDIO] خواندن info.json: {_err_cause(e)}")
-        r = _song_identify_audio_file(f)
+        r = _song_identify_audio_file(f)                 # اول گوش‌دادن (شزم)
         if r:
             _SONG_AUDIO_CACHE[url] = r
             return "ok", r
+        if r0:                                           # فقط اگر صدا شناسایی نشد، آهنگِ ثبت‌شده در متادیتا
+            _SONG_AUDIO_CACHE[url] = r0
+            return "ok", r0
         return "miss", None
     finally:
         _SONG_AUDIO_SEM.release()
@@ -30763,7 +30805,7 @@ def _song_from_telegram_media(hint: dict) -> str:
         _sh.rmtree(tmpd, ignore_errors=True)
 
 
-def _song_from_link(url: str) -> str:
+def _song_link_meta_answer(url: str) -> str:
     """جوابِ «آهنگ این لینک از کیه؟»؛ همیشه یک متن برمی‌گرداند (هیچ‌وقت حدس نمی‌زند)."""
     try:
         host = (urllib.parse.urlparse(url).hostname or "").lower()
@@ -30795,15 +30837,31 @@ def _song_from_link(url: str) -> str:
                     _f, ct, data, err = _lr_get(cu, deadline, _LR_MAX_HTML, ua=ua)
                     if err or not data:
                         continue
-                    t, a = _song_link_music(_lr_decode(data, ct))
+                    t, a = _song_link_music(_lr_decode(data, ct), (mc.group(2) if mc else ""), host)
                     if t:
                         logger.info(f"[SONG] لینک {host} ← {a!r} / {t!r}")
                         return _song_head(t, a) + "\n(اسم آهنگی که خودِ سازندهٔ ویدیو ثبت کرده)"
     except Exception as e:
         logger.info(f"[SONG] خواندن لینک ناموفق: {_err_cause(e)}")
-    logger.info(f"[SONG] لینک {url[:60]!r}: آهنگ ثبت‌شده در صفحه نبود؛ تلاش با شنیدن صدا")
-    _st, _dt = _song_audio_from_url(url)
+    return ""
+
+
+def _song_from_link(url: str) -> str:
+    """جوابِ «آهنگ این لینک از کیه؟»؛ همیشه یک متن برمی‌گرداند (هیچ‌وقت حدس نمی‌زند).
+
+    ترتیب: 1) گوش‌دادن به صدای خودِ ویدیو با شزم (اولویتِ اول) ← 2) فقط اگر نشد: آهنگی که سازندهٔ ویدیو در صفحه ثبت کرده
+    (که ممکن است با صدای واقعی نخواند) ← 3) پیامِ صادقانهٔ «نشد»."""
+    _st, _dt = "dlfail", None
+    try:
+        _st, _dt = _song_audio_from_url(url)
+    except Exception as e:
+        logger.info(f"[SONG-AUDIO] لینک: {_err_cause(e)}")
     logger.info(f"[SONG-AUDIO] لینک → {_st}" + (f" {_dt}" if _dt else ""))
+    if _st == "ok" and _dt:
+        return _song_audio_reply(_st, _dt)
+    meta = _song_link_meta_answer(url)
+    if meta:
+        return meta
     return _song_audio_reply(_st, _dt)
 
 
@@ -46954,7 +47012,7 @@ def _ig_find_media_node(obj):
     return None
 
 
-def _ig_embed_media(code: str, kind: str = "post") -> dict | None:
+def _ig_embed_media(code: str, kind: str = "post", until: float = 0.0) -> dict | None:
     """دادهٔ خامِ پست از صفحهٔ embed اینستاگرام (بدون ورود به حساب). خطای گذرا (429/5xx/قطعی) یک بار دوباره امتحان می‌شود."""
     if not code:
         return None
@@ -46968,6 +47026,8 @@ def _ig_embed_media(code: str, kind: str = "post") -> dict | None:
     for p in paths:
         for ua in (_IG_UA_CRAWLER, _IG_UA_BROWSER):
             for attempt in (0, 1):
+                if until and time.monotonic() > until:     # بودجهٔ زمانِ پیدا کردنِ لینک تمام شد؛ وقتِ yt-dlp/فالبک‌ها را نسوزان
+                    return None
                 try:
                     r = _FAST_HTTP.get("https://www.instagram.com" + p,
                                        headers={"User-Agent": ua, "Accept-Language": "en-US,en;q=0.9"},
@@ -47015,7 +47075,7 @@ def _ig_embed_media(code: str, kind: str = "post") -> dict | None:
     return None
 
 
-def _ig_html_items(code: str, kind: str = "post") -> list:
+def _ig_html_items(code: str, kind: str = "post", until: float = 0.0) -> list:
     """فالبکِ سبک: خواندنِ og:video / og:image از صفحهٔ embed، خودِ پست یا آینهٔ ddinstagram.
 
     نکتهٔ مهم: اگر صفحه «ویدیو» اعلام کند ولی لینکِ فایل در آن نبود، بررسیِ مسیرهای دیگر
@@ -47029,8 +47089,11 @@ def _ig_html_items(code: str, kind: str = "post") -> list:
     pages = [f"/{seg}/{code}/embed/captioned/", f"/{seg}/{code}/embed/", f"/{seg}/{code}/"]
     mirrors = [f"https://ddinstagram.com/{seg}/{code}/"]
     state = {"video_page": False}
+    keep = []        # ریل/IGTV: اگر فقط عکس (کاور) پیدا شد نگه دار ولی بقیهٔ مسیرها را هم برای ویدیو امتحان کن
 
     def _scan(full: str, ua: str):
+        if until and time.monotonic() > until:
+            return None
         try:
             r = _FAST_HTTP.get(full, headers={"User-Agent": ua, "Accept-Language": "en-US,en;q=0.9"},
                                timeout=(4, 10))
@@ -47075,12 +47138,16 @@ def _ig_html_items(code: str, kind: str = "post") -> list:
         for ua in (_IG_UA_CRAWLER, _IG_UA_BROWSER):
             got = _scan(base + pg, ua)
             if got:
-                return got
+                if got[0].get("type") == "video" or kind not in ("reel", "tv"):
+                    return got
+                keep = keep or got
     for pg in mirrors:                    # بعد آینهٔ عمومی
         got = _scan(pg, _IG_UA_BROWSER)
         if got:
-            return got
-    return []
+            if got[0].get("type") == "video" or kind not in ("reel", "tv"):
+                return got
+            keep = keep or got
+    return keep
 
 
 def _ig_best_image(node: dict) -> str:
@@ -47306,7 +47373,8 @@ def _ig_mirror_items(urls: list) -> tuple:
             if not isinstance(m, dict):
                 continue
             t = str(m.get("type") or "").lower()
-            u = m.get("video_url") if t.startswith("video") else (m.get("image_url") or m.get("display_url"))
+            is_vid = t.startswith(("video", "reel", "clip")) or bool(m.get("video_url"))
+            u = m.get("video_url") if is_vid else (m.get("image_url") or m.get("display_url"))
             if not u:
                 continue
             try:
@@ -47314,7 +47382,7 @@ def _ig_mirror_items(urls: list) -> tuple:
                 h = int(m.get("height") or 0)
             except (TypeError, ValueError):
                 w = h = 0
-            items.append({"type": "video" if t.startswith("video") else "image", "url": u,
+            items.append({"type": "video" if is_vid else "image", "url": u,
                           "width": w, "height": h, "duration": float(m.get("duration") or 0),
                           "thumbnail": m.get("thumbnail") or ""})
         if items:
@@ -47364,6 +47432,22 @@ def _ig_collect_story(info: dict, url: str) -> tuple:
     return items, caption, ""
 
 
+def _ig_reel_image_guard(items: list, cover: list, kind: str) -> tuple:
+    """ریل/IGTV هیچ‌وقت «عکسِ تکی» نیست: اگر منبعی فقط عکس داد، آن عکس کاورِ ویدیوست (نه خودِ رسانه).
+    کاور کنار گذاشته می‌شود (برای آخرین راه) و بقیهٔ مسیرها برای پیدا کردنِ فایلِ ویدیو امتحان می‌شوند.
+    قبلاً این کاورِ کوچک (~15KB) به‌جای ویدیو، به‌صورت فایل .jpg فرستاده می‌شد."""
+    try:
+        if items and kind in ("reel", "tv") and all(i.get("type") != "video" for i in items):
+            if not cover:
+                _c = dict(items[0])
+                _c["type"] = "image"
+                cover = [_c]
+            return [], cover
+    except Exception:
+        pass
+    return items, cover
+
+
 def _ig_resolve(url: str) -> tuple:
     """لینک اینستاگرام → (رسانه‌ها، کپشن، لینکِ صدای ویدیو).
 
@@ -47399,7 +47483,7 @@ def _ig_resolve(url: str) -> tuple:
         items, caption, audio = _ig_collect_story(info, work_url)
         src = "story"
     else:
-        sm = _ig_embed_media(code, kind)
+        sm = _ig_embed_media(code, kind, t_end)
         cover = []
         if sm:
             items = _ig_items_from_media(sm)
@@ -47411,8 +47495,9 @@ def _ig_resolve(url: str) -> tuple:
                     cover = [{"type": "image", "url": _cu, "width": 0, "height": 0, "duration": 0.0, "thumbnail": _cu}]
         # ---- سرعت: مسیرهای سبک و بدون لاگین اول (embed → og:video/آینه) ----
         if not items and _left() > 4:
-            items = _ig_html_items(code, kind)
+            items = _ig_html_items(code, kind, t_end)
             src = "html" if items else src
+            items, cover = _ig_reel_image_guard(items, cover, kind)
         if not items and _left() > 2:
             items, _cap = _ig_mirror_items([
                 f"https://d.dcdn.io/p/{code}/",
@@ -47422,14 +47507,16 @@ def _ig_resolve(url: str) -> tuple:
             if items and not caption:
                 caption = _cap
             src = "mirror" if items else src
+            items, cover = _ig_reel_image_guard(items, cover, kind)
         # ---- yt-dlp کند است ⇒ فقط آخر، و فقط وقتی کوکی داریم یا وقت کافی مانده ----
         _have_ck = bool(_IG_COOKIES and os.path.isfile(_IG_COOKIES))
-        if not items and _IG_HD and _left() > 12 and (_have_ck or _left() > 25):
+        if not items and _IG_HD and _left() > 8:        # آخرین راهِ پیدا کردنِ ویدیو؛ بهتر از اینکه فقط کاور بفرستیم (قبلاً بدون کوکی تقریباً هیچ‌وقت اجرا نمی‌شد)
             j = _ig_ytdlp(work_url, False, max(10, min(25, _left())))
             if j:
                 items = _ig_ytdlp_items(j)
                 audio = _ig_audio_url(j)
                 src = "ytdlp" if items else src
+                items, cover = _ig_reel_image_guard(items, cover, kind)
                 if not caption:
                     caption = str(j.get("description") or "").strip()
         if not items and cover:
@@ -47443,7 +47530,8 @@ def _ig_resolve(url: str) -> tuple:
         it["cover"] = (src == "cover")      # فقط کاور است ⇒ به کاربر بگو که ویدیو نبود
     if items:      # نتیجهٔ خالی کش نشود؛ وگرنه یک خطای لحظه‌ای 5 دقیقه می‌ماند
         try:
-            _IG_META_CACHE[url] = ([dict(x) for x in items], caption, audio)
+            if src != "cover":              # کاورِ تنها کش نشود؛ وگرنه تا 5 دقیقه (و با file_id تا 6 ساعت) همان کاور تکرار می‌شد
+                _IG_META_CACHE[url] = ([dict(x) for x in items], caption, audio)
             _IG_SRC[url] = src
         except Exception:
             pass
@@ -47840,6 +47928,12 @@ def _ig_prepare_video_file(path: str, w: int, h: int, out_dir: str) -> tuple:
     return (path, w, h) if (not too_big and not bad_codec) else ("", w, h)
 
 
+try:
+    _IG_SEND_TIMEOUT = max(30, int(os.environ.get("INSTAGRAM_SEND_TIMEOUT", "150") or 150))
+except Exception:
+    _IG_SEND_TIMEOUT = 150      # تایم‌اوتِ سراسریِ تلگرام 8 ثانیه است (READ_TIMEOUT)؛ برای آپلودِ ویدیو کم است
+
+
 def _ig_media_kw(it: dict) -> dict:
     """پارامترهای send_video.
 
@@ -47930,7 +48024,7 @@ def _ig_send_album(msg, ready: list, caption: str, fid_sink: list | None = None)
         if len(media) < 2:
             return False
         try:
-            _ms = bot.send_media_group(msg.chat.id, media, reply_to_message_id=msg.message_id)
+            _ms = bot.send_media_group(msg.chat.id, media, reply_to_message_id=msg.message_id, timeout=_IG_SEND_TIMEOUT)
             for _it, _m in zip(ready, _ms or []):
                 _ig_fid_push(fid_sink, _it, _m)
             return True
@@ -47960,7 +48054,7 @@ def _ig_send_items(msg, ready: list, caption: str, fid_sink: list | None = None)
     sent = 0
     for i, it in enumerate(ready):
         _m = None
-        kw = {"reply_to_message_id": msg.message_id}
+        kw = {"reply_to_message_id": msg.message_id, "timeout": _IG_SEND_TIMEOUT}
         if i == 0 and cap:
             kw.update(caption=cap, parse_mode="HTML")
         name = it.get("name") or ("instagram_video.mp4" if it.get("type") == "video" else "instagram_photo.jpg")
@@ -47982,7 +48076,8 @@ def _ig_send_items(msg, ready: list, caption: str, fid_sink: list | None = None)
                             _kv.pop("duration", None)
                             try:
                                 _m = bot.send_video(chat_id, fh, **_kv)
-                            except Exception:
+                            except Exception as e2:
+                                logger.warning(f"[INSTAGRAM] send_video دوم هم ناموفق بود ({_err_cause(e2)})؛ به‌صورت فایل")
                                 fh.seek(0)
                                 _m = bot.send_document(chat_id, fh, visible_file_name=name,
                                                       disable_content_type_detection=True, **kw)
@@ -47998,7 +48093,8 @@ def _ig_send_items(msg, ready: list, caption: str, fid_sink: list | None = None)
                         _kv.pop("duration", None)
                         try:
                             _m = bot.send_video(chat_id, bio, **_kv)
-                        except Exception:
+                        except Exception as e2:
+                            logger.warning(f"[INSTAGRAM] send_video دوم هم ناموفق بود ({_err_cause(e2)})؛ به‌صورت فایل")
                             bio.seek(0)
                             _m = bot.send_document(chat_id, bio, visible_file_name=name,
                                               disable_content_type_detection=True, **kw)
@@ -48202,7 +48298,7 @@ def _ig_job(msg, url: str, wait_msg) -> None:
             gc.collect()
         except Exception:
             pass
-        if ok and _sink and len(_sink) == len(ready):
+        if ok and _sink and len(_sink) == len(ready) and not any(r.get("cover") for r in ready):
             try:
                 _IG_FID_CACHE[url] = (list(_sink), caption)
             except Exception:
@@ -48267,6 +48363,11 @@ def _ig_filter(msg) -> bool:
             return False
         if not _ig_target(msg):
             return False
+        try:
+            if _song_link_ask(text):          # «اسم آهنگش چیه» + لینک ← آهنگ‌یاب، نه دانلودر
+                return False
+        except Exception:
+            pass
         if _IG_DOWNLOAD_INTENT_RE.search(text):
             return True
         if _IG_AUTO and _ig_is_only_link(text):
@@ -55269,6 +55370,23 @@ _SHORTMSG_TOK_RE = re.compile(r"[\w@]+", re.U)
 _SHORTMSG_MAX_TOKENS = 3
 
 
+# پیامِ کوتاهی که «خودش» فعل/دستورِ مستقل دارد (حلش کن، ترجمه کن، بخونش، اینا چیه ...) یک درخواستِ کامل است، نه «تحویل‌دادنِ ورودی»
+# برای دستورِ قبلیِ چت. قبلاً «نخود هلش کن» + عکسِ مسئلهٔ ریاضی (فقط 2 کلمه بعد از حذفِ اسمِ ربات) «مبهم» حساب می‌شد و ربات
+# آخرین دستورِ چت (درخواستِ آهنگ) را دوباره اجرا می‌کرد.
+_SHORTMSG_OWN_VERB_RE = re.compile(
+    r"^(?:(?:حل|هل)(?:ش|شو|شون)?|جواب(?:ش|شو)?|ترجمه|بخون(?:ش|شو)?|بخوان(?:ش)?|معنی|توضیح|شرح|خلاصه|تحلیل|بررسی|محاسبه|"
+    r"حساب(?:ش|شو)?|استخراج|چیه|چیست|چی|کیه|کجاس?ت?|solve|translate|read|explain|summari[sz]e|describe|calculate|what|ocr)$",
+    re.I)
+
+
+def _agent_msg_has_own_verb(question) -> bool:
+    try:
+        toks = [w for w in _SHORTMSG_TOK_RE.findall(_ai_norm_fa(question or "")) if w != "نخود" and not w.startswith("@")]
+        return any(_SHORTMSG_OWN_VERB_RE.match(w) for w in toks)
+    except Exception:
+        return False
+
+
 def _agent_msg_is_short(question) -> bool:
     """True = پیام خالی، یا فقط چند کلمهٔ کوتاه (بدون لینک) بعد از حذف اسم ربات/منشن."""
     q = (question or "").strip()
@@ -55277,17 +55395,33 @@ def _agent_msg_is_short(question) -> bool:
     if "http" in q.lower():
         return False
     toks = [w for w in _SHORTMSG_TOK_RE.findall(_ai_norm_fa(q)) if w != "نخود" and not w.startswith("@")]
+    if len(toks) <= _SHORTMSG_MAX_TOKENS and _agent_msg_has_own_verb(q):
+        return False
     return len(toks) <= _SHORTMSG_MAX_TOKENS
+
+
+_BOT_AWAITS_RE = re.compile(r"[?؟]|بفرست|بفرمایید|بده|بیار|بذار|بنویس|ارسال کن|send me|please send|upload|attach", re.I)
+
+
+def _agent_bot_awaits_input(text) -> bool:
+    """آیا پیامِ ربات از کاربر چیزی خواسته (عکس/متن/انتخاب)؟ فقط انتهای پیام بررسی می‌شود."""
+    t = str(text or "")[-220:]
+    return bool(_BOT_AWAITS_RE.search(t))
 
 
 def _agent_original_order(hist, limit: int = 500) -> str:
     """آخرین پیامِ «واقعی» (نه کوتاه/مبهم) کاربر در حافظهٔ چت = دستورِ اصلی که پیام کوتاهِ فعلی ادامهٔ آن است. '' = پیدا نشد."""
-    for m_ in reversed(list(hist or [])):
+    _items = list(hist or [])
+    for _i in range(len(_items) - 1, -1, -1):
+        m_ = _items[_i]
         if not isinstance(m_, dict) or m_.get("role") == "assistant":
             continue
         c = re.sub(r"\s+", " ", str(m_.get("content") or "")).strip()
         c = re.sub(r"^[^:\n]{1,60}:\s+", "", c, count=1)          # «اسم: متن» → متن
         if len(c) >= 8 and not _agent_msg_is_short(c):
+            _later = [x for x in _items[_i + 1:] if isinstance(x, dict) and x.get("role") == "assistant"]
+            if _later and not _agent_bot_awaits_input(_later[-1].get("content")):
+                return ""            # آن دستور قبلاً انجام و جوابش داده شده؛ پیامِ کوتاهِ فعلی ادامهٔ آن نیست
             return c[:limit]
     return ""
 
@@ -55305,6 +55439,8 @@ def _agent_short_note(question, hist, reply_msg) -> str:
             "such a message are the INPUT the earlier order was waiting for. This is a REQUEST to carry out that earlier order, never plain chat, "
             "and never a reason to ask «what do you want me to do?» while the order is visible here.")
     oo = _agent_original_order(hist)
+    if not oo and reply_msg is None:
+        return ""            # نه دستورِ منتظرِ ورودی هست نه پیامِ ریپلای‌شده؛ پیام را «ادامهٔ دستورِ قبلی» نکن
     if oo:
         s_ += f"\nLast substantive order seen in the chat (before this message): «{oo}»"
     return s_
@@ -59046,6 +59182,13 @@ def _agent_t_send_song_guarded(st: "_AgentState", args: dict) -> str:
     """قبل از فرستادنِ آهنگ، یک بار «معنیِ» پیام در متنِ گفتگو سنجیده می‌شود؛ ذکرِ اسمِ آهنگ = درخواست نیست."""
     # «chat/question» قفلِ سخت نیست (ممکن است اشتباه فهمیده شده باشد)؛ سنجشِ مستقلِ معنیِ پیام همیشه تصمیم می‌گیرد
     _q = _ai_norm_fa(getattr(st, "question", "") or "")
+    # قفلِ قطعی (بدون LLM): پیامی که عکس دارد یا خودش دستورِ مستقلی دارد («هلش کن»، «ترجمه کن») و هیچ کلمهٔ آهنگ/ارسال در آن نیست،
+    # هرگز درخواستِ آهنگ نیست؛ حتی اگر حافظهٔ چت پر از آهنگ باشد (قبلاً عکسِ مسئلهٔ ریاضی «آهنگِ قبلی» را دوباره می‌فرستاد)
+    if (getattr(st, "has_img", False) or _agent_msg_has_own_verb(_q)) \
+            and not _SONG_TRIGGER_RE.search(_q) and not _SONGSEND_ASK_RE.search(_q):
+        logger.info(f"[SONG-INTENT] مسدود (پیام ربطی به آهنگ ندارد): {_q[:50]!r}")
+        return ("ERROR: this message is NOT about music (it is about its own attached picture / its own task). "
+                "Do NOT send or look for any song. Do what the user's own words ask (e.g. look_at_image / answer).")
     if _SONGSEND_ASK_RE.search(_q):                     # درخواستِ صریح ← بدون تماسِ اضافهٔ LLM مستقیم می‌فرستیم
         return _agent_t_send_song(st, args)
     wants = _songsend_user_wants_song(st)
@@ -68659,8 +68802,9 @@ def _agent_block(st: "_AgentState", step: int, force_final: bool, tools: dict) -
         if _agent_msg_is_short(st.question) and (st.reply_msg is not None or st.hist):
             _oo = _agent_original_order(st.hist)
             env.append("- The user's last message is SHORT or EMPTY: the real order is in the REPLY text / Recent chat, not in its words"
-                       + (f". Last substantive order seen in the chat: «{_oo}»" if _oo else "")
-                       + (". Picture(s) came with it: they are the INPUT that order was waiting for." if st.has_img else "."))
+                       + (f". Last substantive order seen in the chat: «{_oo}»" if _oo else ". There is NO earlier order still waiting for input: do not repeat or continue anything the bot already did")
+                       + ((". Picture(s) came with it: they are the INPUT that order was waiting for." if _oo else
+                           ". Picture(s) came with it: they are the SUBJECT of the user's own words, so answer about / work on THIS picture.") if st.has_img else "."))
             if st.has_img and ("edit_image" in tools or "make_image" in tools):
                 env.append("- If that order is to edit / combine / put pictures together, call edit_image NOW (at this step) with the order in args.prompt; "
                            "never reply with words that only promise the work.")
