@@ -5910,6 +5910,92 @@ def _fam_collect(site_list, queries, deadline, allow_variant, titles, artists, m
     return out
 
 
+_FAM_DIRECT_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
+                  "Chrome/124.0.0.0 Safari/537.36")
+_FAM_DIRECT_MIN_BYTES = 300 * 1024
+_FAM_LISTING_SEGS = frozenset(("music", "single-tracks", "turkish", "category", "tag"))
+_FAM_REMIX_RE = re.compile(r"remix|ریمیکس|ری\s?میکس", re.I)
+
+
+def _fam_is_listing_url(url: str) -> bool:
+    """صفحهٔ دسته‌بندی/لیست (نه صفحهٔ خودِ آهنگ): /music/ ، /single-tracks/ ، /turkish/ (تک‌سگمنت) و هر چیزی زیر /category/ و /tag/."""
+    try:
+        segs = [s for s in _fam_up.unquote(_fam_up.urlparse(url).path or "").lower().split("/") if s]
+    except Exception:
+        return False
+    if not segs:
+        return False
+    if segs[0] in ("category", "tag"):
+        return True
+    return len(segs) == 1 and segs[0] in _FAM_LISTING_SEGS
+
+
+def _fam_direct_mp3(url: str, out_dir: str, referer: str, max_bytes: int, deadline: float = 0.0):
+    """دانلودِ مستقیمِ لینک .mp3 با Referer و User-Agent. فقط HTTP 200 + بالای ۳۰۰KB + غیر HTML (با '<' شروع نشود)
+    ← (مسیر، حجم) وگرنه None. هیچ فیلتر اسم/تگی اینجا اعمال نمی‌شود."""
+    import requests as _rq
+    if not os.path.isdir(out_dir):
+        os.makedirs(out_dir, exist_ok=True)
+    hdr = {"User-Agent": _FAM_DIRECT_UA, "Referer": referer or url, "Accept": "audio/mpeg,audio/*;q=0.9,*/*;q=0.5"}
+    path = os.path.join(out_dir, f"fam_direct_{abs(hash(url)) % 10**8}.mp3")
+    left = (deadline - time.monotonic()) if deadline else 60.0
+    if left < 4:
+        return None
+    for verify in (True, False):
+        try:
+            r = _rq.get(url, headers=hdr, stream=True, timeout=(8, min(30, max(5, left - 2))),
+                        allow_redirects=True, verify=verify)
+        except _rq.exceptions.SSLError:
+            if verify:
+                continue
+            return None
+        except Exception as e:
+            _fam_log(f"دانلود مستقیم خطا: {type(e).__name__}: {str(e)[:80]}")
+            return None
+        try:
+            if r.status_code != 200:
+                _fam_log(f"دانلود مستقیم HTTP {r.status_code}: {url[:90]}")
+                return None
+            size, first = 0, True
+            with open(path, "wb") as fh:
+                for chunk in r.iter_content(chunk_size=256 * 1024):
+                    if not chunk:
+                        continue
+                    if first:
+                        first = False
+                        if chunk.lstrip()[:1] == b"<":          # صفحهٔ HTML (خطا/ریدایرکت) نه فایل صوتی
+                            _fam_log(f"دانلود مستقیم: HTML بود، نه صوت: {url[:90]}")
+                            fh.close()
+                            os.remove(path)
+                            return None
+                    size += len(chunk)
+                    if size > max_bytes or (deadline and time.monotonic() > deadline):
+                        fh.close()
+                        os.remove(path)
+                        return None
+                    fh.write(chunk)
+        except Exception as e:
+            _fam_log(f"دانلود مستقیم قطع شد: {type(e).__name__}: {str(e)[:80]}")
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+            return None
+        finally:
+            try:
+                r.close()
+            except Exception:
+                pass
+        if size < _FAM_DIRECT_MIN_BYTES:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+            return None
+        return path, size
+    return None
+
+
 def _fam_find_and_download(title: str, artist: str = "", out_dir: str = "", max_bytes: int = 50 * 1024 * 1024,
                            deadline: float = 0.0, sites: list = None, allow_variant: bool = False,
                            extra_queries: list = None, min_score: float = 0.55,
@@ -5978,14 +6064,21 @@ def _fam_find_and_download(title: str, artist: str = "", out_dir: str = "", max_
 
     _t1 = time.monotonic()
     # ── مرحلهٔ 3: فقط چند صفحهٔ محتمل را باز می‌کنیم (هم‌زمان)
-    picked, seen_pages = [], set()
+    picked, seen_pages, _ranked = [], set(), []
     for c in all_cands:
         if c["page_url"] in seen_pages:
             continue
         seen_pages.add(c["page_url"])
-        picked.append(c)
-        if len(picked) >= 6:
-            break
+        if _fam_is_listing_url(c["page_url"]):
+            continue                       # صفحهٔ دسته‌بندی/لیست؛ سهمیهٔ باز کردن مالِ صفحهٔ خودِ آهنگ است
+        try:
+            _u_txt = _fam_up.unquote(str(c["page_url"])).replace("-", " ").replace("_", " ").replace("/", " ")
+            _m_sc = max(float(c.get("score") or 0), _fam_score_text(f"{_u_txt} {c.get('text', '')}", titles, artists, allow_variant))
+        except Exception:
+            _m_sc = float(c.get("score") or 0)
+        _ranked.append((_m_sc, c))
+    _ranked.sort(key=lambda x: -x[0])      # مرتب‌سازیِ پایدار: عنوان/URL شبیه‌تر به آهنگ+خواننده اول
+    picked = [c for _s, c in _ranked[:6]]
     _fam_log(f"{len(picked)} صفحهٔ محتمل باز می‌شود (بهترین امتیاز {all_cands[0]['score']:.2f})")
 
     pages = {}
@@ -6023,7 +6116,8 @@ def _fam_find_and_download(title: str, artist: str = "", out_dir: str = "", max_
             continue
         meta = _fam_parse_page_meta(html)
         page_hay = " ".join([meta.get("og", ""), meta.get("title", ""), meta.get("desc", ""),
-                             c.get("text", "")])
+                             c.get("text", ""),
+                             _fam_up.unquote(str(c["page_url"])).replace("-", " ").replace("_", " ").replace("/", " ")])
         page_sc = _fam_score_text(page_hay, titles, artists, allow_variant)
         _dbg[_dbg_i][2] = page_sc
         if page_sc < min_score:
@@ -6034,6 +6128,23 @@ def _fam_find_and_download(title: str, artist: str = "", out_dir: str = "", max_
             if fm >= 0.62 and (fa >= 0.6 or not artists):
                 page_sc = max(page_sc, 0.85)
                 _dbg[_dbg_i][2] = page_sc
+        # ── صفحه واقعاً همین آهنگ است و .mp3 دارد ⇒ بدون هیچ فیلترِ owner/اسمِ فایل/امتیازِ فایل؛ فقط ترتیب:
+        #    غیرریمیکس و 320 اول، بعد 128، بعد هر mp3 دیگرِ همان صفحه
+        _mp3s = [m for m in medias if re.search(r"\.mp3(?:$|[?#&])", str(m.get("url") or ""), re.I)]
+        if page_sc >= 0.5 and _mp3s:
+            _seen_u, _ord = set(), []
+            for m in _mp3s:
+                if m["url"] not in _seen_u:
+                    _seen_u.add(m["url"])
+                    _ord.append(m)
+            _ord.sort(key=lambda m: (bool(_FAM_REMIX_RE.search(_fam_up.unquote(m["url"]))), -_fam_quality(m["url"])))
+            _rank = picked.index(c) if c in picked else 0
+            for m in _ord[:4]:
+                accepted.append({"site": c["site"], "label": c["label"], "page_url": c["page_url"],
+                                 "media": m["url"], "meta": meta, "score": max(page_sc, 0.5),
+                                 "quality": _fam_quality(m["url"]), "direct": True, "rank": _rank,
+                                 "remix": bool(_FAM_REMIX_RE.search(_fam_up.unquote(m["url"])))})
+            continue
         distinct = {_fam_up.unquote(m["url"]).lower() for m in medias}
         scored = []
         for m in medias:
@@ -6071,7 +6182,8 @@ def _fam_find_and_download(title: str, artist: str = "", out_dir: str = "", max_
             _added += 1
         if not _added:
             _st["rej"].append(f"{_h}: low_score")
-    accepted.sort(key=lambda x: (-x["quality"], -x["score"]))
+    accepted.sort(key=lambda x: ((0, x.get("rank", 0), x.get("remix", False), -x["quality"], 0) if x.get("direct")
+                                 else (1, 0, False, -x["quality"], -x["score"])))
     if not accepted:
         _fam_log(f"هیچ صفحهٔ قابل‌دانلودی با امتیاز ≥ {min_score} نبود")
         _fam_summary()
@@ -6087,13 +6199,16 @@ def _fam_find_and_download(title: str, artist: str = "", out_dir: str = "", max_
         if not os.path.isdir(out_dir):
             os.makedirs(out_dir, exist_ok=True)
         _fam_log(f"دانلود: {media[:120]}")
-        got = _fam_download(media, out_dir, max_bytes, referer=cand["page_url"], deadline=deadline)
+        if cand.get("direct"):
+            got = _fam_direct_mp3(media, out_dir, cand["page_url"], max_bytes, deadline)
+        else:
+            got = _fam_download(media, out_dir, max_bytes, referer=cand["page_url"], deadline=deadline)
         if not got:
             _st["rej"].append(re.sub(r"^https?://([^/]+).*$", r"\1", str(cand["page_url"])) + ": dl_fail")
             continue
         path, size = got
         t_tag, a_tag = _fam_id3_tags(path)
-        if t_tag or a_tag:
+        if (t_tag or a_tag) and not cand.get("direct"):
             # 1) تگِ داخلِ فایل باید با آهنگِ خواسته‌شده بخواند
             t_c = _fam_clean_tag(t_tag)
             a_c = _fam_clean_tag(a_tag)
@@ -6137,6 +6252,9 @@ def _fam_find_and_download(title: str, artist: str = "", out_dir: str = "", max_
             t = t_tag or title
         if not a:
             a = a_tag or artist
+        if cand.get("direct"):                       # صفحهٔ درست + فایلِ صوتیِ سالم: همان نامِ خواسته‌شده نمایش داده می‌شود
+            t = title or t
+            a = artist or a
         _fam_log(f"✔ {cand['label']}: {a!r} / {t!r} — {size // 1024}KB (امتیاز {cand['score']:.2f})")
         return {"path": path, "title": t, "artist": a, "source": cand["label"], "site": cand["site"],
                 "page_url": cand["page_url"], "quality": _fam_quality(media), "size": size,
@@ -57922,8 +58040,19 @@ def _agent_t_send_song(st: "_AgentState", args: dict) -> str:
         try:
             from concurrent.futures import TimeoutError as _FutTimeout
             f_it = None if picked_hit else _ex.submit(_songsend_itunes_pick, title, artist)
-            f_full = _ex.submit(_fullsong_fetch, _names, _fa_req) if _FULLSONG_ON else None
             f_lnk = _ex.submit(_music_link_request, "لینک apple music spotify soundcloud رو بده", head, st.uid, None)
+            if f_it is not None:                                # اول iTunes: نام دقیقِ اپل‌موزیک اولویتِ اول لیست جستجوی فایل است
+                try:
+                    _hit = f_it.result(timeout=5)
+                except Exception as e:
+                    logger.warning(f"[SONG-SEND] itunes failed: {_err_cause(e)}")
+                f_it = None
+            if _hit:
+                _it_t = str(_hit.get("trackName") or _hit.get("itunes_title") or "").strip()
+                _it_a = str(_hit.get("artistName") or _hit.get("itunes_artist") or "").strip()
+                if _it_t:
+                    _names = [(_it_t, _it_a)] + [n for n in _names if n != (_it_t, _it_a)]
+            f_full = _ex.submit(_fullsong_fetch, _names, _fa_req) if _FULLSONG_ON else None
             # ارسالِ آهنگِ آماده نباید منتظرِ لینک‌ها بماند: اول نسخهٔ کامل، بعد اپل (حداکثر ۵ ثانیه)، بعد لینک‌ها (حداکثر ۲ ثانیه)
             if f_full is not None:
                 try:
