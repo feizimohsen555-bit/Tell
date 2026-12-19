@@ -4995,6 +4995,24 @@ def _fam_parse_owner(text: str, want_artists: list = None) -> tuple:
     return t, a
 
 
+def _fam_artist_compatible(owner_art: str, artists: list) -> bool:
+    """نامِ خوانندهٔ پست با خوانندهٔ خواسته‌شده یکی است، با اینکه همهٔ توکن‌ها یکسان نیست؟
+    • کوتاه‌شده: «حسن شماعی» ⊂ «حسن شماعی زاده» (دست‌کم ۲ توکن، تا «امیر» تنها خوانندهٔ دیگر را نپذیرد)
+    • املای نزدیک: «شمایی زاده» ≈ «شماعی زاده» (تطبیقِ فازی)"""
+    ot = _fam_tokens(owner_art)
+    if not ot:
+        return False
+    for a in (artists or []):
+        at = _fam_tokens(a)
+        if not at:
+            continue
+        if len(ot) >= 2 and all(x in at for x in ot):
+            return True
+        if _fam_name_match(owner_art, [a]) >= 0.86:
+            return True
+    return False
+
+
 def _fam_media_ok(media: dict, titles: list, artists: list):
     """آیا این فایلِ صوتی همان آهنگِ خواسته‌شده است؟ → (ok, score)
 
@@ -5013,7 +5031,7 @@ def _fam_media_ok(media: dict, titles: list, artists: list):
         if owner_art and want_a:
             ot = _fam_tokens(owner_art)
             if ot and _fam_same_script(owner_art, " ".join(artists or [])):
-                if _fam_cover_strict(set(ot), want_a) < 1.0:
+                if _fam_cover_strict(set(ot), want_a) < 1.0 and not _fam_artist_compatible(owner_art, artists):
                     return False, 0.0
 
     # 2) عنوان باید بخواند (یا لینک در پستِ اصلیِ همین صفحه باشد)
@@ -6029,6 +6047,14 @@ def _fam_find_and_download(title: str, artist: str = "", out_dir: str = "", max_
                 scored.append((sc, m))
         if not scored:
             _st["rej"].append(f"{_h}: low_score")
+            try:
+                _m0 = medias[0]
+                _o0 = _fam_parse_owner(_m0.get("ctx") or "", artists)
+                _f0 = _fam_parse_owner(_fam_up.unquote(_m0.get("url") or ""), artists)
+                logger.info("[FA-MUSIC-DBG] همهٔ فایل‌ها رد شد page=%s page_sc=%.2f ctx=%r owner=%r file_owner=%r own=%s",
+                            str(c["page_url"])[:70], page_sc, (_m0.get("ctx") or "")[:70], _o0, _f0, _m0.get("own"))
+            except Exception:
+                pass
             continue
         # کیفیت 320 در اولویت قطعی؛ 128 فقط وقتی 320 نبود (یا دانلودش شکست خورد)
         scored.sort(key=lambda x: (-_fam_quality(x[1]["url"]), -x[0]))
@@ -11367,7 +11393,7 @@ TEXT_SETTING_META = {
     },
     "wait_music_send": {
         "label": "پیام انتظار — فرستادن آهنگ (1)", "vars": "بدون متغیر — خالی = پیش‌فرض", "empty": "default",
-        "default": "دارم آهنگش رو می‌فرستم…",
+        "default": "دارم آهنگش رو پیدا می‌کنم…",
     },
     "wait_music_find_full": {
         "label": "پیام انتظار — پیدا کردن نسخهٔ کامل آهنگ", "vars": "بدون متغیر — خالی = پیش‌فرض", "empty": "default",
@@ -24278,7 +24304,7 @@ _TRACE_TOOLS = {
     "look_at_image": ("◉", "بررسی عکس"),
     "hear_song": ("♫", "گوش دادن به آهنگ"),
     "identify_song": ("♪", "تشخیص آهنگ"),
-    "send_song": ("↓", "دانلود و ارسال آهنگ"),
+    "send_song": ("↓", "پیدا کردن آهنگ"),
     "get_lyrics": ("♬", "پیدا کردن متن آهنگ"),
     "fix_code": ("⟨⟩", "اصلاح کد"),
     "code_workspace": ("▤", "فضای کار کد"),
@@ -57764,7 +57790,7 @@ def _agent_t_send_song(st: "_AgentState", args: dict) -> str:
         if unsure:                                              # حدسی ← هیچ فایلی نمی‌فرستیم
             _agent_t_finish(st, {"text": head + "\nبرای همین فایلی نفرستادم؛ اگه درسته بگو تا بفرستم."})
             return "done"
-        _wait_set(st.msg.chat.id, st.wait_msg, _wt("wait_music_send"))
+        _wait_set(st.msg.chat.id, st.wait_msg, _wt("wait_music_find_full"))     # هنوز دنبال فایل می‌گردیم، نه در حال فرستادن
         # ── سرعت: پیدا کردنِ نسخهٔ کامل، پیش‌نمایشِ اپل و لینک‌ها هم‌زمان انجام می‌شن
         _names = [(title, artist)]
         _full = None
@@ -57810,8 +57836,7 @@ def _agent_t_send_song(st: "_AgentState", args: dict) -> str:
                 logger.warning(f"[SONG-SEND] link buttons failed: {_err_cause(e)}")
                 kb = None
         sent = None
-        if _FULLSONG_ON:                                        # اول نسخهٔ کامل از منابع مجاز
-            _wait_set(st.msg.chat.id, st.wait_msg, _wt("wait_music_find_full"))
+        if _FULLSONG_ON:                                        # اول نسخهٔ کامل از منابع مجاز (جستجو بالاتر تمام شده)
             full = _full
             if full:
                 _wait_set(st.msg.chat.id, st.wait_msg, _wt("wait_music_send_song"))
