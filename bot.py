@@ -8059,7 +8059,9 @@ AI_PROVIDERS["gemini"].update(icon="✨", example="AQ.Ab_xxx,AQ.Ab_yyy")
 # بدون تغییر کار می‌کند. (کلیدها از OPENROUTER_API_KEYS خوانده می‌شوند.)
 # در مسیر چت بعد از جمینی و گروک می‌آید (ترتیب با AI_CHAT_ORDER قابل‌تغییر است).
 # اگر روزی اوپن‌روتر واقعی خواستی: OPENROUTER_BASE_URL=https://openrouter.ai/api/v1 و OPENROUTER_API_KEYS=sk-or-...
-_OR_BASE = ((os.environ.get("OPENROUTER_BASE_URL", "") or "https://gen.pollinations.ai/v1").strip().rstrip("/"))
+_OR_BASE = ((os.environ.get("OPENROUTER_BASE_URL", "")
+             or ("https://api.sambanova.ai/v1" if (os.environ.get("SAMBANOVA_API_KEYS") or os.environ.get("SAMBANOVA_API_KEY"))
+                 else "https://gen.pollinations.ai/v1")).strip().rstrip("/"))
 _OR_IS_SAMBA = "sambanova" in _OR_BASE.lower()
 _OR_NAME_FA, _OR_NAME_EN = (("سمبانوا", "SambaNova") if _OR_IS_SAMBA else ("پولیناشنز", "Pollinations"))
 AI_PROVIDERS["openrouter"] = {
@@ -8134,6 +8136,7 @@ _AI_KEY_ENV_NAMES = {
     "gemini": ["GEMINI_API_KEYS", "GEMINI_API_KEY", "GEMINI_MODEL", "GEMINI_MODEL_FALLBACKS"],
     # چت متنی (Pollinations) فقط از OPENROUTER_API_KEYS می‌خواند
     "openrouter": ["OPENROUTER_API_KEYS", "OPENROUTER_API_KEY",
+                   "SAMBANOVA_API_KEYS", "SAMBANOVA_API_KEY",      # هم‌نام‌های سمبانوا (همان اسلات)
                    "OPENROUTER_MODEL", "OPENROUTER_MODEL_FALLBACKS"],
     "cloudflare": ["CLOUDFLARE_API_KEYS", "CLOUDFLARE_API_KEY",
                    "CLOUDFLARE_IMAGE_MODEL", "CLOUDFLARE_IMAGE_MODELS",
