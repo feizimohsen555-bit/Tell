@@ -3490,6 +3490,31 @@ def _lwb_identify_phrase(phrase: str, search_fn: Callable[..., list], artist_hin
         top = sorted(pages, key=lambda p: p["score"], reverse=True)[:4]
         _lwb_logger.info(f"[LWEB] بیت در هیچ صفحه‌ای تأیید نشد (نیاز={need}) | بهترین‌ها: "
                     + (", ".join(f"{p['domain']}={p['score']:.2f}" for p in top) or "هیچ صفحه‌ای دانلود نشد"))
+        # بازیابی از نتایج جستجو: ویس با غلطِ شنیداری («قهری/آشتیم» ← «قهوه/کشتی هم») + 403 سایت‌های متن ⇒ تطابق دقیق نمی‌شود،
+        # ولی عنوان/اسنیپتِ نتایج هنوز به یک آهنگ اشاره می‌کنند. یک تماسِ سبکِ مدل با خطای احتمالیِ ویس.
+        if llm_fn and sum(1 for u in urls if (u.get("title") or u.get("body"))) >= 2:
+            try:
+                _top6 = urls[:6]
+                _ev = "\n".join(f"- {(u.get('title') or '')[:120]} | {(u.get('body') or '')[:200]}" for u in _top6)
+                _raw = llm_fn(
+                    "متن ورودی ممکن است خطای تبدیل ویس به متن یا غلط املایی داشته باشد (مثلاً کلمات هم‌آوا). "
+                    "اگر دست‌کم ۲ نتیجهٔ جستجوی زیر به‌وضوح به یک آهنگ مشخص اشاره دارند (حتی با اصلاح خطای شنیداری)، "
+                    'فقط JSON به شکل {"artist":"...","title":"...","conf":"high|med"} برگردان وگرنه {"artist":"","title":""}.\n'
+                    f"متن ورودی: {phrase}\nنتایج جستجو:\n{_ev}") or ""
+                _mm = re.search(r"\{.*\}", _raw, re.S)
+                _dd = json.loads(_mm.group(0)) if _mm else {}
+                _t = str(_dd.get("title") or "").strip()
+                _a = str(_dd.get("artist") or "").strip()
+                _blob = _lwb_norm(" ".join(f"{u.get('title') or ''} {u.get('body') or ''}" for u in _top6))
+                # ضدِ ساختن اسمِ الکی: هر دو اسم باید واقعاً در عنوان/اسنیپتِ نتایج باشند
+                if _t and _a and _lwb_norm(_t) in _blob and _lwb_norm(_a) in _blob and not _lwb_title_is_lyric(phrase, _t):
+                    _lwb_logger.info(f"[LWEB] ✅ بازیابی از نتایج جستجو (اصلاح ویس/403): {_a!r} - {_t!r} conf={_dd.get('conf')}")
+                    _rec = {"title": _t, "artist": _a, "confidence": "high" if str(_dd.get("conf")).lower() == "high" else "low",
+                            "domains": [_lwb_domain(u["url"]) for u in _top6], "score": 0.0, "lyrics": "", "url": _top6[0]["url"]}
+                    _lwb_ID_CACHE.set(ck, _rec)
+                    return _rec
+            except Exception as e:
+                _lwb_logger.info(f"[LWEB] بازیابی از نتایج جستجو خطا: {type(e).__name__}: {str(e)[:80]}")
         if pages:                                             # فقط وقتی واقعاً صفحه‌ای دیده شد؛ نبودِ صفحه = شکست موقت شبکه/جستجو ← کش نکن
             _lwb_NEG_CACHE.set(ck, {})
         return None
@@ -28539,7 +28564,7 @@ def _song_ddg_gemini(phrase: str):
         return None, None
     from concurrent.futures import wait as _fwait, FIRST_COMPLETED as _FIRST
     _qs = _song_query_variants(phrase)[:3]
-    _futs = {_SONG_POOL.submit(_search_web, q, 8, False): i for i, q in enumerate(_qs)}
+    _futs = {_SONG_POOL.submit(_search_web, q, 8, False, allow_fallback=False): i for i, q in enumerate(_qs)}   # بدون فالبکِ خواننده (≈4.8s معطلی)
     _by_idx, _pend, _t_end = {}, set(_futs), time.time() + 12
     while _pend and time.time() < _t_end:
         _done, _pend = _fwait(_pend, timeout=max(0.1, _t_end - time.time()), return_when=_FIRST)
@@ -44427,7 +44452,8 @@ def _voice_gemini_race(audio: bytes, mime: str, profile: str, per_timeout: float
     except Exception:
         pass
     data_b64 = _b64.b64encode(audio).decode("ascii")
-    stagger = VOICE_TRIGGER_STAGGER if stagger is None else stagger
+    stagger = min(VOICE_TRIGGER_STAGGER if stagger is None else stagger, 1.5)   # مدل بعدی بعد از ≤1.5s (قبلاً 3–6s)
+    per_timeout = min(per_timeout, 12.0)                                         # هر تماس حداکثر 12s (قبلاً 22s)
     t_start = time.time()
     deadline = t_start + budget
     M, K = len(models), len(keys)
@@ -44453,6 +44479,7 @@ def _voice_gemini_race(audio: bytes, mime: str, profile: str, per_timeout: float
                 r = _vx_post(key, model, _vx_body(model, data_b64, mime, profile, thinking=False), per_timeout)
         except requests.exceptions.Timeout:
             logger.warning(f"[VTRIG] gemini/{model} timeout ({per_timeout:.0f}s)")
+            _ai_cd_set(("gemini", model), 45, "VTRIG timeout/503")
             out.put(("fail", ""))
             return
         except requests.exceptions.ConnectionError as e:
@@ -44503,13 +44530,24 @@ def _voice_gemini_race(audio: bytes, mime: str, profile: str, per_timeout: float
         elif st == 429:
             _AI_MODEL_COOLDOWN[("gemini", model, key)] = time.time() + _AI_RATELIMIT_SEC
         elif st in (500, 502, 503, 504):
-            _AI_MODEL_COOLDOWN[("gemini", model)] = time.time() + _AI_BUSY_SEC
+            _ai_cd_set(("gemini", model), 45, "VTRIG timeout/503")
         logger.warning(f"[VTRIG] gemini/{model} status={st}")
         out.put(("fail", ""))
 
-    state = {"active": 0, "idx": 0}
+    state = {"active": 0, "idx": 0, "lite": False}
+
+    def _elig(c_) -> bool:
+        nowc_ = time.time()
+        return not (_AI_DEAD_KEYS.get(c_[0], 0) > nowc_
+                    or max(_AI_MODEL_COOLDOWN.get(("gemini", c_[1]), 0), _AI_MODEL_COOLDOWN.get(("gemini", c_[1], c_[0]), 0)) > nowc_)
 
     def _launch() -> bool:
+        if not state["lite"] and time.time() - t_start >= 2.4:
+            # flash-lite حداکثر ~2.5s بعد از شروع استارت می‌خورد: اولین کاندیدای lite سالم را جلوی صف بیاور
+            for j_ in range(state["idx"], len(cands)):
+                if "lite" in cands[j_][1].lower() and _elig(cands[j_]):
+                    cands.insert(state["idx"], cands.pop(j_))
+                    break
         while state["idx"] < len(cands):
             key, model = cands[state["idx"]]
             state["idx"] += 1
@@ -44520,6 +44558,8 @@ def _voice_gemini_race(audio: bytes, mime: str, profile: str, per_timeout: float
                 continue
             threading.Thread(target=_one, args=(key, model), daemon=True, name="vtrig-race").start()
             state["active"] += 1
+            if "lite" in model.lower():
+                state["lite"] = True
             return True
         return False
 
@@ -44527,7 +44567,10 @@ def _voice_gemini_race(audio: bytes, mime: str, profile: str, per_timeout: float
     _launch()
     while state["active"] > 0 and time.time() < deadline:
         try:
-            ev = out.get(timeout=max(0.2, min(stagger, deadline - time.time())))
+            _w = stagger
+            if not state["lite"]:                                  # تا lite استارت نخورده، انتظار را طوری کوتاه کن که از 2.5s رد نشود
+                _w = max(0.2, min(stagger, 2.5 - (time.time() - t_start)))
+            ev = out.get(timeout=max(0.2, min(_w, deadline - time.time())))
         except _q.Empty:
             if state["active"] < VOICE_TRIGGER_PARALLEL:
                 _launch()
@@ -54068,7 +54111,8 @@ def _ai_light_json(system_prompt: str, user_block: str, timeout: float, max_toke
                     # فقط خودِ کلید کول‌داون می‌شود (نه کل مدل)، تا کلیدهای سالمِ دیگرِ همین سرویس امتحان شوند
                     _ai_cd_set((provider, model, key), min(_AI_RATELIMIT_SEC, 60), "HTTP 429 (سهمیه/نرخ؛ فقط همین کلید)")
                 elif r.status_code in (500, 502, 503, 504):
-                    _ai_cd_set((provider, model), _AI_BUSY_SEC, f"HTTP {r.status_code} (شلوغ)")
+                    # 503 «high demand»: مدلِ شلوغ 45 ثانیه کنار برود تا پیام بعدی دوباره 3 ثانیه رویش نسوزد
+                    _ai_cd_set((provider, model), (45 if r.status_code == 503 else _AI_BUSY_SEC), f"HTTP {r.status_code} (شلوغ)")
                 else:
                     break
         if not _tried_keys:
