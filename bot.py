@@ -5552,6 +5552,48 @@ def _fam_web_search(query: str, limit: int = 8) -> list:
     return out
 
 
+def _fam_web_search_music(query: str, limit: int = 8) -> list:
+    """سرچِ مخصوصِ آهنگ → [(لینک, عنوانِ نتیجه)] — با موتورهایی که واقعاً کار می‌کنند.
+
+    چرا جدا؟ موتورِ عمومیِ ربات روی این سرور خراب است: SearXNG مرده (connection refused)،
+    یاهو ۵۰۰ میدهد، موژیک ۴۰۳ میدهد و فیدِ RSSِ بینگ برای *هر* کوئری نتیجهٔ بی‌ربط
+    («DO | English meaning - Cambridge Diction») برمی‌گرداند. نتیجه: سرچِ «Do You Love Me
+    Sufian Bouhrara» به «Do - Wikipedia» می‌رسد و آهنگ هیچ‌وقت پیدا نمی‌شود.
+
+    اینجا اول از همه DDG (که روی این سرور سالم است) و بینگِ خواننده امتحان می‌شود؛ نتیجه‌های
+    بی‌ربط (که ربطشان با عنوانِ آهنگ سنجیده می‌شود) کنار گذاشته می‌شوند."""
+    query = _fam_zq(query)
+    rows = []
+    for u, t in _fam_ddg(query, max(limit, 6)):
+        if u not in [x[0] for x in rows]:
+            rows.append((u, t))
+    if len(rows) < limit:
+        for u, t in _fam_bing_reader(query, limit):
+            if u not in [x[0] for x in rows]:
+                rows.append((u, t))
+    if len(rows) < limit:
+        fn = globals().get("_search_web")
+        if callable(fn):
+            try:
+                for r in (fn(query, limit * 2, allow_fallback=False) or []):
+                    if isinstance(r, dict):
+                        u = (r.get("href") or r.get("url") or "").strip()
+                        t = (r.get("title") or r.get("body") or "").strip()
+                        if u and u not in [x[0] for x in rows]:
+                            rows.append((u, t[:250]))
+            except Exception as e:
+                _fam_log(f"موتورِ عمومی خطا: {type(e).__name__}: {str(e)[:90]}")
+    out, seen = [], set()
+    for u, t in rows:
+        if not u.startswith("http") or u in seen:
+            continue
+        if "/go/" in u or "duckduckgo.com/l/" in u:
+            continue                       # ریدایرکتِ DDG که بدون کوکی باز نمی‌شود
+        seen.add(u)
+        out.append((_fam_clean_url(u), t))
+    return out[:limit * 2]
+
+
 def _fam_web_candidates(query: str, titles: list, artists: list, deadline: float = 0.0,
                         limit: int = 6, min_score: float = 0.55, allow_variant: bool = False):
     """نتایجِ سرچِ وب ← کاندیداهای صفحه (همان فرمتِ کاندیدای سایت‌ها)."""
@@ -58817,7 +58859,10 @@ _FULLSONG_MIN_SCORE = 0.7
 _FULLSONG_BUDGET_SEC = 110
 # سقفِ خودِ شکار: کاربر نباید بیش از این منتظر بماند (بعدش پیش‌نمایشِ رسمی فرستاده می‌شود).
 # منابع هم‌زمان اجرا می‌شوند ⇒ این سقف = بدترین منبع، نه مجموعِ آنها.
-_FULLSONG_HUNT_SEC = int(_env_int_simple("FULL_SONG_HUNT_SEC", 45, 10, 180))
+_FULLSONG_HUNT_SEC = int(_env_int_simple("FULL_SONG_HUNT_SEC", 35, 10, 180))
+# چقدر قبل از فرستادنِ پیش‌نمایش، منتظرِ نسخهٔ کامل بمانیم (بعدش پیش‌نمایش می‌رود و
+# نسخهٔ کامل اگر پیدا شد، پیامِ دوم فرستاده می‌شود). کاربر نباید بی‌فایده منتظر بماند.
+_FULLSONG_FAST_WAIT_SEC = int(_env_int_simple("FULL_SONG_FAST_WAIT_SEC", 12, 3, 60))
 _FULLSONG_SEM = threading.Semaphore(2)
 # سایت‌های موزیک فارسی (ماژول fa_music.py)
 _FAMUSIC_ON = os.environ.get("FA_MUSIC", "1").strip().lower() not in ("0", "false", "off", "no")
@@ -59406,7 +59451,7 @@ def _fullsong_web_full(titles, artists, tmpd, deadline):
         if time.monotonic() > deadline - 14:
             break
         try:
-            rows = _fam_web_search(q, 10)
+            rows = _fam_web_search_music(q, 10)
         except BaseException as e:         # CancelledError هم BaseException است
             logger.info(f"[FULLSONG-WEB] سرچ خطا :: {_err_cause(e)}")
             rows = []
@@ -59573,7 +59618,7 @@ def _fullsong_browser_exact(titles, artists, tmpd, deadline):
         if time.monotonic() > deadline - 14:
             break
         try:
-            rows = _fam_web_search(q, 10)
+            rows = _fam_web_search_music(q, 10)
         except BaseException as e:
             logger.info(f"[BROWSER] سرچ خطا :: {_err_cause(e)}")
             rows = []
@@ -59586,6 +59631,7 @@ def _fullsong_browser_exact(titles, artists, tmpd, deadline):
                 continue
             # ربط: نتیجه‌ای که عنوانش اصلاً به آهنگ اشاره ندارد («Do - Wikipedia»،
             # «Goa bypolls») فقط وقتِ ربات را می‌خورد ⇒ جدا می‌شود تا آخر امتحان شود.
+            # عنوانِ خالی هم بی‌ربط حساب می‌شود (نتیجهٔ بی‌عنوان معمولاً صفحهٔ نامرتبط است).
             if _fs_browser_hay_ok(str(txt or ""), _tc, a0):
                 if u not in [x[0] for x in urls]:
                     urls.append((u, str(txt or "")[:200]))
@@ -59619,7 +59665,12 @@ def _fullsong_browser_exact(titles, artists, tmpd, deadline):
                 if st != 200 or not html:
                     continue
                 meta = _fam_parse_page_meta(html)
-                hay = " ".join([meta.get("og", ""), meta.get("title", ""), meta.get("desc", ""), txt])
+                # «خودِ صفحه» جدا از خلاصهٔ نتیجهٔ سرچ: اگر صفحه دربارهٔ آهنگِ دیگری است
+                # (مثلاً نتیجهٔ سرچ مرتبط بود ولی صفحه «آهنگِ دیگری» را نشان می‌دهد) ⇒ رد.
+                page_hay = " ".join([meta.get("og", ""), meta.get("title", ""), meta.get("desc", ""), u])
+                hay = page_hay + " " + str(txt or "")
+                if page_hay.strip() and not _fs_browser_hay_ok(page_hay, _tc, a0):
+                    continue
                 for m in (_fam_media_links(html, u) or []):
                     mu = m.get("url") if isinstance(m, dict) else m
                     if mu:
@@ -60044,14 +60095,15 @@ def _agent_t_send_song(st: "_AgentState", args: dict) -> str:
             else:
                 logger.info("[SONG-SEND] وقتِ کار کم است ⇒ شکارِ نسخهٔ کامل رد شد")
                 f_full = None
-            # ارسالِ آهنگِ آماده نباید منتظرِ لینک‌ها بماند: اول نسخهٔ کامل، بعد اپل (حداکثر ۵ ثانیه)، بعد لینک‌ها (حداکثر ۲ ثانیه)
+            # ── پیش‌نمایش زودهنگام: کاربر نباید تا پایانِ شکار (تا ۳۵ ثانیه) دستِ خالی بماند.
+            #    اگر پیش‌نمایشِ رسمی آماده است، همین حالا فرستاده می‌شود؛ اگر بعداً نسخهٔ کامل
+            #    پیدا شد، به‌صورت پیامِ دوم فرستاده می‌شود. اگر نسخهٔ کامل زودتر آمد، همان اول فرستاده می‌شود.
+            _full_wait = max(3.0, min(_dl - time.monotonic(), _FULLSONG_FAST_WAIT_SEC))
             if f_full is not None:
-                # سقفِ سخت: شکارِ نسخهٔ کامل هرگز نباید کارِ ربات را معطل کند.
-                # (قبلاً result() بدونِ timeout بود ⇒ ۸۸ ثانیه انتظار و در نهایت فقط پیش‌نمایش.)
                 try:
-                    _full = f_full.result(timeout=max(3.0, _dl - time.monotonic()))
+                    _full = f_full.result(timeout=_full_wait)
                 except _FutTimeout:
-                    logger.warning("[SONG-SEND] شکارِ نسخهٔ کامل به سقفِ زمان رسید ⇒ ادامه نمی‌دهیم")
+                    logger.info(f"[SONG-SEND] نسخهٔ کامل در {_full_wait:.0f}s آماده نشد ⇒ پیش‌نمایش فوری + شکار در پس‌زمینه")
                     _full = None
                 except Exception as e:
                     logger.warning(f"[SONG-SEND] full failed: {_err_cause(e)}")
@@ -60127,9 +60179,13 @@ def _agent_t_send_song(st: "_AgentState", args: dict) -> str:
                 if rr.status_code == 200 and 10_000 < len(rr.content) < 6_000_000:
                     ext = "m4a" if ".m4a" in hit["previewUrl"] else "mp3"
                     fname = _mkf_safe_name(f"{hit.get('artistName', '')} - {hit.get('trackName', '')}", ext)
+                    # اگر شکارِ نسخهٔ کامل هنوز در جریان است ⇒ «دارم دنبال نسخهٔ کامل می‌گردم»؛
+                    # وگرنه ⇒ «نسخهٔ کامل پیدا نشد» (وعدهٔ الکی ندهیم).
+                    _hunting = bool(f_full is not None and _full is None and _FULLSONG_ON)
                     cap = (html.escape(head, quote=False)
                            + ("\n🎁 این رو خودم برات انتخاب کردم" if pick else "")
-                           + ("\n⚠️ نسخهٔ کامل پیدا نشد؛ این پیش‌نمایش رسمی 30 ثانیه‌ای است" if _FULLSONG_ON else "")
+                           + ("\n⏳ دارم دنبالِ نسخهٔ کاملش هم می‌گردم…" if _hunting
+                              else ("\n⚠️ نسخهٔ کامل پیدا نشد؛ این پیش‌نمایش رسمی 30 ثانیه‌ای است" if _FULLSONG_ON else ""))
                            + "\n🎧 پیش‌نمایش رسمی 30 ثانیه‌ای (Apple Music)")
                     _cov = None
                     try:
@@ -60148,9 +60204,11 @@ def _agent_t_send_song(st: "_AgentState", args: dict) -> str:
                 if _dz:
                     _ddata, _dt, _da = _dz
                     fname = _mkf_safe_name(f"{_da or artist} - {_dt or title}", "mp3")
+                    _hunting2 = bool(f_full is not None and _full is None and _FULLSONG_ON)
                     cap = (html.escape(head, quote=False)
                            + ("\n🎁 این رو خودم برات انتخاب کردم" if pick else "")
-                           + ("\n⚠️ نسخهٔ کامل پیدا نشد؛ این پیش‌نمایش رسمی 30 ثانیه‌ای است" if _FULLSONG_ON else "")
+                           + ("\n⏳ دارم دنبالِ نسخهٔ کاملش هم می‌گردم…" if _hunting2
+                              else ("\n⚠️ نسخهٔ کامل پیدا نشد؛ این پیش‌نمایش رسمی 30 ثانیه‌ای است" if _FULLSONG_ON else ""))
                            + "\n🎧 پیش‌نمایش رسمی 30 ثانیه‌ای (Deezer)")
                     sent = _songsend_send_audio(st.msg.chat.id, st.msg.message_id, _ddata, fname, cap,
                                                 _dt or title, _da or artist, reply_markup=kb)
@@ -60177,6 +60235,46 @@ def _agent_t_send_song(st: "_AgentState", args: dict) -> str:
                     _th.Thread(target=_late_link_buttons, daemon=True, name="song-late-links").start()
                 except Exception as e:
                     logger.warning(f"[SONG-SEND] late link thread failed: {_err_cause(e)}")
+            # ── نسخهٔ کامل دیررس: اگر پیش‌نمایش زود فرستاده شد ولی نسخهٔ کامل بعداً آمد،
+            #    همان را به‌صورت پیامِ دوم می‌فرستیم (کاربر منتظرِ دستِ خالی نمانده).
+            if f_full is not None and _full is None and _FULLSONG_ON:
+                import threading as _th
+
+                def _late_full(_f=f_full, _cid=st.msg.chat.id, _anchor=st.msg.message_id, _hd=head, _hit=hit):
+                    try:
+                        full = _f.result(timeout=90)
+                    except Exception as e:
+                        logger.info(f"[SONG-SEND] نسخهٔ کاملِ دیررس هم پیدا نشد: {_err_cause(e) or type(e).__name__}")
+                        return
+                    if not full:
+                        return
+                    try:
+                        _ft, _fa = full["title"] or _hd, full["performer"] or ""
+                        try:
+                            _lt2, _la2 = _song_latinize(_ft, _fa)
+                            _ft = _lt2 or _ft
+                            _fa = _la2 or _fa
+                        except Exception:
+                            pass
+                        _fname = _mkf_safe_name(f"{_fa} - {_ft}", "mp3")
+                        _cap = (html.escape(_hd, quote=False)
+                                + "\n🎧 نسخهٔ کامل — منبع: " + html.escape(full["source"], quote=False))
+                        _cov = None
+                        try:
+                            if _hit and _hit.get("artworkUrl100"):
+                                _cov = _songsend_cover(_hit["artworkUrl100"])
+                        except Exception:
+                            _cov = None
+                        _msg = _songsend_send_audio(_cid, _anchor, full["data"], _fname, _cap, _ft, _fa, thumbnail=_cov)
+                        if _msg:
+                            logger.info(f"[SONG-SEND] نسخهٔ کاملِ دیررس فرستاده شد: {full['source']}")
+                    except Exception as e:
+                        logger.warning(f"[SONG-SEND] late full send failed: {_err_cause(e)}")
+
+                try:
+                    _th.Thread(target=_late_full, daemon=True, name="song-late-full").start()
+                except Exception as e:
+                    logger.warning(f"[SONG-SEND] late full thread failed: {_err_cause(e)}")
             try:
                 group_mem_add(st.msg.chat.id, sent.message_id, GROUP_AI_BOT_NAME, f"[موزیک] {head}",
                               reply_to=st.msg.message_id, is_bot=True)
