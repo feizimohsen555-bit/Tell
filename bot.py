@@ -31822,7 +31822,8 @@ def _mlink_songlink_page(url: str) -> dict:
         return {}
 
 
-_MLINK_SEARCH_FN = {"apple": _mlink_itunes, "deezer": _mlink_deezer, "soundcloud": _mlink_soundcloud,
+# ساوندکلود عمداً از جستجوی مستقیم حذف شد (نه client_id می‌گیرد نه سرچ می‌کند)؛ اگر لینکش از Odesli آمد همچنان می‌ماند
+_MLINK_SEARCH_FN = {"apple": _mlink_itunes, "deezer": _mlink_deezer,
                     "spotify": _mlink_spotify_api}
 
 
@@ -59334,7 +59335,7 @@ def _fs_skel_ratio(a: str, b: str) -> float:
 #   فایلِ «کامل» باید دستِ‌کم ۱.۵ مگابایت باشد (پیش‌نمایشِ ۳۰ ثانیه‌ایِ ۳۲۰ ≈ ۴۰۰KB است)
 #   و اگر ffmpeg باشد، دستِ‌کم ۵۵ ثانیه طول بکشد. هر چیز کوچک‌تر/کوتاه‌تر = دمو ⇒ رد.
 # «(feat. X)» / «(ft. X)» از اسمِ آهنگ ⇒ برای سرچ، «Do You Love Me (feat. Bendalys)» ⇒ «Do You Love Me»
-_FS_FEAT_RE = re.compile(r"\s*[\(\[][^()\[\]]*\b(?:feat|ft|featuring)\b[^()\[\]]*[\)\]]", re.I)
+_FS_FEAT_RE = re.compile(r"\s*[\(\[][^()\[\]]*\b(?:feat|ft|featuring|official)\b[^()\[\]]*[\)\]]", re.I)
 
 
 def _fs_clean_title(t: str) -> str:
@@ -59433,10 +59434,11 @@ def _fullsong_web_full(titles, artists, tmpd, deadline):
         if q and q not in queries:
             queries.append(q)
 
-    q_titles = list(t_all)
-    for t in list(t_all):                           # بدونِ «(feat. …)» هم سرچ می‌شود
-        c = _fs_clean_title(t)
-        if c and c != t and c not in q_titles:
+    # clean_title: کوئری‌های وب فقط با نسخهٔ تمیز (بدونِ «(feat. …)» / «(ft. …)» / «[Official …]») ساخته می‌شوند
+    q_titles = []
+    for t in t_all:
+        c = _fs_clean_title(t) or t
+        if c and c not in q_titles:
             q_titles.append(c)
     for t in q_titles:                              # نامِ فارسی ⇒ سایت‌های دانلودِ ایرانی
         for a in a_all:
@@ -59501,7 +59503,12 @@ def _fullsong_web_full(titles, artists, tmpd, deadline):
     # ── فیلترِ «کامل بودن» + «همین آهنگ بودن»
     #    دو سطح: ۱) سخت (نامِ فایل دقیقاً می‌خواند)  ۲) نرم (صفحه/نام به آهنگ اشاره دارد)
     seen_u = set()
-    soft_best = None
+    _dbg = []                       # علتِ ردشدنِ ۳ لینکِ اولی که ردشدند (یک خطِ کوتاه در لاگ)
+
+    def _rej(label, why):
+        if len(_dbg) < 3:
+            _dbg.append(f"{str(label or '')[:45]!r}: {why}")
+
     for mu, page_u, hay, src in cands:
         if time.monotonic() > deadline - 8:
             break
@@ -59510,14 +59517,18 @@ def _fullsong_web_full(titles, artists, tmpd, deadline):
         seen_u.add(mu)
         low = str(mu or "").lower()
         if not re.search(r"\.(mp3|m4a|opus|aac)(?:\?|#|$)", low):
+            _rej(mu.rsplit("/", 1)[-1], "پسوندِ صوتی ندارد")
             continue
         fname = _fam_fname_of(mu)
         if not fname:
+            _rej(mu.rsplit("/", 1)[-1], "بدونِ نامِ فایل")
             continue
         if _FULLSONG_BAD_FILE_RE.search(fname) or _FULLSONG_BAD_FILE_RE.search(low):
+            _rej(fname, "ریمیکس/بی‌ربط (نامِ فایل)")
             continue
         if _fam_archive_hit(hay, False):
             # فقط متن/عنوانِ صفحه بررسی می‌شود: مسیرِ خودِ فایل روی CDNها («/Music/…») گلچین نیست
+            _rej(fname, "گلچین/آرشیو (متنِ صفحه)")
             continue
         hard_name = _fam_name_matches(fname, t_match)
         if not hard_name:
@@ -59526,16 +59537,21 @@ def _fullsong_web_full(titles, artists, tmpd, deadline):
             hard_name = any(_fs_skel_ratio(w, t) >= 0.8 for w in _fw for t in t_match)
         soft_name = _fs_browser_hay_ok(hay, t_all[0], (a_all[0] if a_all else ""))
         if not (hard_name or soft_name):
+            _rej(fname, "نامِ فایل/صفحه با آهنگ نمی‌خواند")
             continue
         logger.info(f"[FULLSONG-WEB] نامزد: {fname[:60]!r} ← {src[:50]} "
                     f"({'نام' if hard_name else 'نرم'})")
+        # Referer=آدرسِ صفحه + User-Agent داخلِ _fam_direct_mp3 فرستاده می‌شود.
+        # HTTP 200 + بالای ۳۰۰KB + غیر HTML ⇒ مستقیم قبول (کفِ پیش‌فرضِ ۱٫۲MB آن تابع اینجا ۳۰۰KB است).
         try:
             dl = _fam_direct_mp3(mu, tmpd, page_u or src,
-                                 min(_FULLSONG_DL_MAX_BYTES, _FULLSONG_MAX_BYTES), deadline)
+                                 min(_FULLSONG_DL_MAX_BYTES, _FULLSONG_MAX_BYTES), deadline,
+                                 min_bytes=300_000)
         except BaseException as e:
             logger.info(f"[FULLSONG-WEB] دانلود خطا :: {_err_cause(e)}")
             dl = None
         if not dl:
+            _rej(fname, "دانلود رد شد (غیر-۲۰۰ / HTML / زیر ۳۰۰KB / قطع)")
             continue
         path, size = dl[0], int(dl[1] or 0)
         dur = 0.0
@@ -59545,31 +59561,27 @@ def _fullsong_web_full(titles, artists, tmpd, deadline):
             dur = 0.0
         if dur and dur > _FULLSONG_MAX_SEC:
             logger.info(f"[FULLSONG-WEB] مدت {dur:.0f}s ⇒ بیش از سقف، رد شد")
+            _rej(fname, f"مدت {dur:.0f}s بیش از سقف")
+            try:
+                os.remove(path)
+            except OSError:
+                pass
             continue
-        if hard_name:
-            # سطحِ سخت: همان فیلترهای قبلی (حجمِ کامل + مدتِ کامل)
-            if size < _FULLSONG_MIN_FULL_BYTES:
-                logger.info(f"[FULLSONG-WEB] حجم {size // 1024}KB ⇒ احتمالاً دمو/نمونه، رد شد")
-                continue
-            if dur and dur < _FULLSONG_MIN_FULL_SEC:
-                logger.info(f"[FULLSONG-WEB] مدت {dur:.0f}s ⇒ دمو/تیزر، رد شد")
-                try:
-                    os.remove(path)
-                except OSError:
-                    pass
-                continue
-            host = _fam_host(mu)
-            logger.info(f"[FULLSONG-WEB] ✔ {host} · {size // 1024}KB · {dur:.0f}s · {fname[:50]!r}")
-            return (path, t_all[0], (a_all[0] if a_all else ""), f"وب ({host})")
-        # سطحِ نرم: نتیجهٔ اپل/دیزر/شزم را «عیناً» برده‌ایم؛ اگر صفحه همان آهنگ را نشان می‌دهد،
-        # فایلِ کوچک‌تر هم ارزشِ فرستادن دارد (باز بهتر از «هیچ فایلی نفرست»).
-        if soft_best is None and size >= _FULLSONG_MIN_SOFT_BYTES:
-            soft_best = (path, size, dur, fname, _fam_host(mu))
-    if soft_best:
-        path, size, dur, fname, host = soft_best
-        logger.info(f"[FULLSONG-WEB] ✔ (نرم) {host} · {size // 1024}KB · {dur:.0f}s · {fname[:50]!r}")
+        if dur and dur < _FULLSONG_MIN_FULL_SEC:
+            logger.info(f"[FULLSONG-WEB] مدت {dur:.0f}s ⇒ دمو/تیزر، رد شد")
+            _rej(fname, f"مدت {dur:.0f}s ⇒ دمو")
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+            continue
+        host = _fam_host(mu)
+        logger.info(f"[FULLSONG-WEB] ✔ {host} · {size // 1024}KB · {dur:.0f}s · {fname[:50]!r}"
+                    f"{'' if hard_name else ' (نرم)'}")
         return (path, t_all[0], (a_all[0] if a_all else ""), f"وب ({host})")
     logger.info("[FULLSONG-WEB] فایلِ کامل پیدا نشد")
+    logger.info("[FULLSONG-WEB-DBG] " + (" | ".join(_dbg) if _dbg else
+                f"هیچ لینکِ صوتیِ قابل‌بررسی نبود ({len(cands)} نامزد از {len(urls[:12])} صفحه)"))
     return None
 
 
@@ -59861,9 +59873,12 @@ def _fullsong_fetch(names, persian_hint: bool = False, deadline: float = 0.0, ex
             _plan.append(("مرورگر (عینِ نتیجهٔ اپل/دیزر/شزم)",
                           lambda d=_sub("br"): _fullsong_browser_exact(_exact_titles, _exact_artists, d, deadline)))
         _plan.append(("وب (سرچِ نامِ اپل)", lambda d=_sub("wf"): _fullsong_web_full(titles, artists, d, deadline)))
-        _plan.append(("YouTube (کلیپِ رسمی)", lambda d=_sub("yt"): _fullsong_yt(titles, artists, d, deadline)))
-        _plan.append((fa_label, lambda d=_sub("fa"): _fullsong_fa(titles, artists, d, deadline)))
-        _plan.append(("SoundCloud (دانلودِ آزادِ خودِ آپلودکننده)", lambda d=_sub("sc"): _fullsong_sc(titles, artists, d, deadline)))
+        # YouTube و SoundCloud عمداً حذف شدند (خواستِ کاربر): هیچ درخواستی به آن‌ها نمی‌رود و بودجه فقط صرفِ سرچِ وب می‌شود.
+        # fa-music (سایت‌های ایرانی) فقط وقتی اسم/خواننده حرفِ فارسی دارد؛ برای آهنگِ کاملاً لاتین همهٔ تمرکز روی وب + مرورگر است.
+        if any(_fa_rx.search(x or "") for x in (titles + artists)):
+            _plan.append((fa_label, lambda d=_sub("fa"): _fullsong_fa(titles, artists, d, deadline)))
+        else:
+            logger.info("[FULLSONG] نامِ کاملاً لاتین ⇒ fa-music اجرا نمی‌شود؛ تمرکز روی وب/مرورگر")
         _plan.append(("Internet Archive (مجوزِ آزاد)", lambda d=_sub("ia"): _fullsong_ia(titles, artists, d, deadline)))
         # سقفِ کلِ شکار: هرچقدر بودجه ماند، ولی نه بیش از این ⇒ کاربر منتظر نمی‌ماند
         _hunt_left = max(8.0, min(deadline - time.monotonic(), _FULLSONG_HUNT_SEC))
@@ -60098,7 +60113,14 @@ def _agent_t_send_song(st: "_AgentState", args: dict) -> str:
             # ── پیش‌نمایش زودهنگام: کاربر نباید تا پایانِ شکار (تا ۳۵ ثانیه) دستِ خالی بماند.
             #    اگر پیش‌نمایشِ رسمی آماده است، همین حالا فرستاده می‌شود؛ اگر بعداً نسخهٔ کامل
             #    پیدا شد، به‌صورت پیامِ دوم فرستاده می‌شود. اگر نسخهٔ کامل زودتر آمد، همان اول فرستاده می‌شود.
-            _full_wait = max(3.0, min(_dl - time.monotonic(), _FULLSONG_FAST_WAIT_SEC))
+            # دمو فقط وقتی کاربر صریحاً خواسته ⇒ هم فلگِ مدل و هم متنِ خودِ کاربر باید تأیید کنند
+            want_preview = bool(args.get("preview")) and bool(
+                re.search(r"نمونه|دمو|پیش ?نمایش|تیکه ?اوت|试听|试听|sample|preview|demo|30\s*ثانیه|بخشی ازش",
+                           _ai_norm_fa(st.question or ""), re.I))
+            # کاربر دمو نخواسته ⇒ هیچ پیش‌نمایشی در کار نیست؛ تا پایانِ بودجهٔ شکار منتظرِ نسخهٔ کامل می‌مانیم
+            # (وگرنه «انتظارِ کوتاه + پیش‌نمایشِ فوری» فقط برای کاربری است که خودش دمو خواسته)
+            _full_wait = max(3.0, min(_dl - time.monotonic(), _FULLSONG_FAST_WAIT_SEC)) if want_preview \
+                else max(3.0, _dl - time.monotonic())
             if f_full is not None:
                 try:
                     _full = f_full.result(timeout=_full_wait)
@@ -60163,16 +60185,9 @@ def _agent_t_send_song(st: "_AgentState", args: dict) -> str:
                     _cover = None
                 sent = _songsend_send_audio(st.msg.chat.id, st.msg.message_id, full["data"], _fname, cap,
                                             _ft, _fa, reply_markup=kb, timeout=180, thumbnail=_cover)
-        # دمو فقط وقتی کاربر صریحاً خواسته ⇒ هم فلگِ مدل و هم متنِ خودِ کاربر باید تأیید کنند
-        want_preview = bool(args.get("preview")) and bool(
-            re.search(r"نمونه|دمو|پیش ?نمایش|تیکه ?اوت|试听|试听|sample|preview|demo|30\s*ثانیه|بخشی ازش",
-                       _ai_norm_fa(st.question or ""), re.I))
-        # نسخهٔ کامل پیدا نشد ⇒ به‌جای «هیچی نفرست، فقط لینک بده»، خودِ فایلِ پیش‌نمایشِ رسمی
-        # فرستاده می‌شود (کاربر آهنگ خواسته بود؛ پیش‌نمایش هم فایلِ صوتیِ واقعی است، نه فقط لینک)
+        # پیش‌نمایش ۳۰ ثانیه‌ای فقط وقتی کاربر صریحاً خواسته (want_preview بالاتر)؛
+        # نسخهٔ کامل پیدا نشد و دمو هم نخواسته ⇒ فقط پیامِ «نتونستم بفرستم» + لینک‌ها (پایینِ همین تابع)
         _can_preview = bool(hit and hit.get("previewUrl"))
-        if sent is None and not want_preview:
-            want_preview = True
-            logger.info("[SONG-SEND] فایلِ کامل آماده نشد ⇒ پیش‌نمایش رسمی 30 ثانیه‌ای فرستاده می‌شود")
         if sent is None and want_preview and _can_preview:
             try:
                 rr = _songsend_preview_resp(hit["previewUrl"])
@@ -60217,6 +60232,7 @@ def _agent_t_send_song(st: "_AgentState", args: dict) -> str:
         if sent is not None:
             _agent_drop_wait(st)
             st.done, st.handled = True, True
+            _kbh = {"kb": kb}                  # کیبوردِ فعلیِ پیام؛ ویرایشِ کپشن باید آن را حفظ کند (وگرنه دکمه‌ها پاک می‌شوند)
             if _links_late and f_lnk is not None and not kb:   # آهنگ فوری رفت؛ دکمه‌های لینک بعداً روی همان پیام اضافه می‌شوند
                 import threading as _th
 
@@ -60228,6 +60244,7 @@ def _agent_t_send_song(st: "_AgentState", args: dict) -> str:
                         _lt, _kb = link_buttons_for(html.escape(_la.strip(), quote=False))
                         if _kb:
                             bot.edit_message_reply_markup(chat_id=_cid, message_id=_mid, reply_markup=_kb)
+                            _kbh["kb"] = _kb
                     except Exception as e:
                         logger.warning(f"[SONG-SEND] late link buttons failed: {_err_cause(e)}")
 
@@ -60240,12 +60257,27 @@ def _agent_t_send_song(st: "_AgentState", args: dict) -> str:
             if f_full is not None and _full is None and _FULLSONG_ON:
                 import threading as _th
 
-                def _late_full(_f=f_full, _cid=st.msg.chat.id, _anchor=st.msg.message_id, _hd=head, _hit=hit):
+                def _late_full(_f=f_full, _cid=st.msg.chat.id, _anchor=st.msg.message_id, _hd=head, _hit=hit,
+                               _sid=sent.message_id, _cap=cap):
+                    def _clear_hunt():
+                        # شکار تمام شد ⇒ خطِ «⏳ دارم دنبالِ نسخهٔ کاملش…» از کپشنِ پیام پیش‌نمایش پاک شود تا قفل نماند
+                        _line = "\n⏳ دارم دنبالِ نسخهٔ کاملش هم می‌گردم…"
+                        if not (_cap and _line in _cap):
+                            return
+                        try:
+                            bot.edit_message_caption(caption=_cap.replace(_line, "")[:1000], chat_id=_cid,
+                                                     message_id=_sid, parse_mode="HTML",
+                                                     reply_markup=_kbh.get("kb"))
+                        except Exception as e:
+                            logger.info(f"[SONG-SEND] پاک‌کردنِ کپشنِ معلق نشد: {_err_cause(e) or type(e).__name__}")
+
                     try:
                         full = _f.result(timeout=90)
-                    except Exception as e:
+                    except BaseException as e:
                         logger.info(f"[SONG-SEND] نسخهٔ کاملِ دیررس هم پیدا نشد: {_err_cause(e) or type(e).__name__}")
+                        _clear_hunt()
                         return
+                    _clear_hunt()
                     if not full:
                         return
                     try:
