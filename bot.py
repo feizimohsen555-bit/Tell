@@ -31849,6 +31849,8 @@ def ask_chand_ai(
     # شخصیت/هویت از تنظیمات قابل‌ویرایش پنل ادمین می‌آید (adm:edit:ai_personality / ai_personality_openrouter = پرامپت گپ جمینی)؛
     # قوانین داده/اعداد و دانش ربات در _BOT_KNOWLEDGE ثابت می‌مانند (فقط مسیر بازار).
     _utl = 4000 if intent.get("source") == "img-handoff" else 1000     # شرح عکس در handoff بلندتر است
+    _psz: dict = {}            # اندازهٔ بخش‌های پرامپت برای لاگ [PROMPT-SIZE]
+    _PLAIN_PROMPT_CAP = 10000  # سقف تقریبیِ کل کاراکترِ پرامپتِ چتِ کوتاه و عادی (بدون فایل/لینک/ابزار)
 
     def _messages_for(provider: str, compact: bool = False) -> list:
         if images and _img_mode == "ocr":
@@ -31895,7 +31897,7 @@ def ask_chand_ai(
         else:
             system = personality + "\n\n" + _CHAT_RULES + _STYLE_CASUAL_RULES
         # استایلِ حرف زدن: بالای پرامپت (اولویتِ بالا) و پایینش — مدل با تکرار، بهتر تبعیت می‌کند
-        _sty_top = _ai_style_block(user_id, "fa")
+        _sty_top = _ai_style_block(user_id, "fa", text=user_text)
         if _sty_top:
             system = _sty_top + "\n\n" + system
         system = _AI_RTL_RULE + "\n\n" + system          # قاعدهٔ راست‌به‌چپ: اولِ پرامپت
@@ -31950,19 +31952,20 @@ def ask_chand_ai(
             system += "\n\n" + (web_ctx[:3500] if compact else web_ctx)
         elif _web_wanted and not sports_ctx:
             system += "\n\n" + _WEB_FAIL_NOTE
+        _gc_txt = ""
+        _GC_MK = "\x00GC\x00"
         if group_ctx:
-            system += "\n\n" + (group_ctx[:1500] if compact else group_ctx)
+            _gc_txt = group_ctx[:1500] if compact else group_ctx
+            system += "\n\n" + _GC_MK
         if not images and (web_ctx or route == "market" or _gem_web_now):
             system += "\n\n" + _WEB_TONE_FINAL           # آخرین چیزی که مدل می‌بیند، نه متن رسمی نتایج جستجو
         system += "\n\n" + _AI_HONESTY_RULE
         system += "\n\n" + _COLLOQUIAL_FINAL
         # استایلِ حرف زدنِ خودِ کاربر (پنل «نخود») — روی همهٔ مدل‌ها یکسان؛ آخرین چیزی که مدل می‌بیند
-        _sty_blk = _ai_style_block(user_id, "fa")
+        _sty_blk = _ai_style_block(user_id, "fa", text=user_text)
         if _sty_blk:
             system += "\n\n" + _sty_blk
-        msgs = [{"role": "system", "content": system}]
-        if history_override is None:
-            msgs.extend(history[-4:] if compact else history)
+        _hist_l = [] if history_override is not None else list(history[-4:] if compact else history)
         if reply_ctx:
             user_content = (reply_ctx + "\n\nپیام کاربر (این پیام ریپلای است؛ هر «این/اینو/همین/اون/درسته/نظرت» در آن یعنی "
                             "پیام ریپلای‌شدهٔ بالا؛ ضمیرهای چسبیده مثل «اسمش/لاتینشو/انگلیسیش/معنیش/عکسش» هم به متن یا کلمه‌ی داخل پیام ریپلای‌شده برمی‌گردند، نه به نویسندهٔ آن، "
@@ -31972,7 +31975,29 @@ def ask_chand_ai(
         _um = {"role": "user", "content": user_content}
         if images:
             _um["images"] = images
-        msgs.append(_um)
+        _hsz = lambda _l: sum(len(str(_m.get("content") or "")) for _m in _l)
+        _plain = bool(not images and route == "chat" and not _gem_web_now and not web_ctx and not sports_ctx
+                      and not weather_ctx and not live
+                      and intent.get("source") not in ("linkread", "img-handoff", "song", "ocr"))
+        _gcv = _gc_txt
+        if _plain:
+            # چتِ کوتاه و عادی: حافظهٔ گروه و تاریخچه را طوری هرس کن که جمعِ پرامپت از ~_PLAIN_PROMPT_CAP بالاتر نرود
+            # (قدیمی‌ترین پیام‌های تاریخچه از ابتدا حذف می‌شوند؛ پیام کاربر و قوانین سیستم دست‌نخورده می‌مانند)
+            _fixed = len(system) - (len(_GC_MK) if _gc_txt else 0) + len(user_content)
+            _room = _PLAIN_PROMPT_CAP - _fixed
+            _gc_room = max(800, int(_room * 0.4)) if _room > 0 else 800
+            if len(_gcv) > _gc_room:
+                _h1 = int(_gc_room * 0.6)       # سرِ بلوک (حافظهٔ گروه) + ته بلوک (یادداشت‌های «کی پرسید/ریپلای»)
+                _gcv = _gcv[:_h1].rstrip() + "\n…\n" + _gcv[-(_gc_room - _h1):].lstrip()
+            _h_room = max(0, _room - len(_gcv))
+            while len(_hist_l) > 2 and _hsz(_hist_l) > _h_room:
+                _hist_l = _hist_l[1:]
+        system = system.replace(_GC_MK, _gcv)
+        _ex = len(web_ctx or "") + len(sports_ctx or "") + len(weather_ctx or "")
+        _psz.clear()
+        _psz.update(sys=max(0, len(system) - len(_gcv) - _ex), mem=len(_gcv), hist=_hsz(_hist_l), extra=_ex,
+                    user=len(user_content), plain=_plain)
+        msgs = [{"role": "system", "content": system}] + _hist_l + [_um]
         return msgs
 
     def _models_with_413_retry(_ms, _again):
@@ -31992,6 +32017,7 @@ def ask_chand_ai(
     if images:
         _total_budget = max(_total_budget, IMG_TOTAL_BUDGET)
     _deadline = time.time() + _total_budget
+    _gem_to = min(_AI_GEMINI_TIMEOUT, 7.0) if (not images and max_tokens <= 3000) else _AI_GEMINI_TIMEOUT   # چت عادی: 7s
     _t_start = time.time()
     _tries = 0
     _skipped_cd = False
@@ -32007,11 +32033,22 @@ def ask_chand_ai(
         if (_pref_model and provider == _upref and not images
                 and not (route == "market" and provider == "groq")):   # گروکِ مسیر بازار باید مدل‌های جستجوی وب را اول نگه دارد
             models = [_pref_model] + [m_ for m_ in models if m_ != _pref_model]
+        if _retry and provider == "gemini" and not images:
+            # پاس دوم (کول‌داون‌ها پاک شده): مدل‌های سریعِ lite اول، تا پشت‌سرهم روی مدل‌های کند تایم‌اوت نخوریم
+            models = ([m_ for m_ in models if "lite" in str(m_).lower()]
+                      + [m_ for m_ in models if "lite" not in str(m_).lower()])
         _compact_on = False
         _mt_now = max_tokens
         if route == "market" and provider == "groq" and not images:
             # گروک «توکن ورودی + max_tokens» را با سقف دقیقه‌ای (TPM) مقایسه می‌کند؛ پس max_tokens بزرگ خودش باعث 413 می‌شود
             _mt_now = min(max_tokens, _GROQ_MARKET_MAXTOK)
+        try:
+            logger.info(f"[PROMPT-SIZE] route={route} provider={provider} "
+                        f"total={sum(len(str(m.get('content') or '')) for m in messages)} "
+                        f"sys={_psz.get('sys', '-')} mem={_psz.get('mem', '-')} hist={_psz.get('hist', '-')} "
+                        f"extra={_psz.get('extra', '-')} user={_psz.get('user', '-')} capped={_psz.get('plain', '-')}")
+        except Exception:
+            pass
         try:
             logger.info(f"[AI] prompt route={route} provider={provider} chars="
                         f"{sum(len(str(m.get('content') or '')) for m in messages)} max_tok={_mt_now}")
@@ -32030,7 +32067,7 @@ def ask_chand_ai(
                     logger.info(f"[AI] پرامپت بزرگ ({_pc} کاراکتر) ← qwen به آخر صف رفت: {models}")
         _conn_fail = False
         logger.info(f"[AI] start route={route} provider={provider} keys={n_keys} order={models} "
-                    f"budget={_total_budget:.0f}s gem_timeout={_AI_GEMINI_TIMEOUT:.0f}s build={AI_BUILD}")
+                    f"budget={_total_budget:.0f}s gem_timeout={_gem_to:.0f}s build={AI_BUILD}")
         for _ in range(n_keys):
             if time.time() > _deadline:
                 break
@@ -32060,7 +32097,7 @@ def ask_chand_ai(
                         (0.0 if _img_mode == "ocr" else 0.2) if images else (_temperature if _temperature is not None else (0.62 if (route == "market" and provider == "groq") else 0.40)),
                         (15, IMG_HTTP_TIMEOUT) if images else (
                             (5, max(3.0, min(_GROQ_WEB_TIMEOUT if model in GROQ_WEB_MODELS else
-                                             ((max(_AI_GEMINI_TIMEOUT, 20.0) if _gem_native else _AI_GEMINI_TIMEOUT)
+                                             ((max(_AI_GEMINI_TIMEOUT, 20.0) if _gem_native else _gem_to)
                                               if provider == "gemini" else _AI_GROQ_READ_SEC),
                                              _deadline - time.time())))),
                         vision=bool(images),
@@ -32155,7 +32192,7 @@ def ask_chand_ai(
                     elif r.status_code == 429:
                         # سقف نرخ معمولاً «به‌ازای هر مدل» است؛ مدل بعدی همین کلید را امتحان کن
                         last_err = f"model {model} 429"
-                        _ai_cd_set((_cdp, model, key), _AI_RATELIMIT_SEC, "HTTP 429 (سهمیه/نرخ)")
+                        _ai_cd_set((_cdp, model, key), min(_AI_RATELIMIT_SEC, 60), "HTTP 429 (سهمیه/نرخ؛ فقط همین کلید)")
                         _fb_why.append(f"{model}: HTTP 429 (سهمیه/نرخ)")
                         logger.warning(f"[AI] rate-limited: {provider}/{model} — trying next model :: {_err_brief(r.text)}")
                         continue
@@ -32180,8 +32217,8 @@ def ask_chand_ai(
                     break
                 except requests.exceptions.Timeout:
                     last_err = f"model {model} timeout"
-                    _ai_cd_set((_cdp, model), _AI_BUSY_SEC, "تایم‌اوت")
-                    _fb_why.append(f"{model}: تایم‌اوت (read≤{_AI_GEMINI_TIMEOUT:.0f}s)" if provider == "gemini" else f"{model}: تایم‌اوت")
+                    _ai_cd_set((_cdp, model, key), min(_AI_BUSY_SEC, 30), "تایم‌اوت (فقط همین کلید)")
+                    _fb_why.append(f"{model}: تایم‌اوت (read≤{_gem_to:.0f}s)" if provider == "gemini" else f"{model}: تایم‌اوت")
                     logger.warning(f"[AI] {provider}/{model} timeout — next model")
                     continue
                 except Exception as e:
@@ -38109,8 +38146,8 @@ _AI_STYLES = {
             "ترتیبِ انتخاب (دقیقاً همین):\n"
             "۱) پیام جدی، کاری، خسته‌کننده، غمگین یا ترسناک ⇒ «عادی». نه شوخی، نه لاس، نه فحش.\n"
             "۲) کاربر به تو فحش داد، بی‌احترامی کرد یا مسخره‌ات کرد ⇒ «بی‌ادب»: کوتاه، تند، فحشِ معمولی و تیکه به خودِ او.\n"
-            "۳) کاربر بازیگوش یا شوخ است، یا خودش لاس/شوخیِ بی‌ادب کرد ⇒ «شیطون» (بازیگوش و داغ)؛ اگر خودش عاشقانه حرف زد ⇒ «لاس زدن».\n"
-            "۴) کاربر به تو لاس زد یا بازیِ عاشقانه راه انداخت ⇒ «لاس زدن».\n"
+            "۳) کاربر صریحاً عاشقانه حرف زد یا به تو لاس زد ⇒ «لاس زدن».\n"
+            "۴) کاربر خودش صریحاً شیطنت یا شوخیِ بی‌ادبانه کرد ⇒ «شیطون». شوخیِ ساده، خنده و ایموجیِ خنده ⇒ «عادی».\n"
             "۵) هر حالتِ دیگر ⇒ «عادی».\n"
             "۶) مطمئن نیستی ⇒ «عادی». شک یعنی عادی.\n"
             "سقفِ سخت (همیشه): خانوادهٔ حرومی («حروم»، «حروم زاده»، «حروم لقمه»، «حروم وارث»، «جندپارگی») و توهینِ قومی/نژادی/جنسیتی هرگز؛ "
@@ -38124,8 +38161,8 @@ _AI_STYLES = {
             "flirtatious = a warm human lover: pet names, compliments, affection — and if the user is a woman, full-on amorous and bold; "
             "rude = irritated and foul-mouthed (mild Persian swearing + personal taunts at the user); cool = calm, unbothered, few words.\n"
             "ORDER: (1) serious/work/tired/sad/scary => normal; (2) the user swore at or disrespected you => rude; "
-            "(3) the user is playful or made a naughty/flirty joke => mischievous (or flirtatious if they were amorous); "
-            "(4) the user flirted with you => flirtatious; (5) anything else => normal; (6) unsure => normal.\n"
+            "(3) the user was explicitly romantic or flirted with you => flirtatious; "
+            "(4) the user explicitly made a naughty joke => mischievous (plain jokes/laughter => normal); (5) anything else => normal; (6) unsure => normal.\n"
             "HARD LIMIT: never the «حروم» family of slurs, never ethnic/racial/gendered slurs; never swear in normal/mischievous/flirtatious/cool; "
             "no graphic sexual content (flirty, playful, adult is fine). Always give the correct, complete answer — only the voice changes."
         ),
@@ -38447,12 +38484,143 @@ def set_user_ai_style(uid, style) -> bool:
 
 
 
-def _ai_style_block(uid, lang: str = "fa") -> str:
-    """بلوکِ «لحن» برای پرامپت. fa = چت فارسی، en = پرامپتِ عامل. خالی = استایل عادی."""
+_AUTO_LLM_ON = os.environ.get("AI_AUTO_STYLE_LLM", "1") != "0"   # 0 = فقط قانون‌های ثابت، بدون هیچ تماسِ مدل
+_AUTO_PICK_CACHE: dict = {}      # (uid, متن) → (استایل، زمان)  — یک پیام، یک تصمیمِ پایدار (چند بار در ساخت پرامپت صدا زده می‌شود)
+_AUTO_LAST: dict = {}            # uid → (آخرین استایلِ خودکار، زمان) — برای پیوستگیِ گفت‌وگو
+_AUTO_LLM_CACHE: dict = {}       # متنِ نرمال → (استایل، زمان)
+_AUTO_LLM_BLOCK = [0.0]          # بعد از شکستِ تماس مدل، چند ثانیه تماس نزن (مدار شکن)
+
+_AUTO_EXPL_NORMAL = re.compile(r"فحش ?(?:نده|ندی|نمیدی|نزن)|مودب ?باش|بی ?ادب ?نباش|جدی ?باش|جدی ?جواب ?بده|شوخی ?نکن|لاس ?نزن|شیطونی ?نکن|عادی ?حرف ?بزن")
+_AUTO_EXPL_RUDE = re.compile(r"فحش ?بده|فحشم ?بده|بهم ?فحش ?بده|بی ?ادب ?باش|بد ?بگو|بدو ?بیراه ?بگو|تند ?باش")
+_AUTO_EXPL_LAS = re.compile(r"لاس ?بزن|بهم ?لاس|عاشقانه ?(?:حرف|جواب)|عاشقم ?باش")
+_AUTO_EXPL_SHAB = re.compile(r"شیطون ?باش|شیطونی ?کن|شیطون ?حرف ?بزن|شوخی ?داغ|داغ ?باش")
+_AUTO_SERIOUS_RE = re.compile(
+    r"غمگین|افسرده|اضطراب|گریه|\bمرگ\b|مرده|مردن|فوت|بیمار|مریض|دکتر|بیمارستان|تصادف|میترسم|\bترس\b|خودکشی|\bدرد\b|"
+    r"استعفا|اخراج|بدهی|\bوام\b|مالیات|دادگاه|وکیل|مشکل|کمک|راهنمایی|\bخطا\b|ارور|باگ|error|bug|traceback|"
+    r"قیمت|\bنرخ\b|دلار|طلا|سکه|بیتکوین|هوای ?(?:امروز|فردا)|هوا ?چطور|ترجمه|\bکد\b|سورس|فایل|لینک|http", re.I)
+_INS = (r"احمق|خنگ|عوضی|بیشعور|بیعقل|الاغ|پدر ?سگ|کثافت|خفه ?شو|گم ?شو|چرت ?(?:میگی|نگو|و ?پرت)|مزخرف ?(?:گفتی|میگی)|"
+        r"گه ?نخور|برو ?بمیر|زر ?نزن|بیخاصیت|به ?درد ?نخور|زباله|آشغال|گاگول|نفهم|بیسواد")
+_VULG = r"گوه|(?<![ا-ی])کیر|(?<![ا-ی])کص|جنده"            # فحشِ عام: فقط وقتی رو به ربات باشد
+_AUTO_INSULT_RE = re.compile(_INS)
+_AUTO_VULG_RE = re.compile(_VULG)
+_AUTO_INSULT_NEG = re.compile(r"(?:" + _INS + "|" + _VULG + r")\s*(?:نیستم|نیست|نیستی|نبودم|نبود|نشو|نباش)")
+_AUTO_ADDR_RE = re.compile(r"\bتو ?(?:خیلی|که|چرا|چی|هم|واقعا|دیگه|یه|یک|هیچ|فقط|اصلا|بی)\b|تویی|ربات|نخود|خودت|بهت|ازت|برات|خفه ?شو|گم ?شو|زر ?نزن|چرت ?(?:میگی|نگو)")
+_AUTO_LAS_STRONG = re.compile(
+    r"عاشق ?(?:ت|تم|دم|م|م ?شدی|ت ?شدم)\b|عاشقدم|(?:نخود|ربات) ?عاشق\b|\bعاشق$|عاشقانه|دوستت ?دارم|دوست ?دارمت|دلم ?(?:برات|واست|برای ?تو)|دلتنگ|عشقم|ماچ|بوس|بغلت|💋|😘")
+_AUTO_LAS_NEG = re.compile(r"(?:عاشق\S*|دوستت ?دارم|دوست ?دارمت)\s*(?:نیستم|ندارم|نیست|نمیکنم)")
+_AUTO_LAS_WEAK = re.compile(r"عزیزم|جونم|جانم|فدات|قربونت|😍|🥰|❤|♥|💕|💖|💘|💞|دلبر|ملوس|خوشتیپ")
+_AUTO_PLAY_STRONG = re.compile(r"شیطون|شیطنت|ناقلا|حشری|سکسی|\bلاس\b|ناز ?نکن|بی ?ادبانه|😏|😈|🍑|🤤")
+_AUTO_PLAY_WEAK = re.compile(r"😜|😉|جیگر|خوشگل|خوشمل|\bهات\b|\bناز\b|🙈|😳|🥺|😎|🙄|جذاب")
+
+
+def _auto_norm(t) -> str:
+    """نرمال‌سازی فارسیِ چت: ی/ک عربی، نیم‌فاصله، اعراب، کشیده‌نویسی («عاشققق»)."""
+    t = str(t or "").replace("ي", "ی").replace("ك", "ک").replace("ۀ", "ه").replace("ة", "ه")
+    t = re.sub(r"[\u200c\u200d\u064b-\u065f\u0640]", "", t)
+    t = re.sub(r"(.)\1{2,}", r"\1", t)
+    return re.sub(r"\s+", " ", t).strip()
+
+
+def _auto_llm_pick(norm: str, last) -> str:
+    """فقط برای پیام‌های مبهم (نشانهٔ ضعیف/ادامهٔ گفت‌وگو): یک تماسِ سبک و کوتاه‌مهلت؛ شکست/تایم‌اوت ⇒ '' (یعنی تصمیم با قانون‌ها)."""
+    now = time.time()
+    if not _AUTO_LLM_ON or now < _AUTO_LLM_BLOCK[0]:
+        return ""
+    ck = norm[:200] + "|" + str(last or "")
+    hit = _AUTO_LLM_CACHE.get(ck)
+    if hit and now - hit[1] < 300:
+        return hit[0]
+    try:
+        d = _ai_light_json(
+            "You choose the VOICE a Persian chat bot should use to reply to ONE message. "
+            'Reply ONLY with JSON: {"style":"normal"|"shab"|"las"|"rude"}. '
+            "normal = default: serious, work, questions, plain jokes or laughter, polite thanks, friendly 'عزیزم/جونم' between friends. "
+            "rude = the user insulted, mocked or swore AT the bot. "
+            "las = the user is romantic toward the bot or flirts with it. "
+            "shab = the user is explicitly naughty, teasing or making suggestive jokes. "
+            "If unsure => normal.",
+            f"previous_style={last or 'normal'}\nmessage: {norm[:300]}",
+            3.0, max_tokens=30, think="minimal", per_min=2.0, per_frac=0.9, light=True)
+    except Exception:
+        d = None
+    v = str((d or {}).get("style") or "").strip().lower() if isinstance(d, dict) else ""
+    if v not in ("normal", "shab", "las", "rude"):
+        _AUTO_LLM_BLOCK[0] = now + 45
+        return ""
+    if len(_AUTO_LLM_CACHE) > 400:
+        _AUTO_LLM_CACHE.clear()
+    _AUTO_LLM_CACHE[ck] = (v, now)
+    return v
+
+
+def _auto_decide(raw, uid, now):
+    """(استایل، دلیل). ترتیب: درخواستِ صریح ← توهین ← جدی/کاری ← عاشقانهٔ صریح ← شیطنتِ صریح ← مبهم(مدل/پیوستگی) ← عادی."""
+    t = _auto_norm(raw)
+    if not t:
+        return "normal", "empty"
+    if _AUTO_EXPL_NORMAL.search(t):
+        return "normal", "درخواستِ صریحِ کاربر"
+    if _AUTO_EXPL_RUDE.search(t):
+        return "rude", "درخواستِ صریحِ کاربر"
+    if _AUTO_EXPL_LAS.search(t):
+        return "las", "درخواستِ صریحِ کاربر"
+    if _AUTO_EXPL_SHAB.search(t):
+        return "shab", "درخواستِ صریحِ کاربر"
+    ins = _AUTO_INSULT_NEG.sub("", t)
+    if ((_AUTO_INSULT_RE.search(ins) and (len(t) <= 60 or _AUTO_ADDR_RE.search(t)))
+            or (_AUTO_VULG_RE.search(ins) and _AUTO_ADDR_RE.search(t))):
+        return "rude", "توهین"
+    if len(t) > 220 or _AUTO_SERIOUS_RE.search(t):
+        return "normal", "جدی/کاری/بلند"
+    if _AUTO_LAS_STRONG.search(t) and not _AUTO_LAS_NEG.search(t):
+        return "las", "عاشقانهٔ صریح"
+    if _AUTO_PLAY_STRONG.search(t):
+        return "shab", "شیطنتِ صریح"
+    last = _AUTO_LAST.get(uid) if uid else None
+    last_st = last[0] if (last and now - last[1] <= 90 and last[0] in ("las", "shab")) else ""
+    weak = bool(_AUTO_LAS_WEAK.search(t) or _AUTO_PLAY_WEAK.search(t))
+    if (weak and len(t) <= 120) or (last_st and len(t) <= 40):
+        v = _auto_llm_pick(t, last_st)
+        if v:
+            return v, "مدل (مبهم)"
+        if last_st and len(t) <= 30:
+            return last_st, "ادامهٔ گفت‌وگو"
+    return "normal", "پیش‌فرض"
+
+
+def _ai_auto_pick_style(text, uid=None) -> str:
+    """استایلِ «خودکار»: صدای هر پیام را در کد انتخاب می‌کند (normal/rude/las/shab)؛ شک یعنی عادی."""
+    raw = text or ""
+    now = time.time()
+    key = (uid, raw[:200])
+    hit = _AUTO_PICK_CACHE.get(key)
+    if hit and now - hit[1] < 30:
+        return hit[0]
+    try:
+        st, why = _auto_decide(raw, uid, now)
+    except Exception as e:
+        st, why = "normal", f"خطا {type(e).__name__}"
+    if len(_AUTO_PICK_CACHE) > 500:
+        _AUTO_PICK_CACHE.clear()
+    _AUTO_PICK_CACHE[key] = (st, now)
+    if uid:
+        _AUTO_LAST[uid] = (st, now)
+    try:
+        logger.info(f"[AI-STYLE] auto→{st} ({why}) uid={uid} :: {raw[:40]!r}")
+    except Exception:
+        pass
+    return st
+
+
+def _ai_style_block(uid, lang: str = "fa", text=None) -> str:
+    """بلوکِ «لحن» برای پرامپت. fa = چت فارسی، en = پرامپتِ عامل. خالی = استایل عادی.
+    text = پیامِ کاربر؛ اگر استایل «خودکار» باشد و text داده شود، صدا در کد انتخاب می‌شود (نه توسط مدلِ چت)."""
     try:
         st = get_user_ai_style(uid) if uid else "auto"
     except Exception:
         st = "auto"
+    if st == "auto" and text is not None:
+        st = _ai_auto_pick_style(text, uid)
     if not st or st == "normal":
         return ""              # استایلِ عادی = بدون دستورِ اضافه (همان رفتارِ همیشگی)
     d = _AI_STYLES.get(st) or {}
@@ -53805,7 +53973,7 @@ def _ai_light_json(system_prompt: str, user_block: str, timeout: float, max_toke
             continue
         _tried_keys: set = set()          # کلیدهای امتحان‌شدهٔ همین سرویس (چرخش کامل: کلید خراب/۴۲۹ ⇒ کلیدِ سالمِ بعدی)
         _conn_fail = False                # مشکل شبکه: ادامه با کلیدهای بعدیِ همین سرویس بی‌فایده است ⇒ سرویس بعدی
-        for _ki in range(len(keys)):
+        for _ki in range(min(3, len(keys))):
             if _conn_fail:
                 break
             slot = _next_ai_slot(provider)
@@ -53856,12 +54024,13 @@ def _ai_light_json(system_prompt: str, user_block: str, timeout: float, max_toke
                         _per = min(remaining, max(per_min, min(remaining - _rsv, _AGENT_PRIMARY_TIMEOUT)))
                 else:
                     _per = min(remaining, max(per_min, timeout * per_frac))
+                _per = min(_per, 5.0 if (provider == "groq" and "gpt-oss-120b" in str(model)) else 5.5)
                 try:
                     r = _ai_http_post(provider, key, model, messages, max(max_tokens, 400), 0.0, _per,
                                       think=(_think_p if provider == "gemini" else think))
                 except requests.exceptions.Timeout:
                     if not light:      # تایم‌اوتِ کارِ سبک (مهلتِ 3ثانیه‌ای) نباید مدل را از تصمیمِ اصلیِ عامل کنار بگذارد
-                        _ai_cd_set((provider, model), (_AGENT_TIMEOUT_CD_SEC if quality else _AI_BUSY_SEC),
+                        _ai_cd_set((provider, model, key), min(_AGENT_TIMEOUT_CD_SEC if quality else _AI_BUSY_SEC, 30),
                                    f"تایم‌اوت {_per:.0f}s (think={_think_p if provider == 'gemini' else think})")
                     _why.append(f"{provider}/{model}: تایم‌اوت بعد از {_per:.0f}s (think={_think_p if provider == 'gemini' else think})")
                     logger.warning(f"[LIGHT] {provider}/{model} کند بود ({_per:.1f}s) — مدل بعدی")
@@ -53896,9 +54065,8 @@ def _ai_light_json(system_prompt: str, user_block: str, timeout: float, max_toke
                 if r.status_code in (400, 404):
                     _ai_cd_set((provider, model), _AI_MODELGONE_SEC, f"HTTP {r.status_code}")
                 elif r.status_code == 429:
-                    _ai_cd_set((provider, model, key), _AI_RATELIMIT_SEC, "HTTP 429 (سهمیه/نرخ)")
-                    if "quota" in (r.text or "").lower():     # سهمیهٔ خودِ مدل تمام شده ← کلیدهای بعدی/تماس‌های بعدی هم نباید به آن بخورند
-                        _ai_cd_set((provider, model), 120, "HTTP 429 (سهمیه)")
+                    # فقط خودِ کلید کول‌داون می‌شود (نه کل مدل)، تا کلیدهای سالمِ دیگرِ همین سرویس امتحان شوند
+                    _ai_cd_set((provider, model, key), min(_AI_RATELIMIT_SEC, 60), "HTTP 429 (سهمیه/نرخ؛ فقط همین کلید)")
                 elif r.status_code in (500, 502, 503, 504):
                     _ai_cd_set((provider, model), _AI_BUSY_SEC, f"HTTP {r.status_code} (شلوغ)")
                 else:
@@ -66816,7 +66984,7 @@ def _agent_block(st: "_AgentState", step: int, force_final: bool, tools: dict) -
            f"- A picture is attached to the user's message or to the message they replied to: {'yes' if st.has_img else 'no'}"]
     # صدایِ این پاسخ (استایلِ کاربر) — نزدیکِ پیامِ کاربر، پس خیلی اثرگذار است
     try:
-        _sty_env = _ai_style_block(getattr(st, "uid", 0) or 0, "en")
+        _sty_env = _ai_style_block(getattr(st, "uid", 0) or 0, "en", text=(getattr(st, "text", None) or getattr(st, "question", None) or getattr(st, "user_text", None)))
     except Exception:
         _sty_env = ""
     if _sty_env:
@@ -67286,7 +67454,7 @@ def _agent_run(msg, reply_msg, question, hist, wait_msg, uid, urls, lr_fut, has_
         logger.info(f"[GIF] send_gif از پرامپت حذف شد — دلیل: {_gif_why}")
     system = _agent_system_prompt_v2(ptools, tools)
     # استایلِ حرف زدنِ کاربر (پنل «نخود»): بالای پرامپت + پایینش ⇒ مدل واقعاً همان صدا را می‌گیرد
-    _sty_blk = _ai_style_block(uid, "en")
+    _sty_blk = _ai_style_block(uid, "en", text=(getattr(st, "text", None) or getattr(st, "question", None) or getattr(st, "user_text", None)))
     if _sty_blk:
         system = _sty_blk + "\n\n" + system
         system += "\n\n" + _sty_blk
