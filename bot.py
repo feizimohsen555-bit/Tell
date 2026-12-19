@@ -57,6 +57,10 @@ NOKHOD BOT v5.0.8  (نخود)
   دانلود می‌کند؛ خودِ فایل کامل ارسال می‌شود و اسم سایت در کپشن می‌آید. راستی‌آزمایی هم با تگِ ID3 و با خواننده.
   اگر هیچ‌کدام نشد ← SoundCloud/آرشیو ← پیش‌نمایش 30 ثانیه‌ای + لینک‌ها
   (FULL_SONG=0 خاموشش می‌کند، FA_MUSIC=0 فقط سایت‌های فارسی)
+— «عیناً» (نامِ سرویس ⇒ مرورگر): وقتی آهنگ از اپل/دیزر/شزم شناسایی شد، همان عنوان و خواننده *بدونِ*
+  هیچ تبدیلی (نه ترجمه، نه لاتین‌سازی، نه حذفِ «(feat. …)») مستقیم به مرورگر می‌رود؛ مرورگر هرچه برگرداند،
+  اولین سایتی که لینکِ صوتی دارد گرفته و فایلش دانلود و فرستاده می‌شود. گیتِ تطبیقِ نامِ فایل هم «(feat. …)»
+  را نادیده می‌گیرد تا «Do You Love Me (feat. X)» با «Do You Love Me.mp3» یکی شمرده شود.
 — «بررسی و اصلاحِ فایل»: فایلِ پیوست‌شده (یا پروژهٔ زیپ) باز و اجرا می‌شود، باگ‌ها پیدا و اصلاح می‌شوند،
   نتیجه دوباره تست می‌شود و نسخهٔ اصلاح‌شده به‌صورت فایلِ قابل‌دانلود تحویل داده می‌شود
 — کار حرفه‌ای با کد و داده: فضای کارِ جدا برای هر گروه (خواندن/جست‌وجو/ویرایش/اجرای امنِ کد با سقفِ زمان و
@@ -5945,9 +5949,11 @@ def _fam_is_listing_url(url: str) -> bool:
     return len(segs) == 1 and segs[0] in _FAM_LISTING_SEGS
 
 
-def _fam_direct_mp3(url: str, out_dir: str, referer: str, max_bytes: int, deadline: float = 0.0):
+def _fam_direct_mp3(url: str, out_dir: str, referer: str, max_bytes: int, deadline: float = 0.0,
+                    min_bytes: int = 0):
     """دانلودِ مستقیمِ لینک .mp3 با Referer و User-Agent. فقط HTTP 200 + بالای ۳۰۰KB + غیر HTML (با '<' شروع نشود)
-    ← (مسیر، حجم) وگرنه None. هیچ فیلتر اسم/تگی اینجا اعمال نمی‌شود."""
+    ← (مسیر، حجم) وگرنه None. هیچ فیلتر اسم/تگی اینجا اعمال نمی‌شود.
+    min_bytes: کفِ حجمِ دلخواه (۰ = _FAM_DIRECT_MIN_BYTES). مسیرِ «مرورگر» با کفِ پایین‌تر کار می‌کند."""
     import requests as _rq
     if not os.path.isdir(out_dir):
         os.makedirs(out_dir, exist_ok=True)
@@ -5961,6 +5967,7 @@ def _fam_direct_mp3(url: str, out_dir: str, referer: str, max_bytes: int, deadli
     left = (deadline - time.monotonic()) if deadline else 60.0
     if left < 4:
         return None
+    _min_b = int(min_bytes or 0) or _FAM_DIRECT_MIN_BYTES
     for verify in (True, False):
         try:
             r = _rq.get(url, headers=hdr, stream=True, timeout=(8, min(30, max(5, left - 2))),
@@ -5980,7 +5987,7 @@ def _fam_direct_mp3(url: str, out_dir: str, referer: str, max_bytes: int, deadli
                 _cl = int(r.headers.get("Content-Length") or 0)
             except Exception:
                 _cl = 0
-            if 0 < _cl < _FAM_DIRECT_MIN_BYTES:
+            if 0 < _cl < _min_b:
                 _fam_log(f"دانلود مستقیم: فایل خیلی کوچک است ({_cl // 1024}KB) ⇒ نمونه/پیش‌نمایش، رد شد: {url[:90]}")
                 return None
             size, first = 0, True
@@ -6013,7 +6020,7 @@ def _fam_direct_mp3(url: str, out_dir: str, referer: str, max_bytes: int, deadli
                 r.close()
             except Exception:
                 pass
-        if size < _FAM_DIRECT_MIN_BYTES or (_cl and size < _cl * 0.98):      # کوچک یا نیمه‌کاره
+        if size < _min_b or (_cl and size < _cl * 0.98):      # کوچک یا نیمه‌کاره
             _fam_log(f"دانلود مستقیم: ناقص/کوچک ({size // 1024}KB از {_cl // 1024}KB) ⇒ رد شد")
             try:
                 os.remove(path)
@@ -35415,42 +35422,70 @@ def admin_keyboard() -> InlineKeyboardMarkup:
 
 # ============================================================
 # 📊 مدیریت محدودیت‌های گروه (پنل ادمین ← «📊 مدیریت محدودیت‌ها»)
-#   • سقفِ تعداد مطلبی که هر گروه با /سیو در حافظهٔ دائمی گروه (saved_memories) می‌تواند ذخیره کند، در دو سطح: «گروه عادی» و «گروه پرمیوم».
+#   منو = فهرست قابلیت‌ها (+ «⚙️ قوانین پرمیوم‌شدن گروه»). با زدن روی یک قابلیت دو گزینه می‌آید: «⭐ پرمیوم» و «👥 عادی»
+#   و هرکدام سقفِ خودش را دارد. هر قابلیتِ دارای سقف یک ردیف در GLIM_FEATURES دارد.
+#   ➕ قابلیتِ تازه = فقط یک ردیف به GLIM_FEATURES اضافه کن (پنل خودش دکمه و ادیتور می‌سازد) و در خودِ قابلیت
+#      سقف را با _glim_cap("<کلید>", chat_id) بخوان.
+#   • /سیو: سقفِ تعداد مطلبی که هر گروه در حافظهٔ دائمی گروه (saved_memories) می‌تواند ذخیره کند.
 #     پر که شد /سیوِ مطلبِ تازه رد می‌شود (مطلبِ قبلاً سیو‌شده قابل بازنویسی است و چیزی خودکار پاک نمی‌شود).
-#   • گروه پرمیوم = صاحبِ (سازندهٔ) گروه کاربر «پرو» باشد. ادمین‌های گروه سطح گروه را بالا نمی‌برند.
-#   • ذخیره: جدول settings (دیتابیس) — تغییرها اول «پیش‌نویس» می‌شوند و با دکمهٔ «💾 سیو» در دیتابیس می‌نشینند.
-#   • پیش‌فرض: عادی 300 (همان سقفِ قبلیِ ربات)، پرمیوم 1000.
+#   • گروه پرمیوم (فعلاً) = صاحبِ (سازندهٔ) گروه کاربر «پرو» باشد. ادمین‌های گروه سطح گروه را بالا نمی‌برند.
+#     (سامانهٔ پرمیومِ دعوت/دستور بعداً فقط باید در _glim_group_is_pro وصل شود؛ پنل و سقف‌ها همین می‌مانند.)
+#   • ذخیره: جدول settings (دیتابیس) — تغییرها اول «پیش‌نویس» می‌شوند و با دکمهٔ «/سیو» در دیتابیس می‌نشینند.
+#   • پیش‌فرض /سیو: عادی 300 (همان سقفِ قبلیِ ربات)، پرمیوم 1000. کلیدهای settings با نسخهٔ قبل یکی است.
 #   ضدتقلب:
 #     1) صاحب فقط از تلگرام (getChatAdministrators → creator) خوانده می‌شود، نه از ادعای کسی.
 #     2) دورهٔ انتظار (پیش‌فرض 24 ساعت): صاحبِ تازه تا این مدت اثری ندارد؛ پس «انتقال موقتِ گروه به یک پرو» جواب نمی‌دهد.
 #     3) هر صاحبِ پرو فقط برای N گروهِ قدیمی‌ترش (پیش‌فرض 3) سقفِ پرمیوم می‌گیرد.
 #     4) با تمام‌شدنِ اشتراکِ پروی صاحب، گروه ظرف ≤10 دقیقه به سطح عادی برمی‌گردد.
+#     5) شمارش و ذخیره زیر قفلِ هر گروه (pg_advisory_lock) انجام می‌شود؛ پس چند /سیوِ هم‌زمان از سقف رد نمی‌شوند.
 # ============================================================
-GLIM_KEYS = {
-    "free": ("glim_save_free", 300),
-    "pro": ("glim_save_pro", 1000),
-    "max": ("glim_pro_max_groups", 3),
-    "cool": ("glim_owner_cooldown_h", 24),
+GLIM_FEATURES = {
+    "save": {
+        "title": "💾 دستور سیو",
+        "unit": "مطلب",
+        "about": "حداکثر تعداد مطلبی که گروه با دستور /سیو می‌تونه توی حافظهٔ دائمی‌اش ذخیره کنه",
+        "free": ("glim_save_free", 300),
+        "pro": ("glim_save_pro", 1000),
+        "range": (1, 100000),
+    },
 }
-_GLIM_RANGE = {"free": (1, 100000), "pro": (1, 100000), "max": (1, 100), "cool": (0, 720)}
-_GLIM_TITLE = {
-    "free": "👥 سقف /سیو گروه عادی (تعداد مطلب)",
-    "pro": "⭐ سقف /سیو گروه پرمیوم (تعداد مطلب)",
-    "max": "🔢 حداکثر گروه پرمیوم برای هر صاحب",
-    "cool": "⏳ دورهٔ انتظار بعد از تغییر صاحب (ساعت)",
+# قوانینِ «گروه پرمیوم کِی پرمیوم حساب می‌شود» (برای همهٔ قابلیت‌ها مشترک)
+GLIM_RULES = {
+    "max": ("glim_pro_max_groups", 3, (1, 100), "🔢 حداکثر گروه پرمیوم برای هر صاحب", "گروه"),
+    "cool": ("glim_owner_cooldown_h", 24, (0, 720), "⏳ دورهٔ انتظار بعد از تغییر صاحب (ساعت)", "ساعت"),
 }
+
+
+def _glim_build_fields() -> dict:
+    """نام فیلد (بدون «:») ← مشخصات. فیلدِ قابلیت = «<قابلیت>_<free|pro>»؛ فیلدِ قانون = کلیدِ GLIM_RULES."""
+    out = {}
+    for fk, ft in GLIM_FEATURES.items():
+        for tier in ("free", "pro"):
+            key, default = ft[tier]
+            out[f"{fk}_{tier}"] = {
+                "key": key, "default": default, "range": ft["range"], "unit": ft["unit"],
+                "title": f"{ft['title']} — " + ("⭐ پرمیوم" if tier == "pro" else "👥 عادی"),
+                "feature": fk, "tier": tier,
+            }
+    for rk, (key, default, rng, title, unit) in GLIM_RULES.items():
+        out[rk] = {"key": key, "default": default, "range": rng, "unit": unit, "title": title,
+                   "feature": None, "tier": "rules"}
+    return out
+
+
+GLIM_FIELDS = _glim_build_fields()
 _GLIM_DRAFT: dict = {}                              # تغییرهای ذخیره‌نشده: field → مقدار
 _GLIM_TIER = TTLCache(maxsize=5000, ttl=600)        # group_id → پرمیوم است؟
 _GLIM_LOCK = threading.Lock()                       # TTLCache ترد‌سیف نیست
 
 
 def _glim_get(field: str) -> int:
-    key, default = GLIM_KEYS[field]
-    lo, hi = _GLIM_RANGE[field]
+    spec = GLIM_FIELDS[field]
+    lo, hi = spec["range"]
     try:
-        v = int(str(get_setting(key, str(default)) or default).strip())
+        v = int(str(get_setting(spec["key"], str(spec["default"])) or spec["default"]).strip())
     except (TypeError, ValueError):
-        v = default
+        v = spec["default"]
     return max(lo, min(hi, v))
 
 
@@ -35516,67 +35551,133 @@ def _glim_group_is_pro(gid) -> bool:
     return pro
 
 
-def _glim_save_cap(chat_id) -> int:
-    """سقفِ تعداد مطلبِ /سیو برای این گروه: پرمیوم (صاحبِ پرو) یا عادی."""
+def _glim_cap(feature: str, chat_id) -> int:
+    """سقفِ یک قابلیت برای این گروه: وجهِ پرمیوم یا عادی. هر خطایی ← عادی (امن)."""
+    tier = "free"
     try:
-        return _glim_get("pro" if _glim_group_is_pro(chat_id) else "free")
+        if _glim_group_is_pro(chat_id):
+            tier = "pro"
     except Exception as e:
-        logger.warning(f"[GLIM] cap lookup failed: {_err_cause(e)}")
-        return _glim_get("free")
+        logger.warning(f"[GLIM] cap lookup failed ({feature}): {_err_cause(e)}")
+    return _glim_get(f"{feature}_{tier}")
 
 
-def _glim_panel():
-    cur = {f: _glim_get(f) for f in GLIM_KEYS}
+def _glim_save_cap(chat_id) -> int:
+    """سقفِ تعداد مطلبِ /سیو برای این گروه."""
+    return _glim_cap("save", chat_id)
 
-    def val(f):
-        v = _GLIM_DRAFT.get(f, cur[f])
-        s = _fa_num(v)
-        return s + (" ✏️" if f in _GLIM_DRAFT and _GLIM_DRAFT[f] != cur[f] else "")
 
-    eff_free = _GLIM_DRAFT.get("free", cur["free"])
-    eff_pro = _GLIM_DRAFT.get("pro", cur["pro"])
-    warn = ""
-    if eff_pro < eff_free:
-        warn = "\n\n⚠️ سقفِ پرمیوم از سقفِ عادی کمتره!"
-    dirty = any(_GLIM_DRAFT.get(f, cur[f]) != cur[f] for f in GLIM_KEYS)
-    text = (
-        "📊 <b>مدیریت محدودیت‌ها</b>\n"
-        "حداکثر تعداد مطلبی که هر گروه با دستور /سیو می‌تونه توی حافظهٔ دائمی گروه ذخیره کنه\n\n"
-        f"{_GLIM_TITLE['free']}: <b>{val('free')}</b>\n"
-        f"{_GLIM_TITLE['pro']}: <b>{val('pro')}</b>\n\n"
-        "گروه پرمیوم = صاحبِ (سازندهٔ) گروه کاربر پرو باشه. ادمین‌های گروه سطح گروه رو بالا نمی‌برن.\n"
-        f"{_GLIM_TITLE['max']}: <b>{val('max')}</b>\n"
-        f"{_GLIM_TITLE['cool']}: <b>{val('cool')}</b>"
-        f"{warn}"
-        + ("\n\n💾 تغییرِ ذخیره‌نشده داری؛ «سیو» رو بزن." if dirty else "")
-    )
+# ---------- صفحه‌ها ----------
+# ناوبری: منو (فهرست قابلیت‌ها) ← صفحهٔ قابلیت (دو گزینه: ⭐ پرمیوم | 👥 عادی) ← ادیتورِ همان سقف
+def _glim_cur(field: str):
+    """(مقدار ذخیره‌شده، مقدار پیش‌نویس یا همان ذخیره‌شده)"""
+    cur = _glim_get(field)
+    return cur, _GLIM_DRAFT.get(field, cur)
+
+
+def _glim_val(field: str) -> str:
+    cur, new = _glim_cur(field)
+    return _fa_num(new) + (" ✏️" if new != cur else "")
+
+
+def _glim_dirty(fields=None) -> bool:
+    return any(f in _GLIM_DRAFT and _GLIM_DRAFT[f] != _glim_get(f) for f in (fields or GLIM_FIELDS))
+
+
+def _glim_parent_cb(field: str) -> str:
+    """دکمهٔ «برگشت» از ادیتورِ یک فیلد ← صفحهٔ همان قابلیت (یا صفحهٔ قوانین)."""
+    spec = GLIM_FIELDS[field]
+    return "adm:gl:rules" if spec["tier"] == "rules" else f"adm:gl:feat:{spec['feature']}"
+
+
+def _glim_view_of(field: str) -> str:
+    spec = GLIM_FIELDS[field]
+    return "rules" if spec["tier"] == "rules" else f"feat:{spec['feature']}"
+
+
+def _glim_menu_view():
+    lines = ["📊 <b>مدیریت محدودیت‌ها</b>\nیکی از قابلیت‌ها رو بزن تا سقفِ پرمیوم و عادی‌اش رو ببینی و تغییر بدی.\n"]
+    for fk, ft in GLIM_FEATURES.items():
+        lines.append(f"{ft['title']}: ⭐ <b>{_glim_val(f'{fk}_pro')}</b> ┊ 👥 <b>{_glim_val(f'{fk}_free')}</b> {ft['unit']}")
+    text = "\n".join(lines)
+    text += ("\n\n⭐ گروه پرمیوم = صاحبِ (سازندهٔ) گروه کاربر پرو باشه (ادمین‌های گروه سطح گروه رو بالا نمی‌برن)؛ 👥 بقیه عادی‌ان."
+             + ("\n\n💾 تغییرِ ذخیره‌نشده داری؛ وارد قابلیتش شو و «سیو» رو بزن." if _glim_dirty() else ""))
     kb = InlineKeyboardMarkup()
-    kb.row(btn("👥 سقف عادی", callback_data="adm:gl:set:free", style="primary"),
-           btn("⭐ سقف پرمیوم", callback_data="adm:gl:set:pro", style="primary"))
-    kb.row(btn("🔢 گروه پرمیوم/صاحب", callback_data="adm:gl:set:max", style="primary"),
-           btn("⏳ دورهٔ انتظار", callback_data="adm:gl:set:cool", style="primary"))
+    for fk, ft in GLIM_FEATURES.items():
+        kb.row(btn(ft["title"], callback_data=f"adm:gl:feat:{fk}", style="primary"))
+    kb.row(btn("⚙️ قوانین پرمیوم‌شدن گروه", callback_data="adm:gl:rules", style="primary"))
     kb.row(btn("◄ برگشت", callback_data="adm:main", style="danger"))
     return text, kb
 
 
+def _glim_feature_view(fk: str):
+    ft = GLIM_FEATURES[fk]
+    fp, ff = f"{fk}_pro", f"{fk}_free"
+    text = (f"📊 <b>{ft['title']}</b>\n<i>{ft['about']}</i>\n\n"
+            f"⭐ پرمیوم: <b>{_glim_val(fp)}</b> {ft['unit']}\n"
+            f"👥 عادی: <b>{_glim_val(ff)}</b> {ft['unit']}\n\n"
+            "کدوم رو تغییر می‌دی؟")
+    if _glim_cur(fp)[1] < _glim_cur(ff)[1]:
+        text += "\n\n⚠️ سقفِ پرمیوم از سقفِ عادی کمتره!"
+    dirty = _glim_dirty([fp, ff])
+    if dirty:
+        text += "\n\n💾 تغییرِ ذخیره‌نشده داری؛ روی همون گزینه بزن و «سیو» رو بزن."
+    kb = InlineKeyboardMarkup()
+    kb.row(btn("⭐ پرمیوم", callback_data=f"adm:gl:set:{fp}", style="primary"),
+           btn("👥 عادی", callback_data=f"adm:gl:set:{ff}", style="primary"))
+    if dirty:
+        kb.row(btn("↩️ لغو تغییرها", callback_data=f"adm:gl:reset:{fk}", style="danger"))
+    kb.row(btn("◄ برگشت", callback_data="adm:gl:menu", style="danger"))
+    return text, kb
+
+
+def _glim_rules_view():
+    text = (
+        "⚙️ <b>قوانین پرمیوم‌شدن گروه</b>\n"
+        "(برای همهٔ قابلیت‌ها مشترکه و جلوی تقلب رو می‌گیره)\n\n"
+        "گروه پرمیوم = صاحبِ (سازندهٔ) گروه کاربر پرو باشه. صاحب فقط از خودِ تلگرام خونده می‌شه.\n\n"
+        f"{GLIM_RULES['max'][3]}: <b>{_glim_val('max')}</b>\n"
+        f"{GLIM_RULES['cool'][3]}: <b>{_glim_val('cool')}</b>\n"
+        "<i>صاحبِ تازه تا پایان دورهٔ انتظار اثری نداره؛ و هر صاحبِ پرو فقط برای قدیمی‌ترین گروه‌هاش تا سقفِ بالا پرمیوم می‌گیره.</i>"
+        + ("\n\n💾 تغییرِ ذخیره‌نشده داری؛ روی مورد بزن و «سیو» رو بزن." if _glim_dirty(list(GLIM_RULES)) else "")
+    )
+    kb = InlineKeyboardMarkup()
+    kb.row(btn("🔢 گروه پرمیوم/صاحب", callback_data="adm:gl:set:max", style="primary"),
+           btn("⏳ دورهٔ انتظار", callback_data="adm:gl:set:cool", style="primary"))
+    if _glim_dirty(list(GLIM_RULES)):
+        kb.row(btn("↩️ لغو تغییرها", callback_data="adm:gl:reset:rules", style="danger"))
+    kb.row(btn("◄ برگشت", callback_data="adm:gl:menu", style="danger"))
+    return text, kb
+
+
+def _glim_view(view: str = "menu"):
+    """view: menu | rules | feat:<قابلیت>"""
+    if view == "rules":
+        return _glim_rules_view()
+    if view.startswith("feat:") and view[5:] in GLIM_FEATURES:
+        return _glim_feature_view(view[5:])
+    return _glim_menu_view()
+
+
+def _glim_panel():
+    """سازگاری با نسخهٔ قبل: صفحهٔ اصلیِ منو."""
+    return _glim_menu_view()
+
+
 def _glim_editor(field: str):
     """ادیتورِ یک سقف: مقدار ذخیره‌شده + مقدار جدید + دکمهٔ «/سیو» که فقط همین مورد را در دیتابیس می‌نویسد."""
-    cur = _glim_get(field)
-    new = _GLIM_DRAFT.get(field, cur)
-
-    def fmt(v):
-        return _fa_num(v)
-
+    cur, new = _glim_cur(field)
+    spec = GLIM_FIELDS[field]
     dirty = new != cur
-    text = (f"✏️ <b>{_GLIM_TITLE[field]}</b>\n\n"
-            f"مقدار ذخیره‌شده: <b>{fmt(cur)}</b>\n"
-            f"مقدار جدید: <b>{fmt(new)}</b>" + (" ← ذخیره نشده" if dirty else "") +
+    text = (f"✏️ <b>{spec['title']}</b>\n\n"
+            f"مقدار ذخیره‌شده: <b>{_fa_num(cur)}</b> {spec['unit']}\n"
+            f"مقدار جدید: <b>{_fa_num(new)}</b>" + (" ← ذخیره نشده" if dirty else "") +
             ("\n\nبرای ثبت در دیتابیس «/سیو» رو بزن." if dirty else "\n\nعدد جدید بفرست تا عوض بشه."))
     kb = InlineKeyboardMarkup()
     if dirty:
         kb.row(btn("/سیو", callback_data=f"adm:gl:save:{field}", style="success"))
     kb.row(btn("✏️ عدد دیگه", callback_data=f"adm:gl:set:{field}", style="primary"),
-           btn("◄ برگشت", callback_data="adm:gl:menu", style="danger"))
+           btn("◄ برگشت", callback_data=_glim_parent_cb(field), style="danger"))
     return text, kb
 
 
@@ -35585,8 +35686,8 @@ def _glim_show_editor(cid, mid, field):
     _x_show(cid, mid, t, kb)
 
 
-def _glim_show(cid, mid):
-    t, kb = _glim_panel()
+def _glim_show(cid, mid, view: str = "menu"):
+    t, kb = _glim_view(view)
     _x_show(cid, mid, t, kb)
 
 
@@ -35606,30 +35707,49 @@ def _glim_cb(call) -> bool:
         if act == "menu":
             _GLIM_DRAFT.clear()
             _glim_show(cid, mid)
-        elif act == "set" and arg in GLIM_KEYS:
-            lo, hi = _GLIM_RANGE[arg]
+        elif act == "feat" and arg in GLIM_FEATURES:
+            _glim_show(cid, mid, f"feat:{arg}")
+        elif act == "rules":
+            _glim_show(cid, mid, "rules")
+        elif act == "set" and arg in GLIM_FIELDS:
+            spec = GLIM_FIELDS[arg]
+            lo, hi = spec["range"]
             set_admin_state("glim_input", {"mid": mid, "field": arg})
-            hint = ""
             kb = InlineKeyboardMarkup()
-            kb.add(btn("◄ لغو", callback_data="adm:gl:menu", style="danger"))
+            kb.add(btn("◄ لغو", callback_data=_glim_parent_cb(arg), style="danger"))
             _x_show(cid, mid,
-                    f"{_GLIM_TITLE[arg]}\n\nمقدار ذخیره‌شده: <b>{_fa_num(_glim_get(arg))}</b>\n"
-                    f"یه عدد بین {_fa_num(lo)} تا {_fa_num(hi)} بفرست.{hint}", kb)
-        elif act == "save" and arg in GLIM_KEYS:
+                    f"{spec['title']}\n\nمقدار ذخیره‌شده: <b>{_fa_num(_glim_get(arg))}</b> {spec['unit']}\n"
+                    f"یه عدد بین {_fa_num(lo)} تا {_fa_num(hi)} بفرست.", kb)
+        elif act == "save" and arg in GLIM_FIELDS:
+            lo, hi = GLIM_FIELDS[arg]["range"]
             if arg not in _GLIM_DRAFT:
                 toast = "تغییری برای ذخیره نیست"
                 _glim_show_editor(cid, mid, arg)
+            elif not lo <= int(_GLIM_DRAFT[arg]) <= hi:
+                _GLIM_DRAFT.pop(arg, None)
+                toast, alert = "❌ مقدار خارج از بازه بود؛ لغو شد", True
+                _glim_show(cid, mid, _glim_view_of(arg))
             else:
-                set_setting(GLIM_KEYS[arg][0], str(int(_GLIM_DRAFT[arg])))      # → جدول settings در دیتابیس
+                set_setting(GLIM_FIELDS[arg]["key"], str(int(_GLIM_DRAFT[arg])))      # → جدول settings در دیتابیس
                 _GLIM_DRAFT.pop(arg, None)                             # فقط بعد از موفقیتِ نوشتن
                 with _GLIM_LOCK:
                     _GLIM_TIER.clear()                                 # سطح گروه‌ها با تنظیم جدید دوباره سنجیده شود
                 toast = "✅ در دیتابیس ذخیره شد"
-                _glim_show(cid, mid)
+                _glim_show(cid, mid, _glim_view_of(arg))
         elif act == "reset":
-            _GLIM_DRAFT.clear()
+            if arg == "rules":
+                for f in list(GLIM_RULES):
+                    _GLIM_DRAFT.pop(f, None)
+                view = "rules"
+            elif arg in GLIM_FEATURES:
+                for f in [f for f, s in GLIM_FIELDS.items() if s["feature"] == arg]:
+                    _GLIM_DRAFT.pop(f, None)
+                view = f"feat:{arg}"
+            else:
+                _GLIM_DRAFT.clear()
+                view = "menu"
             toast = "تغییرها لغو شد"
-            _glim_show(cid, mid)
+            _glim_show(cid, mid, view)
         else:
             toast = "؟"
     except Exception as e:
@@ -35651,17 +35771,19 @@ def _glim_handle_text(msg: types.Message):
         bot.delete_message(msg.chat.id, msg.message_id)
     except Exception:
         pass
-    if field not in GLIM_KEYS:
+    if field not in GLIM_FIELDS:
         clear_admin_state()
         return
     if raw.lower() in ("/cancel", "لغو", "بازگشت", "انصراف"):
         clear_admin_state()
         _GLIM_DRAFT.pop(field, None)
-        _glim_show(msg.chat.id, mid)
+        _glim_show(msg.chat.id, mid, _glim_view_of(field))
         return
     norm = raw.translate(str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")).replace(",", "").strip()
-    lo, hi = _GLIM_RANGE[field]
+    lo, hi = GLIM_FIELDS[field]["range"]
     try:
+        if not norm.isdigit():                          # فقط عددِ صحیحِ غیرمنفی (بدون + / _ / فاصله)
+            raise ValueError
         v = int(norm)
         if not lo <= v <= hi:
             raise ValueError
@@ -58300,7 +58422,8 @@ def _agent_t_hear_song(st: "_AgentState", args: dict) -> str:
             _t2, _a2 = _lys_parse_answer(ans)
             if _t2:
                 logger.info(f"[SONG-AUDIO] شناسایی شد ← ارسالِ آهنگ: {_a2!r} / {_t2!r}")
-                return _agent_t_send_song(st, {"title": _t2, "artist": _a2})
+                # «عیناً»: نامِ شزم/اپل بدونِ هیچ تبدیلی (نه ترجمه، نه حذفِ (feat. …)) به مرورگر می‌رود
+                return _agent_t_send_song(st, {"title": _t2, "artist": _a2, "_exact": True})
     except Exception as e:
         logger.warning(f"[SONG-AUDIO] زنجیرهٔ hear_song ← send_song ناموفق بود: {_err_cause(e)}")
     _agent_t_finish(st, {"text": ans})
@@ -58387,16 +58510,19 @@ def _songsend_itunes_pick(title: str, artist: str):
     lt, la = _song_latinize(title, artist) if title else (title, artist)
     terms = []
     _lt_c, _t_c = _fs_clean_title(lt or ""), _fs_clean_title(title or "")        # بدونِ «(feat. …)»: اپل اغلب فقط اسمِ ساده را دارد
-    for tt, aa in ((lt, la), (title, artist), (_lt_c, la), (_t_c, artist)):
-        term = f"{aa} {tt}".strip()
-        if term and term not in terms:
-            terms.append(term)
+    # هر جستجو = (عبارتِ جستجو، خواننده‌ای که باید در نتیجه باشد یا "" = آزاد)
+    # جستجوی «فقط با عنوان» لازم است: اپل گاهی خواننده را با املای دیگری می‌نویسد
+    # («Sufian» ↔ «Soufiane») و جستجوی «خواننده+عنوان» هیچ نتیجه‌ای نمی‌دهد ⇒ پیشنمایش هم از دست می‌رفت.
+    for tt, aa in ((lt, la), (title, artist), (_lt_c, la), (_t_c, artist),
+                   (_lt_c, ""), (_t_c, ""), (lt, ""), (title, "")):
+        term = f"{aa} {tt}".strip() if aa else tt
+        if term and (term, aa) not in terms:
+            terms.append((term, aa))
     title_norms = []                                      # عنوان جدا از خواننده مقایسه می‌شود (قبلاً «اسم+خواننده» یک‌جا ⇒ ترکِ اشتباهِ هم‌خواننده انتخاب می‌شد)
     for _x in (lt, title, _lt_c, _t_c):
         _n = _song_norm(_x or "")
         if _n and _n not in title_norms:
             title_norms.append(_n)
-    has_artist = bool(artist and str(artist).strip())
     want_artists = [x for x in (la, artist) if x and str(x).strip()]
     try:                                                  # املای فارسیِ خواننده (اگر ثبت شده) هم برای تطبیق
         _fa = _SONG_FA_NAMES.get(_song_fa_key(lt or "", la or "")) or {}
@@ -58405,7 +58531,11 @@ def _songsend_itunes_pick(title: str, artist: str):
     except Exception:
         pass
     best, best_s = None, 0.0
-    for term in terms:
+    for term, term_artist in terms:
+        # اگر جستجو «فقط با عنوان» بوده، خواننده را سخت‌گیرانه نمی‌سنجیم (املا فرق دارد)
+        # ولی باز هم کاملاً کنارش نمی‌گذاریم: آستانهٔ نرم‌تر، تا آهنگِ هم‌نامِ خوانندهٔ دیگر نیاید.
+        strict_artist = bool(term_artist) and bool(want_artists)
+        a_need = 0.65 if strict_artist else (0.55 if want_artists else 0.0)
         for cc in ("US",) + tuple(_MLINK_ITUNES_EXTRA):
             try:
                 r = _mlink_get("https://itunes.apple.com/search",
@@ -58427,7 +58557,7 @@ def _songsend_itunes_pick(title: str, artist: str):
                         continue
                     # خواننده (artistName ↔ la/artist): اگر artist خالی نیست، شباهتِ مستقل ≥ 0.65
                     a_sc = 1.0
-                    if has_artist:
+                    if want_artists:
                         a_sc = 0.0
                         for wa in want_artists:
                             wn = _song_norm(str(wa))
@@ -58438,10 +58568,10 @@ def _songsend_itunes_pick(title: str, artist: str):
                                 a_sc = max(a_sc, 0.9)    # همکاری/feat: «A & B» هم خوانندهٔ درست حساب شود
                         except Exception:
                             pass
-                        if a_sc < 0.65:
+                        if a_sc < a_need:
                             continue
                     t_rank = max(t_sc, 0.8) if words_ok else t_sc
-                    sc = (0.6 * t_rank + 0.4 * a_sc) if has_artist else t_rank
+                    sc = (0.6 * t_rank + 0.4 * a_sc) if want_artists else t_rank
                     if it.get("previewUrl"):
                         sc += 0.01                       # با برابری، ردیفِ دارای پیش‌نمایش
                     if sc > best_s:
@@ -58508,7 +58638,8 @@ def _songsend_deezer_preview(title: str, artist: str = ""):
         return None
     items = []
     _q2 = re.sub(r"\s+", " ", f"{artist} {_fs_clean_title(title)}").strip()          # بدونِ «(feat. …)»
-    for _q in dict.fromkeys([q, _q2]):
+    _q3 = _fs_clean_title(title)                                                    # فقط عنوان (املای خواننده ممکن است فرق کند)
+    for _q in dict.fromkeys([q, _q2, _q3]):
         try:
             r = _ai_session.get("https://api.deezer.com/search", params={"q": _q[:120], "limit": 8}, timeout=10)
             if r.status_code == 200:
@@ -58529,12 +58660,17 @@ def _songsend_deezer_preview(title: str, artist: str = ""):
         st = _song_norm(tt)
         sa = _song_norm(aa)
         sc = 0.0
+        t_exact = bool(want_t) and (st == want_t or want_t in st or st in want_t)
         if want_t and st:
-            sc += 0.6 if st == want_t else (0.4 if want_t in st or st in want_t else 0.0)
+            sc += 0.6 if t_exact else (0.4 if want_t in st or st in want_t else 0.0)
         if want_a and sa:
             sc += 0.4 if sa == want_a else (0.25 if want_a in sa or sa in want_a else 0.0)
         if not want_a:
             sc = max(sc, 0.5)
+        # املای خواننده در دیزر با شزَم/اپل فرق دارد («Sufian» ↔ «Soufiane») ⇒
+        # اگر عنوان دقیقاً یکی است، اختلافِ خواننده نباید پیش‌نمایش را حذف کند.
+        if t_exact and want_a and sa and want_a not in sa and sa not in want_a:
+            sc = max(sc, 0.72)
         if sc >= 0.7 and (best is None or sc > best[0]):
             best = (sc, pv, tt, aa)
     if not best:
@@ -59157,8 +59293,62 @@ def _fs_clean_title(t: str) -> str:
     return re.sub(r"\s{2,}", " ", _FS_FEAT_RE.sub("", str(t or ""))).strip()
 
 
+def _fs_core_titles(titles) -> list:
+    """هر عنوان + نسخهٔ «بدونِ (feat. …)»اش — برای تطبیقِ نامِ فایل.
+
+    «Do You Love Me (feat. Bendalys)» با نامِ فایلِ «Do You Love Me.mp3» باید بخواند؛
+    کلمهٔ feat/ft و اسمِ مهمان نباید گیتِ تطبیق را رد کنند."""
+    out = []
+    for t in (titles or []):
+        t = str(t or "").strip()
+        if not t:
+            continue
+        for v in (t, _fs_clean_title(t)):
+            if v and v not in out:
+                out.append(v)
+    return out
+
+
+def _fs_browser_hay_ok(hay: str, title: str, artist: str) -> bool:
+    """آیا متنِ صفحه/نتیجه به همان آهنگ اشاره دارد؟ (برای مسیرِ «اولین سایتِ نتیجه»)"""
+    h = re.sub(r"[^0-9a-z\u00c0-\u024f\u0600-\u06ff]+", " ", str(hay or "").lower())
+    h = " " + h + " "
+    keys = [w for w in re.split(r"[^0-9a-z\u00c0-\u024f\u0600-\u06ff]+", _fs_clean_title(title or "").lower())
+            if len(w) >= 4 and w not in ("feat", "featuring")]
+    if keys:
+        if sum(1 for k in keys if k in h) >= max(1, (len(keys) + 1) // 2):
+            return True
+    akeys = [w for w in re.split(r"[^0-9a-z\u00c0-\u024f\u0600-\u06ff]+", str(artist or "").lower()) if len(w) >= 4]
+    if akeys and sum(1 for k in akeys if k in h) >= max(1, len(akeys) // 2):
+        return True
+    return False
+
+
+def _fs_browser_token_overlap(cand, ref) -> bool:
+    """حداقلِ یک کلمهٔ کلیدیِ مشترک بین نامِ فایلِ کاندیدا و عنوان/خوانندهٔ مرجع.
+
+    جلوی فرستادنِ آهنگِ کاملاً متفاوت را می‌گیرد، ولی سخت‌گیریِ گیتِ اصلی را ندارد."""
+    stop = ("feat", "featuring", "with", "from", "song", "audio", "music", "download", "mp3", "m4a")
+
+    def _toks(s):
+        return [w for w in re.split(r"[^0-9a-z\u00c0-\u024f\u0600-\u06ff]+", str(s or "").lower())
+                if len(w) >= 4 and w not in stop]
+
+    ck = _toks(cand)
+    if not ck:
+        return False
+    rk = _toks(ref)
+    if not rk:
+        return False
+    hay = " " + " ".join(rk) + " "
+    return any(k in hay for k in ck)
+
+
 _FULLSONG_MIN_FULL_BYTES = 1_500_000
 _FULLSONG_MIN_FULL_SEC = 55
+# سطحِ نرم: نتیجهٔ اپل/دیزر/شزم را «عیناً» برده‌ایم و صفحه همان آهنگ را نشان می‌دهد؛
+# فایلِ کوچک‌تر از حدِ «کامل» هم پذیرفته می‌شود (باز بهتر از «هیچ فایلی نفرست»).
+_FULLSONG_MIN_SOFT_BYTES = 600_000
 _FULLSONG_BAD_FILE_RE = re.compile(
     r"(?:^|[^a-z])(?:preview|sample|demo|snippet|teaser|intro|ringtone|short|remix|mix|live|cover|karaoke|instrumental|edit)(?:[^a-z]|$)"
     r"|تیزر|نمونه|پیش.?نمایش|ریمیکس|میکس|کاور|لایو|زنده|بی.?کلام|تکه.?اوت|کوتاه|موزیک.?ویدیو|سینت|تست|audition",
@@ -59257,8 +59447,13 @@ def _fullsong_web_full(titles, artists, tmpd, deadline):
         cands.sort(key=lambda c: -_fam_quality(c[0]))
     except Exception:
         pass
+    # نامِ فایل باید با «عنوانِ بدونِ (feat. …)» هم بخواند: «Do You Love Me (feat. Bendalys)»
+    # با «Do You Love Me.mp3» یکی است ⇒ کلمهٔ feat/ft و اسمِ مهمان نباید گیت را رد کنند.
+    t_match = _fs_core_titles(t_all)
     # ── فیلترِ «کامل بودن» + «همین آهنگ بودن»
+    #    دو سطح: ۱) سخت (نامِ فایل دقیقاً می‌خواند)  ۲) نرم (صفحه/نام به آهنگ اشاره دارد)
     seen_u = set()
+    soft_best = None
     for mu, page_u, hay, src in cands:
         if time.monotonic() > deadline - 8:
             break
@@ -59276,12 +59471,16 @@ def _fullsong_web_full(titles, artists, tmpd, deadline):
         if _fam_archive_hit(hay, False):
             # فقط متن/عنوانِ صفحه بررسی می‌شود: مسیرِ خودِ فایل روی CDNها («/Music/…») گلچین نیست
             continue
-        if not _fam_name_matches(fname, t_all):
+        hard_name = _fam_name_matches(fname, t_match)
+        if not hard_name:
             # نامِ فایل ممکن است با املای دیگری باشد ⇒ آوایی هم امتحان می‌کنیم
             _fw = [w for w in _fam_tokens(fname) if len(w) >= 3]
-            if not any(_fs_skel_ratio(w, t) >= 0.8 for w in _fw for t in t_all):
-                continue
-        logger.info(f"[FULLSONG-WEB] نامزد: {fname[:60]!r} ← {src[:50]}")
+            hard_name = any(_fs_skel_ratio(w, t) >= 0.8 for w in _fw for t in t_match)
+        soft_name = _fs_browser_hay_ok(hay, t_all[0], (a_all[0] if a_all else ""))
+        if not (hard_name or soft_name):
+            continue
+        logger.info(f"[FULLSONG-WEB] نامزد: {fname[:60]!r} ← {src[:50]} "
+                    f"({'نام' if hard_name else 'نرم'})")
         try:
             dl = _fam_direct_mp3(mu, tmpd, page_u or src,
                                  min(_FULLSONG_DL_MAX_BYTES, _FULLSONG_MAX_BYTES), deadline)
@@ -59291,35 +59490,174 @@ def _fullsong_web_full(titles, artists, tmpd, deadline):
         if not dl:
             continue
         path, size = dl[0], int(dl[1] or 0)
-        if size < _FULLSONG_MIN_FULL_BYTES:
-            logger.info(f"[FULLSONG-WEB] حجم {size // 1024}KB ⇒ احتمالاً دمو/نمونه، رد شد")
-            continue
         dur = 0.0
         try:
             dur = float((_song_probe(path) or (0.0, False))[0] or 0.0)
         except Exception:
             dur = 0.0
-        if dur and dur < _FULLSONG_MIN_FULL_SEC:
-            logger.info(f"[FULLSONG-WEB] مدت {dur:.0f}s ⇒ دمو/تیزر، رد شد")
-            try:
-                os.remove(path)
-            except OSError:
-                pass
-            continue
         if dur and dur > _FULLSONG_MAX_SEC:
             logger.info(f"[FULLSONG-WEB] مدت {dur:.0f}s ⇒ بیش از سقف، رد شد")
             continue
-        host = _fam_host(mu)
-        logger.info(f"[FULLSONG-WEB] ✔ {host} · {size // 1024}KB · {dur:.0f}s · {fname[:50]!r}")
+        if hard_name:
+            # سطحِ سخت: همان فیلترهای قبلی (حجمِ کامل + مدتِ کامل)
+            if size < _FULLSONG_MIN_FULL_BYTES:
+                logger.info(f"[FULLSONG-WEB] حجم {size // 1024}KB ⇒ احتمالاً دمو/نمونه، رد شد")
+                continue
+            if dur and dur < _FULLSONG_MIN_FULL_SEC:
+                logger.info(f"[FULLSONG-WEB] مدت {dur:.0f}s ⇒ دمو/تیزر، رد شد")
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+                continue
+            host = _fam_host(mu)
+            logger.info(f"[FULLSONG-WEB] ✔ {host} · {size // 1024}KB · {dur:.0f}s · {fname[:50]!r}")
+            return (path, t_all[0], (a_all[0] if a_all else ""), f"وب ({host})")
+        # سطحِ نرم: نتیجهٔ اپل/دیزر/شزم را «عیناً» برده‌ایم؛ اگر صفحه همان آهنگ را نشان می‌دهد،
+        # فایلِ کوچک‌تر هم ارزشِ فرستادن دارد (باز بهتر از «هیچ فایلی نفرست»).
+        if soft_best is None and size >= _FULLSONG_MIN_SOFT_BYTES:
+            soft_best = (path, size, dur, fname, _fam_host(mu))
+    if soft_best:
+        path, size, dur, fname, host = soft_best
+        logger.info(f"[FULLSONG-WEB] ✔ (نرم) {host} · {size // 1024}KB · {dur:.0f}s · {fname[:50]!r}")
         return (path, t_all[0], (a_all[0] if a_all else ""), f"وب ({host})")
     logger.info("[FULLSONG-WEB] فایلِ کامل پیدا نشد")
     return None
 
 
-def _fullsong_fetch(names, persian_hint: bool = False, deadline: float = 0.0):
+def _fullsong_browser_exact(titles, artists, tmpd, deadline):
+    """«نتیجهٔ اپل/دیزر/شزم را عیناً ببر سرچ کن» — بدونِ افزودن یا کاستن.
+
+    اینجا هیچ تبدیلی انجام نمی‌شود: همان عنوان و همان خواننده‌ای که سرویس داده، بدونِ
+    حذفِ «(feat. …)»، بدونِ ترجمه/لاتین‌سازی/تطبیقِ سخت، مستقیم به موتورِ جستجوی وب می‌رود.
+    مرورگر هرچه برگرداند، اولین سایتی که لینکِ صوتی دارد گرفته می‌شود، فایلش دانلود و
+    فرستاده می‌شود. (کنترل‌ها فقط ضدِ «دمو/تیزر» است، نه ضدِ تطبیقِ سخت.)
+
+    → (مسیرِ فایل، اسمِ آهنگ، خواننده، نامِ سایت) | None"""
+    if not _FULLSONG_ON:
+        return None
+    t0 = str((titles or [""])[0] or "").strip()
+    a0 = str((artists or [""])[0] or "").strip()
+    if not t0:
+        return None
+    queries = []
+
+    def _add(q):
+        q = re.sub(r"\s+", " ", str(q or "")).strip()
+        if q and q not in queries:
+            queries.append(q)
+
+    if a0:
+        _add(f"{t0} {a0}")
+        _add(f"{t0} {a0} mp3")
+        _add(f"{a0} {t0} mp3 download")
+    _add(f"{t0} mp3 download")
+    # نسخهٔ «بدونِ (feat. …)» هم سرچ می‌شود: بیشترِ سایت‌ها نامِ ساده را می‌نویسند
+    _tc = _fs_clean_title(t0)
+    if _tc and _tc != t0:
+        if a0:
+            _add(f"{_tc} {a0} mp3")
+        _add(f"{_tc} mp3 download")
+    urls = []
+    for q in queries[:5]:
+        if time.monotonic() > deadline - 14:
+            break
+        try:
+            rows = _fam_web_search(q, 10)
+        except BaseException as e:
+            logger.info(f"[BROWSER] سرچ خطا :: {_err_cause(e)}")
+            rows = []
+        logger.info(f"[BROWSER] «{q[:70]}» → {len(rows or [])} نتیجه")
+        for u, txt in (rows or []):
+            u = str(u or "").strip()
+            if not u or _fam_skip_host(u):
+                continue
+            if "archive.org" in _fam_host(u):
+                continue
+            if u not in [x[0] for x in urls]:
+                urls.append((u, str(txt or "")[:200]))
+        if len(urls) >= 8:
+            break
+    if not urls:
+        logger.info("[BROWSER] هیچ نتیجه‌ای از سرچ نیامد")
+        return None
+    fallback = None
+    for u, txt in urls[:8]:
+        if time.monotonic() > deadline - 12:
+            break
+        cands = []
+        try:
+            if _FAM__DIRECT_AUDIO_RE.match(u):
+                cands.append((u, "", txt, u))
+            else:
+                st, html = _fam_fetch_page(u, "", deadline)
+                if st == 200 and html:
+                    meta = _fam_parse_page_meta(html)
+                    hay = " ".join([meta.get("og", ""), meta.get("title", ""), meta.get("desc", ""), txt])
+                    for m in (_fam_media_links(html, u) or []):
+                        mu = m.get("url") if isinstance(m, dict) else m
+                        if mu:
+                            cands.append((mu, u, hay, u))
+        except BaseException as e:
+            logger.info(f"[BROWSER] صفحه خطا :: {_err_cause(e)}")
+            continue
+        if not cands:
+            continue
+        for mu, page_u, hay, src in cands:
+            low = str(mu or "").lower()
+            if not re.search(r"\.(mp3|m4a|opus|aac)(?:\?|#|$)", low):
+                continue
+            fname = _fam_fname_of(mu)
+            if not fname or _FULLSONG_BAD_FILE_RE.search(fname) or _FULLSONG_BAD_FILE_RE.search(low):
+                continue
+            if _fam_archive_hit(hay, False):
+                continue
+            try:
+                dl = _fam_direct_mp3(mu, tmpd, page_u or src,
+                                     min(_FULLSONG_DL_MAX_BYTES, _FULLSONG_MAX_BYTES), deadline,
+                                     min_bytes=_FULLSONG_MIN_SOFT_BYTES)
+            except BaseException as e:
+                logger.info(f"[BROWSER] دانلود خطا :: {_err_cause(e)}")
+                dl = None
+            if not dl:
+                continue
+            path, size = dl[0], int(dl[1] or 0)
+            dur = 0.0
+            try:
+                dur = float((_song_probe(path) or (0.0, False))[0] or 0.0)
+            except Exception:
+                dur = 0.0
+            if dur and dur > _FULLSONG_MAX_SEC:
+                continue
+            if dur and dur < 20:
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+                continue
+            host = _fam_host(mu)
+            # اولویت با نتیجه‌ای که صفحه‌اش همان آهنگ را نشان می‌دهد
+            if _fs_browser_hay_ok(hay, t0, a0):
+                logger.info(f"[BROWSER] ✔ {host} · {size // 1024}KB · {dur:.0f}s · {fname[:50]!r}")
+                return (path, t0, a0, f"وب ({host})")
+            # «اولین نتیجه» فقط وقتی معتبر است که دستِ‌کم یک کلمهٔ مشترک داشته باشد؛
+            # وگرنه آهنگِ کاملاً متفاوتی فرستاده می‌شد.
+            if fallback is None and _fs_browser_token_overlap(fname, f"{t0} {a0}"):
+                fallback = (path, size, dur, fname, host)
+    if fallback:
+        path, size, dur, fname, host = fallback
+        logger.info(f"[BROWSER] ✔ (اولین نتیجه) {host} · {size // 1024}KB · {dur:.0f}s · {fname[:50]!r}")
+        return (path, t0, a0, f"وب ({host})")
+    logger.info("[BROWSER] فایلی از نتایج پیدا نشد")
+    return None
+
+
+def _fullsong_fetch(names, persian_hint: bool = False, deadline: float = 0.0, exact: bool = False):
     """names: [(title, artist), ...] ← dict(data, fname, source, title, performer) یا None (منبع پیدا نشد).
     persian_hint: بیت/درخواستِ اصلیِ کاربر فارسی بوده (حتی اگر اسم‌ها در مرحلهٔ شناسایی لاتین شده باشند).
-    deadline: سقفِ زمانیِ این شکار (۰ = پیش‌فرض) — تا کارِ کلِ ربات معطلِ شکار نشود."""
+    deadline: سقفِ زمانیِ این شکار (۰ = پیش‌فرض) — تا کارِ کلِ ربات معطلِ شکار نشود.
+    exact: نام‌ها از یک سرویسِ معتبر (اپل/دیزر/شزم) آمده‌اند ⇒ بدونِ ترجمه/لاتین‌سازی/تطبیقِ سخت
+    عیناً به «مرورگر» می‌روند."""
     if not _FULLSONG_ON:
         return None
     titles, artists = [], []
@@ -59331,10 +59669,18 @@ def _fullsong_fetch(names, persian_hint: bool = False, deadline: float = 0.0):
             artists.append(a)
     if not titles:
         return None
+    # «عیناً»: وقتی نام از اپل/دیزر/شزم آمده، دست‌کاریِ نام (ترجمهٔ فارسی، لاتین‌سازی) ممنوع است؛
+    # همان رشتهٔ اصلی نگه داشته می‌شود تا اول به مرورگر برسد. (جفتِ عنوان/خواننده با هم حفظ می‌شود.)
+    _first_pair = next(((t, a) for t, a in (names or []) if t), ("", ""))
+    _exact_pair = [_first_pair] if (exact and _first_pair[0]) else []
+    _exact_titles = [_first_pair[0]] if _first_pair[0] else list(titles[:1])
+    _exact_artists = [_first_pair[1]] if _first_pair[0] else list(artists[:1])
     # فقط لاتین/فینگلیش (مثل «Man Az Rah Oomadam / Moein»): هیچ نسخهٔ فارسی نیست ← _persian=False می‌شد و fa_music حتی
     # با پیدا کردن صفحهٔ درست، چون مقایسه با متن لاتین بود ردش می‌کرد. یک‌بار از Gemini نام فارسی را بگیر و اول لیست بگذار.
     import re as _re_fs
     _fa_rx = _re_fs.compile(r"[\u0600-\u06FF]")
+    # این دور فقط برای نام‌های تماماً لاتین است (فینگلیش ⇒ نامِ فارسی). اگر مدل صریحاً NONE گفت،
+    # دورِ دوم اجرا نمی‌شود (صرفه‌جوییِ زمان برای آهنگ‌های بین‌المللی).
     if not any(_fa_rx.search(x or "") for x in (titles + artists)):
         # مدل یک نامِ فارسی می‌دهد؛ ولی ممکن است آن را از روی «معنا» بسازد و اشتباه بگیرد
         # (مثل «Berkeh» → «برکت» به‌جای «برکه»). پس چند نامزد می‌گیریم و با مقایسهٔ آوایی
@@ -59371,6 +59717,8 @@ def _fullsong_fetch(names, persian_hint: bool = False, deadline: float = 0.0):
                     _cands.append((_t, _a))
             if _cands:
                 break
+            if re.search(r"\bNONE\b", _ans or "", re.I):
+                break                     # مدل صریحاً گفت آهنگِ فارسی نیست ⇒ دورِ دوم لازم نیست (صرفه‌جوییِ زمان)
         _best_t = max(_cands, key=lambda c: max((_fs_skel_ratio(c[0], x) for x in _lat_t), default=0.0)) if _cands else None
         _best_a = max(_cands, key=lambda c: max((_fs_skel_ratio(c[1], x) for x in _lat_a), default=0.0)) if _cands else None
         _r_t = max((_fs_skel_ratio(_best_t[0], x) for x in _lat_t), default=0.0) if _best_t else 0.0
@@ -59420,14 +59768,46 @@ def _fullsong_fetch(names, persian_hint: bool = False, deadline: float = 0.0):
         # اول «نتیجهٔ اپل را ببر سرچ کن» (سریع‌ترین راه به فایلِ کامل)، بعد سایت‌های موزیکِ فارسی،
         # بعد منابعِ آزادِ مجاز (SoundCloud / Internet Archive)
         chain = [("وب (سرچِ نامِ اپل)", _fullsong_web_full),
+                 ("YouTube (کلیپِ رسمی)", _fullsong_yt),
                  (fa_label, _fullsong_fa),
                  ("SoundCloud (دانلودِ آزادِ خودِ آپلودکننده)", _fullsong_sc),
                  ("Internet Archive (مجوزِ آزاد)", _fullsong_ia)]
+        if _exact_pair:
+            # مرحلهٔ اول: همان رشتهٔ اپل/دیزر/شزم، بدونِ هیچ تبدیلی، در مرورگر
+            chain = [("مرورگر (عینِ نتیجهٔ اپل/دیزر/شزم)", _fullsong_browser_exact),
+                     ("وب (سرچِ نامِ اپل)", _fullsong_web_full),
+                     ("YouTube (کلیپِ رسمی)", _fullsong_yt),
+                     (fa_label, _fullsong_fa),
+                     ("SoundCloud (دانلودِ آزادِ خودِ آپلودکننده)", _fullsong_sc),
+                     ("Internet Archive (مجوزِ آزاد)", _fullsong_ia)]
         for label, fn in chain:
             if time.monotonic() > deadline - 15:
                 break
             try:
-                if fn is _fullsong_fa:
+                if fn is _fullsong_browser_exact:
+                    # مرورگر با نامِ «عیناً» (نه نامِ ترجمه‌شده/لاتین‌شده)
+                    from concurrent.futures import ThreadPoolExecutor as _TPE
+                    _ex = _TPE(max_workers=1)
+                    try:
+                        _fut = _ex.submit(fn, _exact_titles, _exact_artists, tmpd, deadline)
+                        res = _fut.result(timeout=min(40, max(15, deadline - time.monotonic() - 5)))
+                    finally:
+                        _ex.shutdown(wait=False)
+                elif fn is _fullsong_yt:
+                    # یوتیوب پوشششِ بسیار بیشتری از سایت‌های دانلود دارد ⇒ ولی وقتِ زیادی می‌برد؛
+                    # فقط اگر بودجهٔ کافی مانده باشد اجرا می‌شود (تا ربات معطلِ شکار نماند).
+                    _left = deadline - time.monotonic()
+                    if _left < 40:
+                        logger.info("[FULLSONG] YouTube: بودجهٔ زمان کافی نیست ⇒ رد شد")
+                        continue
+                    from concurrent.futures import ThreadPoolExecutor as _TPE
+                    _ex = _TPE(max_workers=1)
+                    try:
+                        _fut = _ex.submit(fn, titles, artists, tmpd, deadline)
+                        res = _fut.result(timeout=min(60, max(20, _left - 5)))
+                    finally:
+                        _ex.shutdown(wait=False)
+                elif fn is _fullsong_fa:
                     # اگر ترد داخلیِ fa_music روی شبکه/DDGS گیر کند، بعد از ۴۸ ثانیه رها می‌شود
                     from concurrent.futures import ThreadPoolExecutor as _TPE
                     _ex = _TPE(max_workers=1)
@@ -59566,6 +59946,9 @@ def _agent_t_send_song(st: "_AgentState", args: dict) -> str:
 
     title, artist, phrase = _c("title", 90), _c("artist", 80), (_c("lyric", 300) or _c("line", 300))
     mood = _c("mood", 240)
+    # «عیناً»: نام از اپل/دیزر/شزم آمده ⇒ بدونِ ترجمه/لاتین‌سازی، همان رشته به مرورگر می‌رود.
+    # این پرچم فقط از داخلِ کد (hear_song / شناساییِ اپل) ست می‌شود، نه از argsِ مدل.
+    exact = bool(args.pop("_exact", False))
     _fa_req = bool(_SONG_FA_RE.search(f"{title} {artist} {phrase}"))   # اسم/خواننده/بیتی که کاربر گفته فارسی بوده؟
     named = bool(title) or len(phrase.split()) >= 2
     pick = (not named) and (bool(args.get("pick")) or bool(mood))
@@ -59587,11 +59970,26 @@ def _agent_t_send_song(st: "_AgentState", args: dict) -> str:
             t2, a2 = _lys_parse_answer(ident)
             unsure = "مطمئن نیستم" in ident
             title, artist = t2, (a2 or artist)
+            # این شناسایی از کاتالوگِ اپل‌موزیک آمده ⇒ نامش «عیناً» معتبر است
+            if title and not unsure:
+                exact = True
             logger.info(f"[SONG-SEND] شناسایی {phrase[:30]!r} ← {artist!r} / {title!r} unsure={unsure}")
         if not title:
             _agent_t_finish(st, {"text": ident if (ident and "«" not in ident) else _SONG_NOT_FOUND})
             return "done"
         head = _song_head(title, artist, sure=not unsure, fa_hint=_fa_req)
+        if exact:
+            # «عیناً»: کارت هم همان نامِ سرویس را نشان دهد (نه نامِ ترجمه/لاتین‌شده)؛
+            # نسخهٔ فارسی فقط اگر از قبل در کش باشد کنارش می‌آید.
+            head = f"«{title}»" + (f" از {artist}" if artist else "")
+            try:
+                _fa_known = _SONG_FA_NAMES.get(_song_fa_key(title, artist)) or {}
+                _ft = _fa_known.get("title_fa") or ""
+                _fa = _fa_known.get("artist_fa") or ""
+                if (_ft and _ft != title) or (_fa and _fa != artist):
+                    head += f" ({_ft or title} — {_fa or artist})"
+            except Exception:
+                pass
         try:
             _song_remember(head, phrase, st.uid)
             _mlink_remember(st.uid, title, [artist])
@@ -59623,7 +60021,14 @@ def _agent_t_send_song(st: "_AgentState", args: dict) -> str:
                 _it_t = str(_hit.get("trackName") or _hit.get("itunes_title") or "").strip()
                 _it_a = str(_hit.get("artistName") or _hit.get("itunes_artist") or "").strip()
                 if _it_t:
-                    _names = [(_it_t, _it_a)] + [n for n in _names if n != (_it_t, _it_a)]
+                    # نامِ «مرجع» برای مرورگر: در حالتِ «عیناً» همان رشتهٔ اولیهٔ اپل/دیزر/شزم،
+                    # وگرنه نامِ تأییدشدهٔ اپل (که ممکن است املای درست‌تری داشته باشد).
+                    _ref = (title, artist) if exact else (_it_t, _it_a)
+                    _names = [_ref] + [n for n in _names if n != _ref]
+            # «مرورگر» وقتی اجرا می‌شود که نام از یک سرویسِ معتبر آمده باشد (اپل/دیزر/شزم)
+            _use_browser = bool(exact) or bool(_hit)
+            if not _use_browser:
+                exact = False
             # سقفِ زمانِ شکار: هم بودجهٔ خودِ شکار، هم باقی‌ماندهٔ وقتِ کارِ ربات (تا ربات بی‌جواب نماند)
             _dl = time.monotonic() + _FULLSONG_BUDGET_SEC
             try:
@@ -59633,7 +60038,7 @@ def _agent_t_send_song(st: "_AgentState", args: dict) -> str:
             except Exception:
                 pass
             if _dl > time.monotonic() + 8:
-                f_full = _ex.submit(_fullsong_fetch, _names, _fa_req, _dl) if _FULLSONG_ON else None
+                f_full = _ex.submit(_fullsong_fetch, _names, _fa_req, _dl, _use_browser) if _FULLSONG_ON else None
             else:
                 logger.info("[SONG-SEND] وقتِ کار کم است ⇒ شکارِ نسخهٔ کامل رد شد")
                 f_full = None
@@ -70315,8 +70720,26 @@ def _sm_invalidate(chat_id: int) -> None:
         _SM_HAS_CACHE.pop(chat_id, None)
 
 
+class _SMCapFull(Exception):
+    """حافظهٔ دائمیِ گروه به سقف رسیده (زیر قفلِ گروه سنجیده شده)."""
+    def __init__(self, n: int, cap: int):
+        super().__init__(f"saved_memories full {n}/{cap}")
+        self.n, self.cap = n, cap
+
+
+def _sm_cap_full_text(chat_id: int, n: int, cap: int) -> str:
+    extra = ""
+    try:
+        if not _glim_group_is_pro(chat_id) and _glim_get("save_pro") > cap:
+            extra = f"\n(گروه‌هایی که صاحبشون کاربر پرمیومه تا {_fa_num(_glim_get('save_pro'))} مطلب می‌تونن ذخیره کنن.)"
+    except Exception:
+        pass
+    return (f"⛔ حافظهٔ دائمیِ این گروه پره ({_fa_num(n)} از {_fa_num(cap)} مطلب).\n"
+            f"با <code>/سیو حذف شماره</code> جا باز کن یا <code>/سیو لیست</code> رو ببین.{extra}")
+
+
 def _sm_upsert(chat_id: int, target_m, saved_by_name: str, saved_by_id, analysis: str,
-               keywords: str, transcript: str) -> dict:
+               keywords: str, transcript: str, cap=None) -> dict:
     """ذخیرهٔ یک پیام در حافظهٔ دائمی (اگر قبلاً با همین message_id سیو شده باشد، به‌روزرسانی می‌شود)."""
     mi = _mkf_media_of(target_m)
     media_type = (mi or {}).get("kind") or ""
@@ -70330,29 +70753,45 @@ def _sm_upsert(chat_id: int, target_m, saved_by_name: str, saved_by_id, analysis
     msg_ts = float(getattr(target_m, "date", None) or time.time())
     mid = getattr(target_m, "message_id", None)
     now = time.time()
+    # اتصال‌های استخر autocommit هستند؛ پس «شمارش ← درج» اتمی نیست و چند /سیوِ هم‌زمان (تحلیلِ هوش مصنوعی چند ثانیه
+    # طول می‌کشد) از سقف رد می‌شدند یا یک پیام دوبار ثبت می‌شد. قفلِ سشنِ هر گروه این دو را سریالی می‌کند.
+    _lk = (7311, int(chat_id) % 2147483647)
     with db_cursor() as c:
-        c.execute("SELECT id FROM saved_memories WHERE chat_id=%s AND message_id=%s", (chat_id, mid))
-        old = c.fetchone()
-        if old:
-            oid = int(old["id"] if isinstance(old, dict) else old[0])
-            c.execute(
-                "UPDATE saved_memories SET saved_ts=%s, sender_name=%s, sender_id=%s, saved_by_name=%s, "
-                "saved_by_id=%s, media_type=%s, file_id=%s, media_name=%s, body=%s, transcript=%s, "
-                "analysis=%s, keywords=%s WHERE id=%s",
-                (now, sender[:64], sender_id, saved_by_name[:64], saved_by_id, media_type, file_id,
-                 media_name, body, transcript[:2000], analysis, keywords, oid),
-            )
-        else:
-            c.execute(
-                "INSERT INTO saved_memories (chat_id, message_id, msg_ts, saved_ts, sender_name, sender_id, "
-                "saved_by_name, saved_by_id, media_type, file_id, media_name, body, transcript, analysis, keywords) "
-                "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id",
-                (chat_id, mid, msg_ts, now, sender[:64], sender_id, saved_by_name[:64], saved_by_id,
-                 media_type, file_id, media_name, body, transcript[:2000], analysis, keywords),
-            )
-            row = c.fetchone()
-            oid = int(row["id"] if isinstance(row, dict) else row[0])
-        # سقفِ هر گروه در _sm_do_save (قبل از تحلیل) اعمال می‌شود؛ مطلبِ قدیمی دیگر خودکار پاک نمی‌شود
+        c.execute("SELECT pg_advisory_lock(%s, %s)", _lk)
+        try:
+            c.execute("SELECT id FROM saved_memories WHERE chat_id=%s AND message_id=%s", (chat_id, mid))
+            old = c.fetchone()
+            if old:
+                oid = int(old["id"] if isinstance(old, dict) else old[0])
+                c.execute(
+                    "UPDATE saved_memories SET saved_ts=%s, sender_name=%s, sender_id=%s, saved_by_name=%s, "
+                    "saved_by_id=%s, media_type=%s, file_id=%s, media_name=%s, body=%s, transcript=%s, "
+                    "analysis=%s, keywords=%s WHERE id=%s",
+                    (now, sender[:64], sender_id, saved_by_name[:64], saved_by_id, media_type, file_id,
+                     media_name, body, transcript[:2000], analysis, keywords, oid),
+                )
+            else:
+                if cap is not None:                     # سقفِ نهایی: زیر قفل، درست قبل از درج
+                    c.execute("SELECT COUNT(*) AS n FROM saved_memories WHERE chat_id=%s", (chat_id,))
+                    _cr = c.fetchone()
+                    _cn = int(_cr["n"] if isinstance(_cr, dict) else _cr[0])
+                    if _cn >= int(cap):
+                        raise _SMCapFull(_cn, int(cap))
+                c.execute(
+                    "INSERT INTO saved_memories (chat_id, message_id, msg_ts, saved_ts, sender_name, sender_id, "
+                    "saved_by_name, saved_by_id, media_type, file_id, media_name, body, transcript, analysis, keywords) "
+                    "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id",
+                    (chat_id, mid, msg_ts, now, sender[:64], sender_id, saved_by_name[:64], saved_by_id,
+                     media_type, file_id, media_name, body, transcript[:2000], analysis, keywords),
+                )
+                row = c.fetchone()
+                oid = int(row["id"] if isinstance(row, dict) else row[0])
+        finally:
+            try:
+                c.execute("SELECT pg_advisory_unlock_all()")      # قفلِ سشن هرگز روی اتصالِ استخر نمی‌ماند
+            except Exception:
+                pass
+        # مطلبِ قدیمی دیگر خودکار پاک نمی‌شود
     _sm_invalidate(chat_id)
     return {"id": oid, "chat_id": chat_id, "message_id": mid, "msg_ts": msg_ts, "saved_ts": now,
             "sender_name": sender, "sender_id": sender_id, "saved_by_name": saved_by_name,
@@ -70492,6 +70931,7 @@ def _sm_do_save(m) -> None:
         bot.reply_to(m, "این پیام چیزی برای ذخیره‌کردن نداره (متن/رسانه‌ای توش نیست).", parse_mode="HTML")
         return
     # سقفِ تعداد مطلبِ این گروه (عادی/پرمیوم — «مدیریت محدودیت‌ها» در پنل ادمین)؛ بازنویسیِ مطلبِ قبلاً سیو‌شده آزاد است
+    _cap = None
     try:
         _cap = _glim_save_cap(chat_id)
         with db_cursor() as c:
@@ -70499,13 +70939,8 @@ def _sm_do_save(m) -> None:
                       "FROM saved_memories WHERE chat_id=%s", (getattr(target, "message_id", None), chat_id))
             _r = c.fetchone()
         _n, _same = int(_r["n"]), int(_r["same"])
-        if _n >= _cap and not _same:
-            _extra = ""
-            if not _glim_group_is_pro(chat_id) and _glim_get("pro") > _cap:
-                _extra = f"\n(گروه‌هایی که صاحبشون کاربر پرمیومه تا {_fa_num(_glim_get('pro'))} مطلب می‌تونن ذخیره کنن.)"
-            bot.reply_to(m, f"⛔ حافظهٔ دائمیِ این گروه پره ({_fa_num(_n)} از {_fa_num(_cap)} مطلب).\n"
-                            f"با <code>/سیو حذف شماره</code> جا باز کن یا <code>/سیو لیست</code> رو ببین.{_extra}",
-                         parse_mode="HTML")
+        if _n >= _cap and not _same:                 # پیش‌چکِ زودهنگام (قبل از خرجِ تحلیل)؛ چکِ نهایی زیر قفل در _sm_upsert
+            bot.reply_to(m, _sm_cap_full_text(chat_id, _n, _cap), parse_mode="HTML")
             return
     except Exception as e:
         logger.warning(f"[GLIM] save cap check failed: {_err_cause(e)}")
@@ -70536,7 +70971,18 @@ def _sm_do_save(m) -> None:
     if not analysis.strip():
         analysis = "تحلیلِ هوش مصنوعی در دسترس نبود؛ فقط متن/کلیدواژه‌ها ذخیره شد."
     try:
-        row = _sm_upsert(chat_id, target, saved_by, getattr(fu, "id", None), analysis, keywords, transcript)
+        row = _sm_upsert(chat_id, target, saved_by, getattr(fu, "id", None), analysis, keywords, transcript,
+                         cap=_cap)
+    except _SMCapFull as e:                          # هم‌زمان با سیوِ دیگری پر شد
+        _txt = _sm_cap_full_text(chat_id, e.n, e.cap)
+        try:
+            if wait is not None:
+                bot.edit_message_text(_txt, chat_id, wait.message_id, parse_mode="HTML")
+            else:
+                bot.reply_to(m, _txt, parse_mode="HTML")
+        except Exception:
+            pass
+        return
     except Exception as e:
         logger.warning(f"[SMEM] save failed: {_err_cause(e)}")
         try:
