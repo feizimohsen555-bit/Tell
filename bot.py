@@ -59440,16 +59440,46 @@ def _fullsong_web_full(titles, artists, tmpd, deadline):
         c = _fs_clean_title(t) or t
         if c and c not in q_titles:
             q_titles.append(c)
-    for t in q_titles:                              # نامِ فارسی ⇒ سایت‌های دانلودِ ایرانی
-        for a in a_all:
-            if _fam_has_persian(t) or _fam_has_persian(a):
-                _add(f"دانلود آهنگ {t} {a}")
-                _add(f"{t} {a} mp3 320")
-            else:                                    # نامِ لاتینِ اپل ⇒ نتیجهٔ بین‌المللی
-                _add(f"{t} {a} mp3 320")
-                _add(f"download {t} {a} mp3")
+    # ── اولویتِ اول، برای همهٔ آهنگ‌ها (فارسی و خارجی): پیشوندِ «دانلود آهنگ» ⇒ سایت‌های موزیکِ ایرانی
+    #    لینکِ مستقیمِ MP3 می‌دهند؛ کوئریِ انگلیسیِ خالی فقط دیکشنری/اسپاتیفای برمی‌گرداند.
+    _a_q = a_all[:2] or [""]
+    for t in t_all:
+        c = _fs_clean_title(t) or t
+        for a in _a_q:
+            _add(f"دانلود آهنگ {c} {a}")                 # ۱) عنوانِ تمیز + خواننده
+        _add(f"دانلود آهنگ {c}")                         # ۲) فقط عنوانِ تمیز
+        if c != t:                                       # ۳) عنوانِ اصلی (با «(feat. …)») + خواننده
+            _add(f"دانلود آهنگ {t} {_a_q[0]}")
+    # ── بعدش کوئری‌های انگلیسی/عمومی
+    for c in q_titles:
+        for a in _a_q:
+            _add(f"{c} {a} mp3 320")
+            if not (_fam_has_persian(c) or _fam_has_persian(a)):
+                _add(f"download {c} {a} mp3")
+    # دامنه‌های غیردانلودی (دیکشنری/استریم/متن/ویکی) هرگز باز نمی‌شوند
+    _BLOCK_DOMAINS = ("spotify.com", "music.apple.com", "youtube.com", "youtu.be", "shazam.com", "genius.com",
+                      "dictionary.cambridge.org", "merriam-webster.com", "forvo.com", "wikipedia.org")
+
+    def _blocked(u):
+        h = (_fam_host(u) or "").lower()
+        return any(h == d or h.endswith("." + d) for d in _BLOCK_DOMAINS)
+
+    def _prio(row):
+        """صفحه‌های «دانلود آهنگ» / ۳۲۰ / دامنهٔ music یا .ir به صدر می‌روند (مرتب‌سازیِ پایدار)."""
+        _u, _txt = row
+        _h = (_fam_host(_u) or "").lower()
+        _tl = _fam_norm_txt(_txt, False)
+        _s = 0
+        if "دانلود آهنگ" in _tl:
+            _s += 2
+        if re.search(r"(?<!\d)320(?!\d)", _tl):
+            _s += 1
+        if "music" in _h or _h.endswith(".ir"):
+            _s += 2
+        return -_s
+
     urls = []
-    for q in queries[:5]:
+    for q in queries[:7]:
         if time.monotonic() > deadline - 14:
             break
         try:
@@ -59460,19 +59490,26 @@ def _fullsong_web_full(titles, artists, tmpd, deadline):
         logger.info(f"[FULLSONG-WEB] «{q[:60]}» → {len(rows or [])} نتیجه")
         for u, txt in (rows or []):
             u = str(u or "").strip()
-            if not u or _fam_skip_host(u):
+            if not u or _fam_skip_host(u) or _blocked(u):
                 continue
             if "archive.org" in _fam_host(u):        # آرشیو ⇒ کارِ _fullsong_ia (با چکِ مجوز)
                 continue
             if u not in [x[0] for x in urls]:
                 urls.append((u, str(txt or "")[:200]))
-        if len(urls) >= 12:
+        if len(urls) >= 16:
             break
+    urls.sort(key=_prio)
     if not urls:
         logger.info("[FULLSONG-WEB] هیچ لینکی از سرچ نیامد")
         return None
     # ── صفحه‌ها را باز می‌کنیم و لینکِ صوتیِ داخلشان را درمی‌آوریم
     cands = []
+    _strong = set()          # لینک‌های صوتیِ «صفحهٔ دانلودِ همین آهنگ» (عنوانِ صفحه «دانلود آهنگ» + کلِ عبارتِ clean_title)
+
+    def _wn(s):
+        return re.sub(_FAM_SEP_RE, " ", _fam_norm_txt(s)).strip()
+
+    _clean_norm = [n for n in (_wn(c) for c in q_titles) if len(n) >= 4]
     for u, txt in urls[:12]:
         if time.monotonic() > deadline - 12:
             break
@@ -59484,22 +59521,43 @@ def _fullsong_web_full(titles, artists, tmpd, deadline):
             if not (st == 200 and html):
                 continue
             meta = _fam_parse_page_meta(html)
+            # صفحهٔ قوی: عنوانش «دانلود آهنگ» دارد و «کلِ عبارتِ» clean_title در عنوان یا URL هست
+            # (نه فقط یک کلمهٔ کوتاه مثل «do»)؛ نامِ خواننده لازم نیست در عنوان باشد.
+            _pt = " " + _wn(" ".join([meta.get("og", ""), meta.get("title", ""), txt])) + " "
+            _pu = " " + _wn(u) + " "
+            _is_strong = ("دانلود آهنگ" in _pt) and any((" " + n + " ") in (_pt + _pu) for n in _clean_norm)
+            if _is_strong:
+                logger.info(f"[FULLSONG-WEB] صفحهٔ دانلودِ همین آهنگ: {_fam_host(u)}")
             for m in (_fam_media_links(html, u) or []):
                 mu = m.get("url") if isinstance(m, dict) else m
                 if not mu:
                     continue
                 cands.append((mu, u, " ".join([meta.get("og", ""), meta.get("title", ""), meta.get("desc", ""), txt]), u))
+                if _is_strong:
+                    _strong.add(mu)
         except BaseException as e:
             logger.info(f"[FULLSONG-WEB] صفحه خطا :: {_err_cause(e)}")
-    logger.info(f"[FULLSONG-WEB] {len(cands)} لینکِ صوتی از {len(urls[:12])} صفحه")
-    # بهترین کیفیت اول (۳۲۰ قبل از ۱۲۸)
-    try:
-        cands.sort(key=lambda c: -_fam_quality(c[0]))
-    except Exception:
-        pass
+    logger.info(f"[FULLSONG-WEB] {len(cands)} لینکِ صوتی از {len(urls[:12])} صفحه ({len(_strong)} از صفحهٔ دانلودِ همین آهنگ)")
     # نامِ فایل باید با «عنوانِ بدونِ (feat. …)» هم بخواند: «Do You Love Me (feat. Bendalys)»
     # با «Do You Love Me.mp3» یکی است ⇒ کلمهٔ feat/ft و اسمِ مهمان نباید گیت را رد کنند.
     t_match = _fs_core_titles(t_all)
+    # ترتیب: اول لینک‌های صفحه‌های قوی (نامِ فایل با clean_title ← کیفیت ۳۲۰ ← بقیهٔ mp3های همان صفحه)،
+    # بعد بقیه؛ در هر گروه بهترین کیفیت اول.
+    _re320 = re.compile(r"(?<!\d)320(?!\d)")
+
+    def _ckey(c):
+        try:
+            _mu = c[0]
+            _q = -_fam_quality(_mu)
+            if _mu in _strong:
+                _fn = _fam_fname_of(_mu) or ""
+                _rank = 0 if _fam_name_matches(_fn, t_match) else (1 if _re320.search(str(_mu).lower()) else 2)
+                return (0, _rank, _q)
+            return (1, 0, _q)
+        except Exception:
+            return (2, 0, 0)
+
+    cands.sort(key=_ckey)
     # ── فیلترِ «کامل بودن» + «همین آهنگ بودن»
     #    دو سطح: ۱) سخت (نامِ فایل دقیقاً می‌خواند)  ۲) نرم (صفحه/نام به آهنگ اشاره دارد)
     seen_u = set()
@@ -59536,17 +59594,18 @@ def _fullsong_web_full(titles, artists, tmpd, deadline):
             _fw = [w for w in _fam_tokens(fname) if len(w) >= 3]
             hard_name = any(_fs_skel_ratio(w, t) >= 0.8 for w in _fw for t in t_match)
         soft_name = _fs_browser_hay_ok(hay, t_all[0], (a_all[0] if a_all else ""))
-        if not (hard_name or soft_name):
+        _is_strong_c = mu in _strong      # mp3 از صفحهٔ «دانلود آهنگِ» همین آهنگ ⇒ بدونِ نیاز به نامِ خواننده/نامِ فایل
+        if not (hard_name or soft_name or _is_strong_c):
             _rej(fname, "نامِ فایل/صفحه با آهنگ نمی‌خواند")
             continue
         logger.info(f"[FULLSONG-WEB] نامزد: {fname[:60]!r} ← {src[:50]} "
-                    f"({'نام' if hard_name else 'نرم'})")
+                    f"({'نام' if hard_name else ('صفحهٔ دانلود' if _is_strong_c else 'نرم')})")
         # Referer=آدرسِ صفحه + User-Agent داخلِ _fam_direct_mp3 فرستاده می‌شود.
-        # HTTP 200 + بالای ۳۰۰KB + غیر HTML ⇒ مستقیم قبول (کفِ پیش‌فرضِ ۱٫۲MB آن تابع اینجا ۳۰۰KB است).
+        # HTTP 200 + بالای ۵۰۰KB + غیر HTML ⇒ مستقیم قبول؛ زیرِ ۵۰۰KB (مثلاً تلفظِ دیکشنری) همیشه رد.
         try:
             dl = _fam_direct_mp3(mu, tmpd, page_u or src,
                                  min(_FULLSONG_DL_MAX_BYTES, _FULLSONG_MAX_BYTES), deadline,
-                                 min_bytes=300_000)
+                                 min_bytes=500_000)
         except BaseException as e:
             logger.info(f"[FULLSONG-WEB] دانلود خطا :: {_err_cause(e)}")
             dl = None
@@ -59577,7 +59636,7 @@ def _fullsong_web_full(titles, artists, tmpd, deadline):
             continue
         host = _fam_host(mu)
         logger.info(f"[FULLSONG-WEB] ✔ {host} · {size // 1024}KB · {dur:.0f}s · {fname[:50]!r}"
-                    f"{'' if hard_name else ' (نرم)'}")
+                    f"{'' if hard_name else (' (صفحهٔ دانلود)' if _is_strong_c else ' (نرم)')}")
         return (path, t_all[0], (a_all[0] if a_all else ""), f"وب ({host})")
     logger.info("[FULLSONG-WEB] فایلِ کامل پیدا نشد")
     logger.info("[FULLSONG-WEB-DBG] " + (" | ".join(_dbg) if _dbg else
@@ -59771,7 +59830,10 @@ def _fullsong_fetch(names, persian_hint: bool = False, deadline: float = 0.0, ex
     _fa_rx = _re_fs.compile(r"[\u0600-\u06FF]")
     # این دور فقط برای نام‌های تماماً لاتین است (فینگلیش ⇒ نامِ فارسی). اگر مدل صریحاً NONE گفت،
     # دورِ دوم اجرا نمی‌شود (صرفه‌جوییِ زمان برای آهنگ‌های بین‌المللی).
-    if not any(_fa_rx.search(x or "") for x in (titles + artists)):
+    # تماسِ Gemini برای «نامِ فارسی» برای نام‌های کاملاً لاتین خاموش است (۵ ثانیه تایم‌اوت می‌سوزاند)؛
+    # به‌جایش سرچِ عمومیِ «دانلود آهنگ <نامِ لاتین>» در FULLSONG-WEB اجرا می‌شود.
+    _GEMINI_FA_NAME = False
+    if _GEMINI_FA_NAME and not any(_fa_rx.search(x or "") for x in (titles + artists)):
         # مدل یک نامِ فارسی می‌دهد؛ ولی ممکن است آن را از روی «معنا» بسازد و اشتباه بگیرد
         # (مثل «Berkeh» → «برکت» به‌جای «برکه»). پس چند نامزد می‌گیریم و با مقایسهٔ آوایی
         # (برکه/berkeh ⇒ brkh) بهترین را انتخاب می‌کنیم؛ نامزدِ ناهم‌خوان اصلاً واردِ لیست نمی‌شود.
