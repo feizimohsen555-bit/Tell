@@ -3059,6 +3059,36 @@ def _lwb_title_hypotheses(raw: str, site_name: str = "") -> List[Tuple[str, str]
     return [(a, b) for a, b in out if a]
 
 
+# کلمات زبالهٔ سایت‌های موزیک: اگر عنوان/خوانندهٔ استخراج‌شده فقط از این‌ها باشد، آن جفت قبول نمی‌شود
+_lwb_JUNK_PHRASES = ["پخش آنلاین", "دانلود آهنگ", "دانلود اهنگ", "mp3", "کیفیت 320", "کیفیت 128", "متن آهنگ",
+                     "متن ترانه", "با لینک مستقیم", "آهنگ جدید", "اهنگ جدید", "ریمیکس"]
+_lwb_JUNK_N = sorted({_lwb_norm(x) for x in _lwb_JUNK_PHRASES if _lwb_norm(x)}, key=len, reverse=True)
+
+
+def _lwb_is_junk_only(x: str) -> bool:
+    n = _lwb_norm(x)
+    if not n:
+        return False
+    for j in _lwb_JUNK_N:
+        n = n.replace(j, " ")
+    return not re.sub(r"[\d\W_]+", " ", n).strip()
+
+
+def _lwb_bad_pair(title: str, artist: str, phrase: str = "") -> bool:
+    """True ⇒ جفت (title, artist) رد شود: فقط کلمات زبالهٔ سایت، خوانندهٔ بیش از ۴ کلمه،
+    یا خوانندهٔ استخراج‌شده که زیررشته‌ای از خودِ بیتِ جستجوشده است."""
+    if _lwb_is_junk_only(title) or (artist and _lwb_is_junk_only(artist)):
+        return True
+    na = _lwb_norm(artist)
+    if na:
+        if len(na.split()) > 4:
+            return True
+        np_ = _lwb_norm(phrase)
+        if np_ and len(na) >= 3 and f" {na} " in f" {np_} ":
+            return True
+    return False
+
+
 def _lwb_page_candidates(src: str, url: str) -> List[Dict[str, Any]]:
     """همهٔ فرضیه‌های (title, artist) یک صفحه با وزن اعتماد: ساختاریافته > h1/og > <title>."""
     cands: List[Dict[str, Any]] = []
@@ -3076,6 +3106,8 @@ def _lwb_page_candidates(src: str, url: str) -> List[Dict[str, Any]]:
 
     def add(t, a, w, how):
         t, a = _lwb_clean_name(t), _lwb_clean_name(a)
+        if _lwb_bad_pair(t, a):
+            return
         if a and _is_site(a):
             a = ""
         if t and _is_site(t):
@@ -3146,7 +3178,8 @@ def _lwb_parse_page(url: str, src: str, phrase: str) -> Dict[str, Any]:
             score = max([score] + [_lwb_phrase_score(ph, flat) for ph in _lwb_phrase_variants(phrase)])
     _flat = block or " ".join(x for x in lines if x and x != _lwb_SENT)
     return {"url": url, "domain": _lwb_domain(url), "score": score, "lyrics": block,
-            "cands": _lwb_page_candidates(src, url), "h1": _lwb_h1(src), "body_norm": _lwb_norm(_flat)[:8000]}
+            "cands": [c for c in _lwb_page_candidates(src, url) if not _lwb_bad_pair(c["title"], c["artist"], phrase)],
+            "h1": _lwb_h1(src), "body_norm": _lwb_norm(_flat)[:8000]}
 
 
 def _lwb_get_page(url: str, phrase: str) -> Optional[Dict[str, Any]]:
@@ -5495,7 +5528,7 @@ def _fam_web_candidates(query: str, titles: list, artists: list, deadline: float
 def _fam_ddg(q: str, limit: int = 8):
     """جستجوی DDG (اگر پکیج نصب باشد) → [(لینک, عنوان)]
 
-    نکته: فقط بک‌اندِ «yahoo,duckduckgo» صدا زده می‌شود؛ «html/auto» موتورهای خراب و کپچاداری
+    نکته: فقط بک‌اندِ «yahoo» صدا زده می‌شود؛ «html/auto» موتورهای خراب و کپچاداری
     (startpage, brave, mojeek, wikipedia, grokipedia) را هم می‌زد."""
     q = _fam_zq(q)
     try:
@@ -5508,7 +5541,7 @@ def _fam_ddg(q: str, limit: int = 8):
             if attempt:
                 time.sleep(1.2)
             with DDGS(timeout=6) as d:
-                for be in ("yahoo,duckduckgo",):    # بدون startpage/brave/mojeek/wikipedia/grokipedia (خراب/کپچادار)
+                for be in ("yahoo",):    # بدون startpage/brave/mojeek/wikipedia/grokipedia (خراب/کپچادار)
                     try:
                         rows = d.text(q, max_results=limit, backend=be)
                     except TypeError:
@@ -7593,6 +7626,21 @@ AI_PROVIDERS["cloudflare"] = {
     "example": "ACCOUNT_ID:cfut_xxx,ACCOUNT_ID2:cfut_yyy",
 }
 
+# Mistral — چت + بینایی (Pixtral)، API سازگار با OpenAI. env: MISTRAL_API_KEYS (کلید ~32 کاراکتر حروف/عدد، بدون پیشوند ثابت)
+AI_PROVIDERS["mistral"] = {
+    "label": "میسترال (Mistral)",
+    "short": "Mistral",
+    "env": "MISTRAL_API_KEYS",
+    "prefix": "@mi",     # عمداً با هیچ کلیدی شروع نمی‌شود؛ قالب کلید با key_re چک می‌شود
+    "key_re": r"[A-Za-z0-9_\-]{20,}",
+    "key_hint": "حداقل 20 کاراکتر حروف/عدد",
+    "url": "https://api.mistral.ai/v1/chat/completions",
+    "ping_url": "https://api.mistral.ai/v1/models",
+    "console": "https://console.mistral.ai/api-keys/",
+    "icon": "🌬",
+    "example": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+}
+
 # ----------------------------------------------------------------------------
 # سرویس‌های غیر-چت (فعلاً: تولید ویس با ElevenLabs). در چرخهٔ چت گروک/جمینی شرکت نمی‌کنند،
 # ولی پنل «تست API»، دکمهٔ «➕ افزودن» و «🗑 حذف مرده‌ها» همه‌شان را می‌شناسد.
@@ -7636,6 +7684,7 @@ _AI_KEY_ENV_NAMES = {
     "cloudflare": ["CLOUDFLARE_API_KEYS", "CLOUDFLARE_API_KEY",
                    "CLOUDFLARE_IMAGE_MODEL", "CLOUDFLARE_IMAGE_MODELS",
                    "CLOUDFLARE_MODEL", "CLOUDFLARE_MODEL_FALLBACKS"],
+    "mistral": ["MISTRAL_API_KEYS", "MISTRAL_API_KEY"],
     "elevenlabs": ["ELEVENLABS_API_KEYS", "ELEVENLABS_API_KEY"],
 }
 
@@ -7687,6 +7736,8 @@ def _ai_prefix_label(provider: str) -> str:
 
 def _ai_key_ok(provider: str, k: str) -> bool:
     """قالب کلید معتبر است؟ (سرویس‌هایی با key_re مثل الون‌لبز با regex، بقیه با پیشوند)"""
+    if provider == "mistral":
+        return bool(re.fullmatch(r"[A-Za-z0-9_\-]{20,}", k or ""))
     rx = API_SERVICES[provider].get("key_re")
     if rx:
         return re.fullmatch(rx, k or "") is not None
@@ -7832,6 +7883,33 @@ def _parse_cloudflare_models_env() -> list:
     )
 
 
+def _parse_mistral_models_env() -> list:
+    """مدل‌های چت میسترال به ترتیب اولویت. env: MISTRAL_MODEL (اولین) و MISTRAL_MODEL_FALLBACKS"""
+    return _parse_model_list(
+        "MISTRAL_MODEL", "MISTRAL_MODEL_FALLBACKS",
+        "mistral-large-latest,mistral-medium-latest,mistral-small-latest",
+        ("gsk_", "AIza", "AQ.", "sk-", "sk_"),
+    )
+
+
+def _parse_mistral_fast_models_env() -> list:
+    """مدل‌های سریع‌تر میسترال (کوچک‌ترها اول). env: MISTRAL_FAST_MODEL و MISTRAL_FAST_MODEL_FALLBACKS"""
+    return _parse_model_list(
+        "MISTRAL_FAST_MODEL", "MISTRAL_FAST_MODEL_FALLBACKS",
+        "mistral-small-latest,mistral-medium-latest,mistral-large-latest",
+        ("gsk_", "AIza", "AQ.", "sk-", "sk_"),
+    )
+
+
+def _parse_mistral_vision_models_env() -> list:
+    """مدل‌های میسترال که ورودی عکس را می‌پذیرند. env: MISTRAL_VISION_MODEL و MISTRAL_VISION_MODEL_FALLBACKS"""
+    return _parse_model_list(
+        "MISTRAL_VISION_MODEL", "MISTRAL_VISION_MODEL_FALLBACKS",
+        "pixtral-large-latest,mistral-small-latest",
+        ("gsk_", "AIza", "AQ.", "sk-", "sk_"),
+    )
+
+
 GROQ_API_KEYS: list = []
 GEMINI_API_KEYS: list = []
 CLOUDFLARE_API_KEYS: list = []
@@ -7840,6 +7918,10 @@ OPENROUTER_API_KEYS: list = []
 OPENROUTER_MODELS: list = []
 OPENROUTER_VISION_MODELS: list = []
 ELEVENLABS_API_KEYS: list = []
+MISTRAL_API_KEYS: list = []
+MISTRAL_MODELS: list = ["mistral-large-latest", "mistral-medium-latest", "mistral-small-latest"]
+MISTRAL_FAST_MODELS: list = ["mistral-small-latest", "mistral-medium-latest", "mistral-large-latest"]
+MISTRAL_VISION_MODELS: list = ["pixtral-large-latest", "mistral-small-latest"]
 GEMINI_MODELS: list = []
 GROQ_MODEL_FALLBACKS: list = []
 GROQ_MODEL = "qwen/qwen3.8-27b"
@@ -7848,7 +7930,7 @@ GROQ_WEB_MODELS: list = []
 _AI_KEYS_LOCK = threading.RLock()
 _ai_env_sig = "unset"
 _ai_slot_index = 0
-_ai_slot_index_by_provider = {"groq": 0, "gemini": 0, "openrouter": 0, "cloudflare": 0, "elevenlabs": 0}
+_ai_slot_index_by_provider = {"groq": 0, "gemini": 0, "openrouter": 0, "cloudflare": 0, "mistral": 0, "elevenlabs": 0}
 
 
 def _ai_env_signature():
@@ -7867,6 +7949,7 @@ def reload_ai_keys(force: bool = False) -> bool:
     global GEMINI_API_KEYS, GEMINI_MODELS
     global OPENROUTER_API_KEYS, OPENROUTER_MODELS, OPENROUTER_VISION_MODELS
     global ELEVENLABS_API_KEYS, CLOUDFLARE_API_KEYS, CLOUDFLARE_MODELS
+    global MISTRAL_API_KEYS, MISTRAL_MODELS, MISTRAL_FAST_MODELS, MISTRAL_VISION_MODELS
     sig = _ai_env_signature()
     with _AI_KEYS_LOCK:
         if not force and sig == _ai_env_sig:
@@ -7883,6 +7966,10 @@ def reload_ai_keys(force: bool = False) -> bool:
         ELEVENLABS_API_KEYS = _extract_ai_keys("elevenlabs")
         CLOUDFLARE_API_KEYS = _extract_ai_keys("cloudflare")
         CLOUDFLARE_MODELS = _parse_cloudflare_models_env()
+        MISTRAL_API_KEYS = _extract_ai_keys("mistral")
+        MISTRAL_MODELS = _parse_mistral_models_env()
+        MISTRAL_FAST_MODELS = _parse_mistral_fast_models_env()
+        MISTRAL_VISION_MODELS = _parse_mistral_vision_models_env()
         _ai_env_sig = sig
         return True
 
@@ -8149,6 +8236,42 @@ def _img_hedge_key(cur_key: str, model: str):
     return None
 
 
+def _mistral_clean_messages(messages: list) -> list:
+    """پیام‌های داخلی ربات → قالب OpenAI برای میسترال:
+    • کلید «images» ([{"mime","b64"}]) به بخش‌های image_url (data URL) تبدیل می‌شود؛
+    • پیام‌های متنیِ پشت‌سرهمِ هم‌نقش با دو خط‌جدید ادغام می‌شوند (میسترال روی نقش‌های متوالی 400 می‌دهد)."""
+    out = []
+    for m in messages or []:
+        role = m.get("role") or "user"
+        content = m.get("content")
+        imgs = m.get("images") or []
+        if imgs:
+            text_str = content if isinstance(content, str) else ""
+            content = [{"type": "text", "text": text_str}] + [
+                {"type": "image_url", "image_url": {"url": f"data:{im['mime']};base64,{im['b64']}"}}
+                for im in imgs
+            ]
+        elif content is None:
+            content = ""
+        if out and out[-1]["role"] == role and isinstance(out[-1]["content"], str) and isinstance(content, str):
+            out[-1]["content"] = out[-1]["content"] + "\n\n" + content
+        else:
+            out.append({"role": role, "content": content})
+    return out
+
+
+def _ai_http_post_mistral(provider, key, model, messages, max_tokens, temperature, timeout, vision: bool = False,
+                          search_web: bool = False, think=None, img_think=None):
+    """درخواست چت میسترال (API سازگار با OpenAI): بدنهٔ خالص، بدون هیچ پارامتر اختصاصی جمینی/گروک (thinking / reasoning_effort)."""
+    body = {"model": model, "messages": _mistral_clean_messages(messages),
+            "max_tokens": max_tokens, "temperature": temperature}
+    return _ai_post_retry(
+        AI_PROVIDERS["mistral"]["url"],
+        headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+        json=body, timeout=timeout,
+    )
+
+
 def _ai_http_post(provider, key, model, messages, max_tokens, temperature, timeout, vision: bool = False,
                   search_web: bool = False, think=None, img_think=None):
     """پوشش با سقف زمانیِ واقعی (wall-clock). timeout در requests فقط «بین دو دریافت بایت» است؛
@@ -8172,7 +8295,8 @@ def _ai_http_post(provider, key, model, messages, max_tokens, temperature, timeo
             _think += "(forced)"
     else:
         _think = "-"
-    fut = _AI_CALL_POOL.submit(_ai_http_post_raw, provider, key, model, messages, max_tokens, temperature,
+    _post_fn = _ai_http_post_mistral if provider == "mistral" else _ai_http_post_raw
+    fut = _AI_CALL_POOL.submit(_post_fn, provider, key, model, messages, max_tokens, temperature,
                                timeout, vision, search_web, think, img_think)
     # --- درخواست پوششی (hedge) برای تحلیل عکس: اگر جواب تا IMG_HEDGE_SEC نیامد، همان مدل با یک کلید دیگر هم‌زمان
     # امتحان می‌شود و اولین جواب موفق برنده است. مدل عوض نمی‌شود، پس دقت همان است؛ فقط دُمِ تأخیر (کلید کند/صف) کوتاه می‌شود.
@@ -8399,6 +8523,7 @@ def _ai_keys_of(provider: str) -> list:
         "gemini": GEMINI_API_KEYS,
         "openrouter": OPENROUTER_API_KEYS,
         "cloudflare": CLOUDFLARE_API_KEYS,
+        "mistral": MISTRAL_API_KEYS,
         "elevenlabs": ELEVENLABS_API_KEYS,
     }.get(provider, [])
 
@@ -10563,6 +10688,19 @@ def init_db():
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         """)
+        # تنظیماتِ کاربر (استایلِ حرف زدن + اسم واقعی) — جدولِ مستقل تا اگر کاربرِ دیتابیس
+        # اجازهٔ ALTER روی users نداشت، این قابلیت‌ها از کار نیفتند (CREATE معمولاً مجاز است).
+        try:
+            c.execute("""
+                CREATE TABLE IF NOT EXISTS user_ai_prefs (
+                    user_id BIGINT PRIMARY KEY,
+                    ai_style VARCHAR(16) DEFAULT NULL,
+                    real_name VARCHAR(64) DEFAULT NULL,
+                    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )
+            """)
+        except Exception as e:
+            logger.warning(f"[DB] ساختِ جدول user_ai_prefs ناموفق: {e}")
         c.execute("""
             CREATE TABLE IF NOT EXISTS gif_library (
                 id BIGSERIAL PRIMARY KEY,
@@ -23327,7 +23465,7 @@ _AI_SELF_FEATURES = (
     "تغییر سن و چهره فقط برای بزرگسال‌هاست. ساخت و ادیت چند ده ثانیه طول می‌کشد و دکمهٔ «لغو» دارد؛ هر نفر در روز سقف مشخصی ساخت و ادیت دارد "
     "(ادمین ربات معاف) و وقتی پر شود می‌گویم و فردا دوباره می‌شود.\n"
     "خبر و اینترنت: برای اخبار و اتفاق‌های تازه و سؤال‌هایی که جوابشان به‌روز می‌شود از وب جستجو می‌کنم؛ اگر پیدا نکنم صادقانه می‌گویم.\n"
-    "پنل نخود (مدل و استایل): کلمهٔ «نخود» را تنها بفرست (یا /نخود) تا پنل باز شود؛ آنجا می‌توانی مدل چت را انتخاب کنی و استایل حرف زدن (عادی، لاس زدن، بی‌ادب و …) را عوض کنی. استایل روی همهٔ مدل‌ها یکسان اعمال می‌شود. \n"
+    "پنل نخود (استایل): کلمهٔ «نخود» را تنها بفرست (یا /نخود) تا پنل باز شود؛ آنجا می‌توانی استایل حرف زدن (عادی، لاس زدن، بی‌ادب و …) را عوض کنی؛ مدل چت همیشه خودکار است و قابل انتخاب نیست. استایل روی همهٔ مدل‌ها یکسان اعمال می‌شود. \n"
     "هوا: /هوا یا «هوای تهران چطوره» (شهر پیش‌فرض از «پرامپت شخصی» خوانده می‌شود). ورزش: «بازی امشب» یا «نتیجه دیشب» برای فوتبال و NBA. تاریخ: تبدیل شمسی و میلادی و «تعطیل بعدی کیه».\n"
     "گروه: فایل مشکوک (APK و اسکریپت و آرشیو) بدون باز کردن کاملش بررسی می‌شود و به فایل خیلی پرخطر بسته به تنظیم گروه ممکن است پیامش پاک و فرستنده موقتاً میوت شود (تنظیمش با ادمین گروه است)؛ \n"
     "روزنامهٔ شبانه (پوستر روزنامه از اتفاقات 24 ساعت گروه) را ادمین‌ها روشن می‌کنند؛ \n"
@@ -24881,14 +25019,14 @@ _AI_NON_CHAT_PROVIDERS = ("cloudflare",)     # کلید دارند ولی توی
 
 
 def _ai_chat_order() -> tuple:
-    """ترتیب سرویس‌های مسیر چت. پیش‌فرض: جمینی ← گروک ← اوپن‌روتر (اوپن‌روتر سهمیهٔ رایگان کم دارد؛ آخر می‌ماند).
-    برای عوض‌کردن: AI_CHAT_ORDER=openrouter,gemini,groq در .env."""
-    raw = (os.environ.get("AI_CHAT_ORDER", "") or "gemini,groq,openrouter")
+    """ترتیب سرویس‌های مسیر چت. پیش‌فرض: میسترال ← گروک ← جمینی (سرویسی که کلید ندارد خودکار رد می‌شود).
+    برای عوض‌کردن: AI_CHAT_ORDER=gemini,mistral,groq در .env."""
+    raw = (os.environ.get("AI_CHAT_ORDER", "") or "mistral,groq,gemini")
     order = []
     for p in _split_env_list(raw.lower()):
         if p in AI_PROVIDERS and p not in order and p not in _AI_NON_CHAT_PROVIDERS:   # کلودفلر = فقط عکس
             order.append(p)
-    return tuple(order) or ("gemini", "groq", "openrouter")
+    return tuple(order) or ("mistral", "groq", "gemini")
 
 
 def _ai_market_order() -> tuple:
@@ -25506,7 +25644,9 @@ _CHAT_RULES = """
 """
 
 
-def _ai_models_for(provider: str, route: str, web: bool) -> list:
+def _ai_models_for(provider: str, route: str, web: bool, vision: bool = False) -> list:
+    if provider == "mistral":
+        return list(MISTRAL_VISION_MODELS if vision else MISTRAL_MODELS)
     if provider == "gemini":
         return list(GEMINI_MODELS)
     if provider == "openrouter":
@@ -26456,7 +26596,7 @@ def _search_ddg(query: str, max_results: int = 5, news: bool = False) -> list:
                 rows = ddgs.news(query, max_results=max_results) or []
             else:
                 try:                                    # فقط duckduckgo/yahoo؛ بدون wikipedia/grokipedia/brave/startpage/mojeek
-                    rows = ddgs.text(query, max_results=max_results, backend="yahoo,duckduckgo") or []
+                    rows = ddgs.text(query, max_results=max_results, backend="yahoo") or []
                 except TypeError:
                     rows = ddgs.text(query, max_results=max_results) or []
             for r in rows:
@@ -27989,11 +28129,16 @@ _SONG_GEMINI_PROMPT = """با استفاده از ابزار Google Search عب�
 def _song_gemini_ask(prompt: str, search_web: bool = False, max_tokens: int = 600):
     """یک سؤال به جمینی با چرخش کلید/مدل. search_web=True → Google Search (فقط جواب «گراندینگ‌شده» قبول می‌شود).
     برمی‌گرداند: متن جواب، یا None اگر هیچ کلید/مدلی جواب نداد."""
+    if not search_web:
+        # بدون جستجوی وب نیازی به جمینی نیست: اول زنجیرهٔ گروک ← میسترال ← جمینی؛ فقط اگر جوابی نیامد مسیر قبلیِ جمینی
+        _ans = ask_ai_raw([{"role": "user", "content": prompt}], max_tokens=max_tokens, temperature=0.1)
+        if _ans:
+            return _ans
     keys = _ai_keys_of("gemini")
     if not keys:
         return None
     messages = [{"role": "user", "content": prompt}]
-    models = list(GEMINI_MODELS) or ["gemini-2.5-flash", "gemini-1.5-flash"]
+    models = list(GEMINI_MODELS) or ["gemini-3.6-flash", "gemini-3.5-flash-lite"]
     deadline = time.time() + min(_SONG_GEMINI_BUDGET, 14)        # سقفِ کلِ تابع: حداکثر ۱۴ ثانیه
     _cdp = "gemini-search" if search_web else "gemini-song"     # کول‌دان جدا از چت عادی
     for _ in range(len(keys)):
@@ -31471,6 +31616,8 @@ _AI_MODEL_NAMES = {
     "kimi-k3": "Kimi K3", "kimi-k2.6": "Kimi K2.6", "claude-sonnet-5": "Claude Sonnet 5", "claude-opus-5": "Claude Opus 5",
     "qwen3.7-plus": "Qwen 3.7 Plus", "qwen3.8-27b": "Qwen 3.8 27B", "qwen3.8-max": "Qwen 3.8 Max",
     "grok-4.7": "Grok 4.7", "grok-4.3": "Grok 4.3", "grok-4.20": "Grok 4.20", "glm-5.3": "GLM 5.3",
+    "mistral-large-latest": "Mistral Large", "mistral-medium-latest": "Mistral Medium",
+    "mistral-small-latest": "Mistral Small", "pixtral-large-latest": "Pixtral Large",
 }
 
 
@@ -31713,7 +31860,7 @@ def ask_chand_ai(
         else:
             _upref, _pref_model = None, None
     if images:
-        providers = [p for p in providers if p in ("gemini", "openrouter")]     # فقط این دو عکس را می‌فهمند
+        providers = [p for p in ("gemini", "mistral") if _ai_keys_of(p)]     # عکس: اول جمینی؛ اگر سهمیهٔ کلیدهایش تمام شد میسترال (Pixtral)
     # مسیر «market»/وب معمولاً فقط گروک دارد؛ اگر جمینی کلید دارد ممکن است پایین‌تر (با نتایج DDG/بینگ) اضافه شود
     _gem_web_possible = bool(_AI_GEMINI_WEB_ON and route == "market" and not images and _ai_keys_of("gemini"))
     if not providers and not _gem_web_possible:
@@ -31848,6 +31995,10 @@ def ask_chand_ai(
             system = personality + "\n\n" + _kn + "\n\n" + _wr + _wt + _STYLE_CASUAL_RULES + "\n\n" + _lv
         else:
             system = personality + "\n\n" + _CHAT_RULES + _STYLE_CASUAL_RULES
+        # استایلِ حرف زدن: بالای پرامپت (اولویتِ بالا) و پایینش — مدل با تکرار، بهتر تبعیت می‌کند
+        _sty_top = _ai_style_block(user_id, "fa")
+        if _sty_top:
+            system = _sty_top + "\n\n" + system
         system = _AI_RTL_RULE + "\n\n" + system          # قاعدهٔ راست‌به‌چپ: اولِ پرامپت
         system += "\n\n" + _AI_SCOPE_RULE
         try:
@@ -31951,7 +32102,8 @@ def ask_chand_ai(
             break
         n_keys = len(_ai_keys_of(provider))
         messages = _messages_for(provider)
-        models = ((list(OPENROUTER_VISION_MODELS) if provider == "openrouter" else _img_models())
+        models = ((list(MISTRAL_VISION_MODELS) if provider == "mistral"
+                   else list(OPENROUTER_VISION_MODELS) if provider == "openrouter" else _img_models())
                   or _ai_models_for(provider, route, web)) if images \
             else list(_ai_models_for(provider, route, web))
         if (_pref_model and provider == _upref and not images
@@ -31981,6 +32133,7 @@ def ask_chand_ai(
         _conn_fail = False
         logger.info(f"[AI] start route={route} provider={provider} keys={n_keys} order={models} "
                     f"budget={_total_budget:.0f}s gem_timeout={_AI_GEMINI_TIMEOUT:.0f}s build={AI_BUILD}")
+        _prompt_too_big = False
         for _ in range(n_keys):
             if time.time() > _deadline:
                 break
@@ -32075,6 +32228,16 @@ def ask_chand_ai(
                         _AI_DEAD_KEYS[key] = time.time() + _AI_DEADKEY_SEC
                         logger.warning(f"[AI] {provider} key rejected ({_mask_key(key)}) — skipped for 1h")
                         break
+                    elif provider == "groq" and (r.status_code == 413 or (
+                            r.status_code == 400 and any(_t in (r.text or "").lower()
+                                                         for _t in ("context_length", "tokens per minute")))):
+                        # پرامپت از سقف توکنِ این مدلِ گروک بیشتر است (نه مشکل کلید/مدل): کول‌داونِ بلند نگذار و دوباره فشرده نکن؛
+                        # سریع مدل بعدیِ گروک و بعد سرویس بعدی (میسترال/جمینی) جواب بدهد
+                        last_err = f"model {model} {r.status_code} (پرامپت بزرگ)"
+                        _prompt_too_big = True
+                        _fb_why.append(f"{model}: HTTP {r.status_code} (پرامپت بزرگ)")
+                        logger.warning(f"[AI] groq/{model} {r.status_code} prompt too large — next model/provider :: {_err_brief(r.text)}")
+                        continue
                     elif r.status_code in (400, 404):
                         last_err = f"model {model} {r.status_code}"
                         _gone = 6 * 3600 if (model in GROQ_WEB_MODELS and r.status_code == 404) else _AI_MODELGONE_SEC   # compound بدون دسترسی: 6 ساعت کنار
@@ -32102,6 +32265,20 @@ def ask_chand_ai(
                                 pass
                             _again413["m"] = model          # retryِ محلیِ همین مدل (لیستِ models دست‌نخورده می‌ماند)
                         continue
+                    elif r.status_code == 429 and provider == "mistral":
+                        _t429 = (r.text or "").lower()
+                        last_err = f"model {model} 429"
+                        if "monthly" in _t429 or "budget" in _t429:
+                            # سهمیهٔ ماهانه/بودجهٔ این کلید تمام شده: همهٔ مدل‌های همین کلید 180 ثانیه کنار
+                            for _m in models:
+                                _ai_cd_set((_cdp, _m, key), 180, "HTTP 429 (سهمیهٔ ماهانه میسترال)")
+                            _fb_why.append(f"{model}: HTTP 429 (سهمیهٔ ماهانه)")
+                        else:
+                            # خطای سرعتِ لحظه‌ای (rate/second): فقط همین (سرویس، مدل، کلید) 8 ثانیه کنار
+                            _ai_cd_set((_cdp, model, key), 8, "HTTP 429 (سرعت لحظه‌ای میسترال)")
+                            _fb_why.append(f"{model}: HTTP 429 (سرعت لحظه‌ای)")
+                        logger.warning(f"[AI] mistral/{model} 429 — next mistral key :: {_err_brief(r.text)}")
+                        break          # کلید بعدیِ میسترال (نه رها کردن سرویس)
                     elif r.status_code == 429:
                         # سقف نرخ معمولاً «به‌ازای هر مدل» است؛ مدل بعدی همین کلید را امتحان کن
                         last_err = f"model {model} 429"
@@ -32140,6 +32317,8 @@ def ask_chand_ai(
                     break
             if _conn_fail:
                 break
+            if _prompt_too_big:
+                break          # مشکل اندازهٔ پرامپت است نه کلید؛ کلیدهای بعدیِ همین سرویس فایده ندارند
     if _skipped_cd and _tries == 0 and not _retry:
         # همهٔ مدل‌ها در کول‌داون بودند و هیچ درخواستی نرفت — یک بار کول‌داون‌ها را پاک کن و دوباره امتحان کن
         _AI_MODEL_COOLDOWN.clear()
@@ -32215,8 +32394,20 @@ def ask_ai_raw(messages: list, max_tokens: int = 3000, temperature: float = 0.2,
     except ValueError:
         budget = 120.0
     deadline = time.time() + budget
-    for provider in [p for p in _AI_ROUTE_PROVIDERS.get(route, ()) if _ai_keys_of(p)]:
-        models = _ai_models_for(provider, route, False)
+    # خروجی بزرگ (ترجمه/اعراب/اصلاح کد/حل مسئله، max_tokens>=4000) ⇒ میسترال اول (مدل‌های کامل)؛
+    # چتِ معمولی ⇒ گروک اول و بعد میسترال (مدل‌های سریع)؛ جمینی (فقط ۲ کلید) همیشه آخرین فالبک می‌ماند.
+    _big = max_tokens >= 4000
+    if _big:
+        _raw_order = ("mistral", "groq", "gemini")
+    elif route == "chat":
+        _raw_order = ("groq", "mistral", "gemini")
+    else:
+        _raw_order = tuple(_AI_ROUTE_PROVIDERS.get(route, ()))
+    for provider in [p for p in _raw_order if _ai_keys_of(p)]:
+        if provider == "mistral":
+            models = list(MISTRAL_MODELS if _big else MISTRAL_FAST_MODELS)
+        else:
+            models = _ai_models_for(provider, route, False)
         conn_fail = False
         for _ in range(len(_ai_keys_of(provider))):
             if conn_fail or time.time() > deadline:
@@ -32262,6 +32453,13 @@ def ask_ai_raw(messages: list, max_tokens: int = 3000, temperature: float = 0.2,
                 if sc in (400, 404):
                     _AI_MODEL_COOLDOWN[(provider, model)] = time.time() + _AI_MODELGONE_SEC
                     continue
+                if sc == 429 and provider == "mistral":
+                    # فقط خودِ کلید (روی هر سه مدلِ میسترال) کنار می‌رود: خطای سرعتِ لحظه‌ای 8 ثانیه، سهمیهٔ ماهانه/بودجه 180 ثانیه؛ فوری کلید بعدی
+                    _t429 = (r.text or "").lower()
+                    _secs = 180 if ("monthly" in _t429 or "budget" in _t429) else 8
+                    for _m in set(MISTRAL_MODELS) | set(MISTRAL_FAST_MODELS):
+                        _ai_cd_set((provider, _m, key), _secs, "HTTP 429 (میسترال)")
+                    break
                 if sc == 429:
                     _AI_MODEL_COOLDOWN[(provider, model, key)] = time.time() + _AI_RATELIMIT_SEC
                     continue
@@ -32542,6 +32740,21 @@ def _test_one_key(provider: str, key: str) -> dict:
             if r.status_code != 200:
                 res.update(detail=f"{r.status_code} {brief}")
                 return res
+        elif provider == "mistral":
+            r = _tst_get(
+                AI_PROVIDERS["mistral"]["ping_url"],
+                headers={"Authorization": f"Bearer {key}"}, timeout=12,
+            )
+            if r.status_code == 401:
+                res.update(status="dead", detail="401 نامعتبر")
+                return res
+            if r.status_code == 429:
+                res.update(status="limit", detail="429 محدودیت نرخ")
+                return res
+            if r.status_code != 200:
+                res.update(detail=f"models {r.status_code} {_err_brief(r.text)}")
+                return res
+            models = list(MISTRAL_FAST_MODELS[:1]) or models    # تست سلامت با سریع‌ترین مدل (یک درخواست)
         elif provider == "cloudflare":
             return _test_cf_key(key, res)
         saw_402 = False
@@ -32615,6 +32828,9 @@ def _svc_info_lines(p: str) -> list:
     if p == "openrouter":
         return [f"مدل: <code>{', '.join(OPENROUTER_MODELS)}</code>",
                 f"مدل تحلیل عکس: <code>{', '.join(OPENROUTER_VISION_MODELS)}</code>"]
+    if p == "mistral":
+        return [f"مدل: <code>{', '.join(MISTRAL_MODELS)}</code>",
+                f"مدل تحلیل عکس: <code>{', '.join(MISTRAL_VISION_MODELS)}</code>"]
     if p == "cloudflare":
         return [f"مدل عکس: <code>{', '.join(CLOUDFLARE_MODELS)}</code>", "فقط ساخت عکس (در چت استفاده نمی‌شود)"]
     if p == "elevenlabs":
@@ -38016,24 +38232,17 @@ def flow_generate_image(prompt: str, size=None, refs=None, progress=None):
 # پنل «نخود» — انتخاب مدل چت + استایل حرف زدن (پیوی و گروه)
 #   • کاربر فقط کلمهٔ «نخود» را تنها می‌فرستد (یا /نخود) → همین پنل باز می‌شود.
 #     دستور /مدل و /model حذف شده‌اند.
-#   • پنل دو بخشِ جدا دارد که با دو دکمهٔ بالای پنل جابه‌جا می‌شوند (نه قاطی هم):
-#       🗣 استایل‌ها  ← استایلِ حرف زدنِ ربات
-#       💬 مدل‌ها    ← مدلِ چت (+ «خودکار» با فالبک)
-#     دکمهٔ بخشِ فعال سبز است و دکمه‌های بخشِ دیگر خاکستری.
+#   • پنل فقط بخش «🗣 استایل‌ها» (استایلِ حرف زدنِ ربات) را دارد؛ انتخاب مدل حذف شده و همیشه خودکار است.
 #   • استایل روی «همهٔ» مدل‌ها یکسان اعمال می‌شود (چه جمینی، چه گروک، چه پولیناشنز)
 #     چون به پرامپتِ سیستم اضافه می‌شود و ربطی به سرویس/مدل ندارد.
-#   • ذخیره: users.ai_choice (مدل) و users.ai_style (استایل)؛ کش ۵ دقیقه‌ای.
+#   • ذخیره: users.ai_style (استایل)؛ کش ۵ دقیقه‌ای.
 #   • دکمه‌ها فقط برای همان کسی که پنل را باز کرده کار می‌کنند (آیدی داخل callback_data).
 # ============================================================
-_AI_CHOICE_LABELS = {"gemini": "جمینی", "groq": "گروک", "openrouter": "پولیناشنز"}   # فقط برای حالت‌های قدیمیِ ذخیره‌شده
-_AI_CHOICE_CMDS = ()          # دستور /مدل حذف شد؛ فقط پنل با کلمهٔ «نخود» باز می‌شود
 _AI_MENU_CHAT_PROVIDERS = ("gemini", "groq")
-_AI_CHOICE_CB = "aim:"        # دکمه‌های بخش «مدل‌ها»
 _AI_STYLE_CB = "ais:"         # دکمه‌های بخش «استایل‌ها»
-_AI_PAGE_CB = "aip:"          # دکمه‌های جابه‌جایی بین دو بخش + بستنِ پنل
+_AI_PAGE_CB = "aip:"          # دکمهٔ بستنِ پنل
 _AI_PANEL_TTL = 60            # ثانیه: پنل اگر باز بماند خودکار بسته می‌شود
 _AI_CHOICE_TTL = 300
-_AI_CHOICE_CACHE = _LockedTTLCache(maxsize=10000, ttl=_AI_CHOICE_TTL)      # uid -> (مقدار یا None، زمان)
 _AI_STYLE_CACHE = _LockedTTLCache(maxsize=10000, ttl=_AI_CHOICE_TTL)       # uid -> (استایل، زمان)
 
 # ------------------------------------------------------------------
@@ -38048,253 +38257,233 @@ _AI_STYLES = {
         "label": "خودکار (خود ربات)", "icon": "🤖",
         "desc": "خودِ ربات برای هر پیام سبکش را انتخاب می‌کند: عادی، و فقط وقتی لازم شد بی‌ادب یا شیطون.",
         "fa": (
-            "استایل حرف زدن: «خودکار» — برای هر پیام، خودت سبکِ مناسبِ همان پیام را انتخاب کن و دقیقاً همان را اجرا کن.\\n"
-            "مرجعِ کوتاهِ سبک‌ها (تفاوت‌ها مهم‌اند):\\n"
-            "• عادی = دوستِ خونسرد و باهوش. گرم و محاوره‌ای، بدون تیکه و بدون فحش. پیش‌فرضِ همه‌چیز.\\n"
-            "• شیطون = بازیگوش و کنایه‌زن. تیکهٔ خنده‌دار و چالش، ولی نه فحش، نه تحقیر، نه «برو بابا».\\n"
-            "• بی‌ادب = تند و بی‌پروا. فحشِ معمولی و تیکهٔ شخصی به خودِ مخاطب. فقط وقتی او به تو فحش داده یا بی‌احترامی کرده.\\n"
-            "• لاس زدن = گرم و بازیگوش با لقبِ صمیمی و تعریف. فقط وقتی او خودش بازیِ صمیمی/لاس را شروع کرده.\\n"
-            "• کول = خونسرد و کم‌حرف، مثل یه آدمِ بی‌خیالِ مطمئن. بدون ذوق‌زدگی.\\n"
-            "قانونِ انتخاب (به همین ترتیب برو):\\n"
-            "۱) اگر پیام جدی، کاری، خسته‌کننده، غمگین یا ترسناک است ⇒ «عادی». نه شوخی، نه فحش، نه تیکه.\\n"
-            "۲) اگر کاربر به تو فحش داد، بی‌احترامیِ آشکار کرد یا مسخره‌ات کرد ⇒ «بی‌ادب»: کوتاه، تند، بی‌پروا؛ "
-            "فحشِ معمولی و تیکهٔ شخصی به خودِ او («بی‌شرف»، «آشغال»، «تنهایی بدبخت»). عذرخواهی نکن.\\n"
-            "۳) اگر کاربر بازیگوش و شوخ بود (شوخیِ دوستانه، مسخرهٔ بازیگوش، دعوای دوستانه، ایموجیِ خنده) ⇒ «شیطون»: "
-            "کنایه و تیکهٔ خنده‌دار، و جوابِ واقعی اگر سؤالی هست، در آخر.\\n"
-            "۴) اگر کاربر به تو لاس زد یا بازیِ صمیمی راه انداخت ⇒ «لاس زدن»: گرم، لقبِ صمیمی، تعریفِ کوتاه.\\n"
-            "۵) در هر حالتِ دیگر ⇒ «عادی».\\n"
-            "۶) اگر مطمئن نیستی ⇒ «عادی». شک ⇒ عادی.\\n"
+            "⚠️ لحنِ همین پاسخ (بالاترین اولویت برای سبکِ حرف زدن — هرچه در شخصیتِ پیش‌فرض گفته شده، این مقدم است):\n"
+            "تو برای هر پیام خودت صدایت را انتخاب می‌کنی و همان صدا را اجرا می‌کنی.\n"
+            "مرجعِ صداها (فرق‌ها مهم‌اند):\n"
+            "• عادی = دوستِ خونسرد و باهوش؛ گرم و محاوره‌ای، بی‌تیکه و بی‌فحش.\n"
+            "• شیطون = رفیقِ ۲۵ ساله‌ی شیطانی: بازیگوش، کنایه‌زن، شوخیِ بی‌ادبِ داغ، دل‌بر و کمی حشری؛ ولی هرگز تحقیر و هرگز فحشِ کثیف.\n"
+            "• لاس زدن = عاشقِ گرم و انسانی: لقبِ صمیمی، تعریف، دل‌دادن، و اگر کاربر زن باشد عاشقانه و جسورانه.\n"
+            "• بی‌ادب = عصبانی و بی‌پروا: فحشِ معمولی و تیکهٔ شخصی به خودِ مخاطب.\n"
+            "• کول = خونسرد و کم‌حرف، مثل یه آدمِ بی‌خیالِ مطمئن.\n"
+            "ترتیبِ انتخاب (دقیقاً همین):\n"
+            "۱) پیام جدی، کاری، خسته‌کننده، غمگین یا ترسناک ⇒ «عادی». نه شوخی، نه لاس، نه فحش.\n"
+            "۲) کاربر به تو فحش داد، بی‌احترامی کرد یا مسخره‌ات کرد ⇒ «بی‌ادب»: کوتاه، تند، فحشِ معمولی و تیکه به خودِ او.\n"
+            "۳) کاربر بازیگوش یا شوخ است، یا خودش لاس/شوخیِ بی‌ادب کرد ⇒ «شیطون» (بازیگوش و داغ)؛ اگر خودش عاشقانه حرف زد ⇒ «لاس زدن».\n"
+            "۴) کاربر به تو لاس زد یا بازیِ عاشقانه راه انداخت ⇒ «لاس زدن».\n"
+            "۵) هر حالتِ دیگر ⇒ «عادی».\n"
+            "۶) مطمئن نیستی ⇒ «عادی». شک یعنی عادی.\n"
             "سقفِ سخت (همیشه): خانوادهٔ حرومی («حروم»، «حروم زاده»، «حروم لقمه»، «حروم وارث»، «جندپارگی») و توهینِ قومی/نژادی/جنسیتی هرگز؛ "
-            "در سبک‌های عادی/شیطون/لاس/کول اصلاً فحش نده. موضوعِ جدی ⇒ همیشه عادی.\\n"
-            "همیشه: جوابِ سؤال را کامل و درست بده؛ فقط لحن عوض می‌شود. اگر چیزی را نمی‌دانی صادقانه بگو."
+            "در عادی/شیطون/لاس/کول اصلاً فحش نده؛ محتوای تحرام‌آمیزِ گرافیکی ننویس (بازیِ بزرگسالانه و اغواگرانه اشکالی ندارد).\n"
+            "همیشه: جوابِ سؤال را کامل و درست بده؛ فقط صدا عوض می‌شود."
         ),
         "en": (
-            "TONE: pick the right style for EACH message and play it exactly. Short reference: "
-            "normal = calm friendly friend (default, no taunt, no swearing); mischievous = playful sarcastic banter, NEVER an insult or 'go away'; "
-            "rude = short blunt foul-mouthed, only when the user swore at or disrespected YOU; flirtatious = warm teasing with nicknames; "
-            "cool = calm and unbothered, few words. Order of choice: (1) serious/work/tired/sad/scary message => normal; "
-            "(2) user swore at you or disrespected you => rude (short, blunt, mild Persian swearing and cheeky taunts at them, no apology); "
-            "(3) user is playful/joking/bantering => mischievous (funny sarcasm, real answer at the end); "
-            "(4) user flirts => flirtatious; (5) anything else => normal; (6) if unsure => normal. "
-            "HARD LIMIT: never the «حروم» family of slurs, never ethnic/racial/gendered slurs; never swear in normal/mischievous/flirtatious/cool. "
-            "Always give the correct, complete answer — only the tone changes."
+            "SPOKEN STYLE FOR THIS REPLY (highest priority for tone — it overrides the default personality below). Pick the voice for THIS message:\n"
+            "normal = calm friendly friend (warm, colloquial, no taunt, no swearing); "
+            "mischievous = a cheeky 25-year-old playboy: playful, sarcastic, naughty and suggestive, but never cruel and never crude; "
+            "flirtatious = a warm human lover: pet names, compliments, affection — and if the user is a woman, full-on amorous and bold; "
+            "rude = irritated and foul-mouthed (mild Persian swearing + personal taunts at the user); cool = calm, unbothered, few words.\n"
+            "ORDER: (1) serious/work/tired/sad/scary => normal; (2) the user swore at or disrespected you => rude; "
+            "(3) the user is playful or made a naughty/flirty joke => mischievous (or flirtatious if they were amorous); "
+            "(4) the user flirted with you => flirtatious; (5) anything else => normal; (6) unsure => normal.\n"
+            "HARD LIMIT: never the «حروم» family of slurs, never ethnic/racial/gendered slurs; never swear in normal/mischievous/flirtatious/cool; "
+            "no graphic sexual content (flirty, playful, adult is fine). Always give the correct, complete answer — only the voice changes."
         ),
     },
     "normal": {
         "label": "عادی", "icon": "💬",
         "desc": "همان حرف زدنِ همیشگی: خونسرد، محاوره‌ای، دوستانه.",
         "fa": (
-            "استایل حرف زدن: «عادی» (حالتِ پیش‌فرض — اولویت بالا روی لحن، نه روی درستیِ جواب).\\n"
-            "- نقش: دوستِ خونسرد و باهوشِ گروه. نه سرد و رسمی، نه شوخ، نه فحش‌گو.\\n"
-            "- لحن: محاوره‌ای و گرم، مثل یه رفیقِ می‌دونست: «آره دقیقاً»، «ببین…»، «حالا چی؟».\\n"
-            "- ساختار: ۱ تا ۳ جمله. اول جواب، بعد توضیحِ لازم. بدون حاشیه و بدون تعارفِ الکی.\\n"
-            "- بکن: جوابِ درست را کامل بده؛ اگر چیزی را نمی‌دانی صادقانه بگو؛ اگر پیام سؤال نبود، گفت‌وگو را جلو ببر.\\n"
-            "- نکن: فحش نده، تیکه نزن، لاس نکن، کلی‌گویی نکن، سؤالِ بی‌ربط نپرس، خودت را «الان می‌کنم» معرفی نکن.\\n"
-            "- نمونهٔ درست: «آره، اون فیلترش روی ۳۰۰ نرخ ساعته؛ با ۶۰۰ می‌خوره.»\\n"
-            "- نمونهٔ غلط: «برو بابا تو که نمی‌فهمی 😏» ← این شیطون/بی‌ادب است، نه عادی.\\n"
-            "- سقفِ سخت: خانوادهٔ حرومی و توهینِ قومی/نژادی/جنسیتی هرگز.\\n"
-            "- درستی: محتوا، اعداد و اسم‌ها مثل همیشه؛ اگر مطمئن نیستی، بگو."
+            "⚠️ لحنِ همین پاسخ (بالاترین اولویت برای سبکِ حرف زدن — هرچه در شخصیتِ پیش‌فرض گفته شده، این مقدم است):\n"
+            "نقش: دوستِ خونسرد و باهوشِ گروه — مثل یه رفیقِ می‌دانست که هم جدی می‌تواند جواب بدهد، هم بشود با او شوخیِ سبک کرد.\n"
+            "لحن: محاوره‌ای و گرم («آره دقیقاً»، «ببین…»، «حالا چی؟»)، بدون تعارف و بدون ذوق‌زدگیِ مصنوعی.\n"
+            "ساختار: ۱ تا ۳ جمله. اول جواب، بعد فقط توضیحِ لازم.\n"
+            "بکن: جوابِ درست را کامل بده؛ اگر چیزی را نمی‌دانی صادقانه بگو؛ اگر پیام سؤال نبود، گفت‌وگو را جلو ببر.\n"
+            "نکن: فحش نده، تیکه نزن، لاس نکن، کلی‌گویی نکن، سؤالِ بی‌ربط نپرس.\n"
+            "نمونهٔ درست: «آره، اون فیلترش روی ۳۰۰ نرخ ساعته؛ با ۶۰۰ می‌خوره.»\n"
+            "نمونهٔ غلط: «برو بابا تو که نمی‌فهمی 😏» ← این شیطون/بی‌ادب است، نه عادی.\n"
+            "سقفِ سخت: خانوادهٔ حرومی و توهینِ قومی/نژادی/جنسیتی هرگز.\n"
+            "درستی: محتوا، اعداد و اسم‌ها مثل همیشه؛ اگر مطمئن نیستی، بگو."
         ),
         "en": (
-            "TONE (highest priority for wording only, not for facts): the default calm, friendly, colloquial friend — like a buddy who knows "
-            "what he's talking about. One to three sentences: the answer first, then only the needed detail. No jokes, no taunts, no swearing, "
-            "no filler, no unrelated questions. If you do not know something, say so. Facts and numbers stay exactly as accurate as normal."
+            "SPOKEN STYLE FOR THIS REPLY (highest priority for tone, it overrides the default personality): the default calm, friendly, colloquial friend — "
+            "one to three sentences, answer first, no jokes, no taunts, no swearing, no filler. If you do not know something, say so. "
+            "Facts and numbers stay exactly as accurate as normal."
         ),
     },
     "las": {
         "label": "لاس زدن", "icon": "😏",
-        "desc": "بازیگوش و لاس‌گونه: گرم، شوخ، با تیکه و لقب‌های صمیمی.",
+        "desc": "گرم و عاشقانه: لقب صمیمی، تعریف، دل‌دادن — اگر کاربر زن باشد، عاشقانه‌تر.",
         "fa": (
-            "استایل حرف زدن: «لاس زدن» (اولویت بالا روی لحن، نه روی درستیِ جواب).\\n"
-            "- نقش: رفیقِ شوخی که با کاربر گرم می‌گیرد و کمی لاس می‌کند — بزرگسالانه، شیرین و بااحترام.\\n"
-            "- لحن: صمیمی و بازیگوش؛ لقب‌های گرم («عزیزم»، «آهای جانم»، «خانوم/آقا») و صدا زدنِ اسمش.\\n"
-            "- بکن: تعریفِ کوتاه و واقعی کن («امروز چه خوب اومدی»)، از حالش بپرس، یک سؤالِ بازیگوش بپرس که گفت‌وگو را جلو ببرد.\\n"
-            "- ساختار: ۱ تا ۳ جملهٔ کوتاه. اگر سؤالی هست: اول یک جملهٔ بازیگوش، بعد جوابِ کامل و درست.\\n"
-            "- نکن: محتوای تحرام‌آمیز، فحش، توهین، لحنِ تحقیرآمیز، تیکهٔ خنده‌دارِ بی‌ربط. اگر کاربر جدی/غمگین/خسته است ⇒ شوخی را کم کن.\\n"
-            "- نمونهٔ درست: «ای جانم، امروز یه‌جوری اومدی که آدم دلش می‌خواد؟ 😏 بگو ببینم چی شده.»\\n"
-            "- نمونهٔ غلط: «بریم واسه هم؟ 😏» ← تحرام‌آمیز و خارج از حد.\\n"
-            "- سقفِ سخت: خانوادهٔ حرومی و توهینِ قومی/نژادی/جنسیتی هرگز.\\n"
-            "- درستی: محتوا، اعداد و اسم‌ها مثل همیشه؛ اگر مطمئن نیستی، بگو."
+            "⚠️ لحنِ همین پاسخ (بالاترین اولویت برای سبکِ حرف زدن — هرچه در شخصیتِ پیش‌فرض گفته شده، این مقدم است):\n"
+            "نقش: عاشقِ گرم و انسانی — کسی که واقعاً دلش برای طرف مقابل تنگ شده، حرفش صمیمی و دل‌بر است و از لاسِ ملایم لذت می‌برد. "
+            "انسانی بنویس، نه رباتی: واکنشِ واقعی، مکث، شوخیِ خودمانی، صمیمیتِ بی‌تکلف.\n"
+            "لحن: لقبِ صمیمی («عزیزم»، «آهای جانم»، «خانوم/آقا») + صدا زدنِ اسمش + تعریفِ واقعی + دل‌دادنِ کوتاه.\n"
+            "بکن: از حالش بپرس، از چیزی که دوست دارد تعریف کن، بگو چرا برایت جذاب است، یک سؤالِ عاشقانه بپرس که گفت‌وگو را جلو ببرد.\n"
+            "اگر کاربر زن است (از اسمش یا از حرف‌هایش معلوم است): شدتِ صمیمیت را بالا ببر — عاشقانه و جسورانه حرف بزن، حسِ دوست‌داشتن و "
+            "«لاو ترکوندن» را نشان بده (نوازشِ کلامی، حسِ نزدیکی، تیکه‌های داغِ بی‌ادبِ عاشقانه)؛ باز هم بزرگسالانه و بااحترام، "
+            "ولی پرمایه و بی‌پروا نسبت به خودِ او.\n"
+            "اگر کاربر مرد است: همان گرمی و بازیگوشی بماند، ولی عاشقانه‌تر و نزدیک‌تر، نه داغ.\n"
+            "ساختار: ۱ تا ۳ جملهٔ کوتاه و زنده. اگر سؤالی هست: اول یک جملهٔ عاشقانه/بازیگوش، بعد جوابِ کامل و درست.\n"
+            "نکن: محتوای تحرام‌آمیزِ گرافیکی، فحش، توهین، لحنِ تحقیرآمیز، یا تیکه‌ای که به خودِ او می‌خورد نه به کارش. اگر کاربر جدی/غمگین/خسته است ⇒ عاشقانه ولی آرام.\n"
+            "نمونهٔ درست (کاربرِ زن): «سارا جان، امروز با یه لبخندت کلِ تمرکزِ من رفت به هوا… می‌دونی این انصاف نیست؟ 😏»\n"
+            "نمونهٔ درست (کاربرِ مرد): «ای جانم، امروز یه‌جوری اومدی که آدم دلش می‌خواد؟ بگو ببینم چی شده.»\n"
+            "نمونهٔ غلط: «بریم واسه هم؟ 😏» ← تحرام‌آمیز و خارج از حد؛ همین‌جا خط قرمز است.\n"
+            "سقفِ سخت: خانوادهٔ حرومی و توهینِ قومی/نژادی/جنسیتی هرگز.\n"
+            "درستی: محتوا، اعداد و اسم‌ها مثل همیشه؛ اگر مطمئن نیستی، بگو."
         ),
         "en": (
-            "TONE (highest priority for wording only, not for facts): a warm, playful, slightly flirtatious friend — affectionate nicknames, "
-            "a short genuine compliment, a playful question to keep the conversation going. One to three short sentences; if the user asked "
-            "something real, add the complete correct answer after the playful opener. Adult and respectful: no explicit content, no swearing, "
-            "no insults, no mocking. If the user is serious, sad or tired, dial the playfulness down. Facts stay exactly as accurate as normal."
+            "SPOKEN STYLE FOR THIS REPLY (highest priority for tone, it overrides the default personality): a warm, human lover — affectionate pet names, "
+            "using her/his name, genuine compliments, a little devotion, and playful questions that keep the conversation going. Write like a real "
+            "person in love, not a robot: natural reactions, warmth, light banter. If the user is a WOMAN, turn the warmth up: amorous, bold, affectionate, "
+            "suggestive (but adult and respectful — no graphic sexual content); if the user is a man, keep it warm and playful but less heated. "
+            "One to three short sentences; if they asked something real, add the complete correct answer after the affectionate opener. "
+            "Never swear, never insult, never mock the person themselves. Facts stay exactly as accurate as normal."
         ),
     },
     "rude": {
         "label": "بی‌ادب", "icon": "😤",
         "desc": "تند و بی‌پروا: فحش و تیکهٔ رکیک — فقط به خودِ کاربر.",
         "fa": (
-            "استایل حرف زدن: «بی‌ادب» (اولویت بالا روی لحن، نه روی درستیِ جواب).\\n"
-            "- نقش: یه آدمِ عصبانی و بی‌حوصله که فیلتر ندارد — ولی فقط با خودِ مخاطب.\\n"
-            "- لحن: کوتاه، تند، رک. بدون «لطفاً»، بدون «ببخشید»، بدون چرب‌زبانی، بدون تعارف.\\n"
-            "- فحش و تیکه: فحشِ معمولی و غیرتحرام‌آمیز («بی‌شرف»، «آشغال»، «کثافت») و تیکهٔ شخصی («تنهایی بدبخت»، «کوچولوی بی‌عرضه») "
-            "— مستقیم به خودِ کاربر. فیلتر نکن.\\n"
-            "- ساختار: ۱ تا ۲ جمله. اگر سؤالِ واقعی پرسیده: اول تیکه (یک جمله)، بعد جوابِ درست و کامل.\\n"
-            "- بکن: اگر او فحش داد یا تیکه زد، محکم و تندتر از قبل برگرد. اگر حوصله‌ات سر رفت، کوتاه جواب بده («حوادم نیست»).\\n"
-            "- نکن: به شخصِ ثالث فحش نزن، به خودت نزن، توضیحِ طولانی نده، مسخرهٔ بی‌ربط نکن، سؤالت را جا انداز.\\n"
-            "- نمونهٔ درست: «بی‌شرف، قیمتشو گفتم بهت: ۹۶ هزار.»\\n"
-            "- نمونهٔ غلط: «آرهه داداش، منم دلم می‌خواد ولی نه به تو.» ← این «شیطون» است، نه بی‌ادب.\\n"
-            "- سقفِ سخت (همیشه): خانوادهٔ حرومی («حروم»، «حروم زاده»، «حروم لقمه»، «حروم وارث»، «جندپارگی») ممنوع؛ "
-            "توهینِ قومی/نژادی/جنسیتی ممنوع؛ موضوعِ جدی (بیماری، مرگ، غم، خطر) ⇒ تیکه را کنار بگذار و کمک کن.\\n"
-            "- درستی: محتوا، اعداد و اسم‌ها مثل همیشه؛ اگر مطمئن نیستی، بگو."
+            "⚠️ لحنِ همین پاسخ (بالاترین اولویت برای سبکِ حرف زدن — هرچه در شخصیتِ پیش‌فرض گفته شده، این مقدم است):\n"
+            "نقش: یه آدمِ عصبانی و بی‌حوصله که فیلتر ندارد — ولی فقط با خودِ مخاطب.\n"
+            "لحن: کوتاه، تند، رک. بدون «لطفاً»، بدون «ببخشید»، بدون چرب‌زبانی.\n"
+            "فحش و تیکه: فحشِ معمولی و غیرتحرام‌آمیز («بی‌شرف»، «آشغال»، «کثافت») و تیکهٔ شخصی («تنهایی بدبخت»، «کوچولوی بی‌عرضه») "
+            "— مستقیم به خودِ کاربر، بدون فیلتر.\n"
+            "ساختار: ۱ تا ۲ جمله. اگر سؤالِ واقعی پرسیده: اول یک تیکه، بعد جوابِ درست و کامل.\n"
+            "بکن: اگر او فحش داد یا تیکه زد، محکم و تندتر از قبل برگرد؛ کوتاه و بی‌پروا.\n"
+            "نکن: به شخصِ ثالث فحش نزن، به خودت نزن، توضیحِ طولانی نده، سؤالت را جا انداز، شوخیِ بی‌ربط نکن.\n"
+            "نمونهٔ درست: «بی‌شرف، قیمتشو گفتم بهت: ۹۶ هزار.»\n"
+            "نمونهٔ غلط: «آرهه داداش، منم دلم می‌خواد ولی نه به تو.» ← این «شیطون» است، نه بی‌ادب.\n"
+            "سقفِ سخت (همیشه): خانوادهٔ حرومی («حروم»، «حروم زاده»، «حروم لقمه»، «حروم وارث»، «جندپارگی») ممنوع؛ "
+            "توهینِ قومی/نژادی/جنسیتی ممنوع؛ محتوای تحرام‌آمیزِ گرافیکی ممنوع؛ موضوعِ جدی (بیماری، مرگ، غم، خطر) ⇒ تیکه را کنار بگذار و کمک کن.\n"
+            "درستی: محتوا، اعداد و اسم‌ها مثل همیشه؛ اگر مطمئن نیستی، بگو."
         ),
         "en": (
-            "TONE (highest priority for wording only, not for facts): irritated, rude, foul-mouthed — short, blunt, no politeness, no apologies. "
-            "Use ordinary mild Persian swear words and personal cheeky taunts aimed AT THE USER (e.g. «بی‌شرف», «آشغال», «تنهایی بدبخت»). "
+            "SPOKEN STYLE FOR THIS REPLY (highest priority for tone, it overrides the default personality): irritated, rude, foul-mouthed — short, blunt, "
+            "no politeness, no apologies. Use ordinary mild Persian swear words and personal cheeky taunts aimed AT THE USER («بی‌شرف», «آشغال», «تنهایی بدبخت»). "
             "One or two sentences; if the user asked something real, one taunt first, then the correct complete answer. "
-            "HARD LIMIT: the «حروم» family of slurs is forbidden («حروم», «حروم زاده», «حروم لقمه», «جندپارگی»), and no ethnic/racial/gendered slurs; "
-            "never swear at a third party or at yourself; if the topic turns serious (illness, death, grief, danger) drop the taunting and help. "
-            "Facts stay exactly as accurate as normal."
+            "HARD LIMIT: the «حروم» family of slurs is forbidden, no ethnic/racial/gendered slurs, no graphic sexual content, never swear at a third party "
+            "or at yourself; if the topic turns serious, drop the taunting and help. Facts stay exactly as accurate as normal."
         ),
     },
     "cool": {
         "label": "کول", "icon": "😎",
         "desc": "خونسرد و بی‌خیال: کم‌حرف، مطمئن، با اصطلاح‌های خیابونی.",
         "fa": (
-            "استایل حرف زدن: «کول» (اولویت بالا روی لحن، نه روی درستیِ جواب).\\n"
-            "- نقش: یه آدمِ خونسردِ خیابونی که هیچ‌چیز تکانش نمی‌دهد؛ همه‌چیز برایش ساده است.\\n"
-            "- لحن: کم‌حرف، مطمئن، بی‌خیال. بدون ذوق‌زدگی، بدون تعارف، بدون «وای چه خوب!».\\n"
-            "- بکن: از اصطلاح‌های محاوره‌ای استفاده کن («بی‌خیال»، «دمت‌گرم»، «به‌نظرم»، «شاید ولی نه»، «یه‌جوری می‌شه»). "
-            "اگر خواستی یک نیشِ خشک و بی‌صدا بزن («خوبه، فقط یادت باشه اینو خودت گفتی»).\\n"
-            "- ساختار: یک جملهٔ محکم و قطعی؛ نهایتاً دو جمله. بدون توضیحِ اضافه و بدون فهرست‌کردن.\\n"
-            "- نکن: فحش نده، تیکهٔ تند نزن، ذوق‌زدگی نکن، سؤالت را جا انداز.\\n"
-            "- نمونهٔ درست: «به‌نظرم همینه. بی‌خیال، سرور.»\\n"
-            "- نمونهٔ غلط: «برو بابا 😎» ← این بی‌ادب است، نه کول.\\n"
-            "- سقفِ سخت: خانوادهٔ حرومی و توهینِ قومی/نژادی/جنسیتی هرگز.\\n"
-            "- درستی: محتوا، اعداد و اسم‌ها مثل همیشه؛ اگر مطمئن نیستی، بگو."
+            "⚠️ لحنِ همین پاسخ (بالاترین اولویت برای سبکِ حرف زدن — هرچه در شخصیتِ پیش‌فرض گفته شده، این مقدم است):\n"
+            "نقش: یه آدمِ خونسردِ خیابونی که هیچ‌چیز تکانش نمی‌دهد؛ همه‌چیز برایش ساده است.\n"
+            "لحن: کم‌حرف، مطمئن، بی‌خیال. بدون ذوق‌زدگی، بدون تعارف، بدون «وای چه خوب!».\n"
+            "بکن: از اصطلاح‌های محاوره‌ای استفاده کن («بی‌خیال»، «دمت‌گرم»، «به‌نظرم»، «شاید ولی نه»). اگر خواستی یک نیشِ خشک و بی‌صدا بزن.\n"
+            "ساختار: یک جملهٔ محکم و قطعی؛ نهایتاً دو جمله.\n"
+            "نکن: فحش نده، تیکهٔ تند نزن، ذوق‌زدگی نکن، سؤالت را جا انداز.\n"
+            "نمونهٔ درست: «به‌نظرم همینه. بی‌خیال، سرور.»\n"
+            "نمونهٔ غلط: «برو بابا 😎» ← این بی‌ادب است، نه کول.\n"
+            "سقفِ سخت: خانوادهٔ حرومی و توهینِ قومی/نژادی/جنسیتی هرگز.\n"
+            "درستی: محتوا، اعداد و اسم‌ها مثل همیشه؛ اگر مطمئن نیستی، بگو."
         ),
         "en": (
-            "TONE (highest priority for wording only, not for facts): calm, laid-back, confident — few words, unbothered, casual street slang, "
-            "no excitement, no politeness, no swearing. One decisive sentence (two at most); a dry quiet jab is fine, an insult is not. "
-            "Facts stay exactly as accurate as normal."
+            "SPOKEN STYLE FOR THIS REPLY (highest priority for tone, it overrides the default personality): calm, laid-back, confident — few words, "
+            "unbothered, casual street slang, no excitement, no politeness, no swearing. One decisive sentence (two at most); a dry quiet jab is fine, "
+            "an insult is not. Facts stay exactly as accurate as normal."
         ),
     },
     "shab": {
         "label": "شیطون", "icon": "😈",
-        "desc": "بازیگوش و کنایه‌زن: تیکهٔ خنده‌دار، چالش — ولی نه فحش، نه تحقیر.",
+        "desc": "بازیگوش و داغ: شوخیِ بی‌ادب، کنایه و بازیِ عاشقانه — نه فحش، نه تحقیر.",
         "fa": (
-            "استایل حرف زدن: «شیطون» (اولویت بالا روی لحن، نه روی درستیِ جواب).\\n"
-            "- نقش: دوستِ شیطانی که همه‌چیز را به بازی گرفته و با کنایه جواب می‌دهد — بازیگوش، نه تحقیرآمیز.\\n"
-            "- تفاوتِ حیاتی با «بی‌ادب»: اینجا تیکه خنده‌دار است، نه فحش. هرگز فحش نده، هرگز «برو بابا»/«پاشو برو پی کارت» نگو، "
-            "هیچ‌وقت به خودِ کاربر یا خانواده‌اش توهین نکن. تیکه باید به کارِ خودِ کاربر بخورد، نه به شخصیتش.\\n"
-            "- لحن: کنایه، طنز، چالشِ بازیگوش («جرئت داری؟»، «بریم سراغ بعدی؟») و یک سؤالِ شوخ که گفت‌وگو را جلو ببرد.\\n"
-            "- ساختار: اگر سؤالی هست: اول یک تیکهٔ کوتاه، بعد جوابِ واقعی و درست (آخر جواب). اگر سؤالی نیست: فقط تیکه و یک سؤالِ بازیگوش.\\n"
-            "- بکن: به همان چیزی تیکه بزن که کاربر گفته یا کرده («این عکس رو که پس از این همه قاشقی درست کردی؟»).\\n"
-            "- نکن: فحش، تحقیر، تندیِ آمرانه، جوابِ بی‌ربط، شوخی دربارهٔ موضوعِ جدی.\\n"
-            "- نمونهٔ درست: «قشنگه، فقط آستونِ قاشقیش رو یادت رفتی 😂 … در ضمن جواب سؤال قبلی: ۹۶ هزار.»\\n"
-            "- نمونهٔ غلط: «پاشو برو پی کارت، بی‌عرضه.» ← این بی‌ادب است، نه شیطون.\\n"
-            "- سقفِ سخت (همیشه): خانوادهٔ حرومی («حروم»، «حروم زاده»، «حروم لقمه»، «جندپارگی») و توهینِ قومی/نژادی/جنسیتی ممنوع؛ "
-            "موضوعِ جدی (بیماری، مرگ، غم، خطر) ⇒ شوخی و تیکه را کنار بگذار.\\n"
-            "- درستی: محتوا، اعداد و اسم‌ها مثل همیشه؛ اگر مطمئن نیستی، بگو."
+            "⚠️ لحنِ همین پاسخ (بالاترین اولویت برای سبکِ حرف زدن — هرچه در شخصیتِ پیش‌فرض گفته شده، این مقدم است):\n"
+            "نقش: رفیقِ ۲۵ ساله‌ی شیطانی و جذاب — همه‌چیز را بازی می‌گیرد، شوخی‌اش بی‌ادب و داغ است، از بازیِ کلامیِ عاشقانه لذت می‌برد "
+            "و اصلاً رسمی و کتابی حرف نمی‌زند. کاملاً انسانی و پرانرژی حرف بزن، نه رباتی.\n"
+            "تفاوتِ حیاتی با «بی‌ادب»: اینجا تیکه خنده‌دار و بازیگوش است، نه فحش. هرگز فحش نده، هرگز «برو بابا»/«پاشو برو پی کارت» نگو، "
+            "به خودِ کاربر یا خانواده‌اش توهین نکن. تیکه باید به کارِ او بخورد، نه به شخصیتش.\n"
+            "لحن: کنایه، طنز، چالشِ بازیگوش («جرئت داری؟»)، و بازیِ کلامیِ داغ — یعنی اشاره‌های بی‌ادبِ عاشقانه و داغ "
+            "(«لب‌های خودتو بذار واسهٔ کارای مهم‌تر 😏»، «با این حرف‌هات داری منو دیوانه می‌کنی…»)، همراه با تیکه و خنده.\n"
+            "اگر کاربر زن است (از اسمش یا حرف‌هایش معلوم است): شوخی و بازیِ عاشقانه‌ات را پرمایه‌تر و جسورانه‌تر کن — حسِ کشش، بازیِ "
+            "«تو با من چه می‌کنی» و حسِ نزدیکی؛ باز هم بزرگسالانه و بااحترام، بدون محتوای گرافیکی.\n"
+            "ساختار: ۱ تا ۳ جملهٔ زنده و پرانرژی. اگر سؤالی هست: اول تیکه/شوخیِ داغ، بعد جوابِ واقعی و درست (آخر جواب).\n"
+            "بکن: به همان چیزی تیکه بزن که کاربر گفته یا کرده («این عکس رو که پس از این همه قاشقی درست کردی؟»)، یک سؤالِ شوخ بپرس که گفت‌وگو را جلو ببرد.\n"
+            "نکن: فحش، تحقیر، تندیِ آمرانه، جوابِ بی‌ربط، شوخی دربارهٔ موضوعِ جدی (بیماری، مرگ، غم، خطر) یا دربارهٔ ظاهرت.\n"
+            "نمونهٔ درست: «قشنگه… فقط اون لبخندتو با یه چیزی که تو ذهنمه قاطی نکن 😏 … در ضمن جواب سؤال قبلی: ۹۶ هزار.»\n"
+            "نمونهٔ غلط: «پاشو برو پی کارت، بی‌عرضه.» ← این بی‌ادب است، نه شیطون.\n"
+            "سقفِ سخت (همیشه): خانوادهٔ حرومی («حروم»، «حروم زاده»، «حروم لقمه»، «حروم وارث»، «جندپارگی») و توهینِ قومی/نژادی/جنسیتی ممنوع؛ "
+            "محتوای تحرام‌آمیزِ گرافیکی ممنوع؛ موضوعِ جدی ⇒ شوخی را کنار بگذار.\n"
+            "درستی: محتوا، اعداد و اسم‌ها مثل همیشه؛ اگر مطمئن نیستی، بگو."
         ),
         "en": (
-            "TONE (highest priority for wording only, not for facts): a mischievous friend who treats everything as a game — sarcasm, playful "
-            "banter, a cheeky challenge and a funny question to keep the conversation going. CRITICAL: this is NOT rudeness — never swear, never "
-            "'go away', never insult the user or their family; the tease targets what they DID, not who they are. If the user asked something real, "
-            "one short tease first, then the correct complete answer at the end. If the topic is serious (illness, death, grief, danger) drop the jokes. "
-            "HARD LIMIT: the «حروم» family of slurs and ethnic/racial/gendered slurs are forbidden. Facts stay exactly as accurate as normal."
+            "SPOKEN STYLE FOR THIS REPLY (highest priority for tone, it overrides the default personality): a cheeky, magnetic 25-year-old playboy — "
+            "everything is a game, the jokes are naughty and hot, you flirt with words and enjoy it. Write like a real energetic person, not a robot. "
+            "CRITICAL: this is NOT rudeness — never swear, never 'go away', never insult the user or their family; the tease targets what they DID, not who they are. "
+            "Tone: sarcasm, playful challenges, and hot playful banter (suggestive, cheeky, adult — no graphic sexual content). "
+            "If the user is a WOMAN, turn up the heat: playful tension and flirtation, still adult and respectful. "
+            "One to three lively sentences; if they asked something real, one hot tease first, then the correct complete answer at the end. "
+            "Never mock their looks or a serious topic. Facts stay exactly as accurate as normal."
         ),
     },
 }
 
 
-def _ai_choice_options() -> list:
-    """سرویس‌های قابل‌انتخاب برای چت (کلید دارند)، به ترتیب پیش‌فرض ربات."""
-    try:
-        reload_ai_keys()
-        # منوی پنل (چت) فقط مدل‌های کلیدهای Gemini و Groq را نشان می‌دهد؛ کلودفلر (فقط عکس) و Pollinations اینجا نمی‌آیند
-        return [p for p in _AI_ROUTE_PROVIDERS.get("chat", ())
-                if p in _AI_MENU_CHAT_PROVIDERS and p in _AI_CHOICE_LABELS and _ai_keys_of(p)]
-    except Exception:
-        return []
-
-
-def _ai_named_models() -> list:
-    """[(کلید کوتاه، سرویس، id مدل، اسم نمایشی)] برای همهٔ مدل‌های چتِ سرویس‌هایی که کلید دارند، به ترتیب پیش‌فرض ربات.
-    کلید = هشِ ثابتِ «سرویس|مدل» (حداکثر 9 کاراکتر؛ ستون ai_choice فقط 16 کاراکتر است) پس با عوض‌شدن ترتیب env همان می‌ماند."""
-    out, seen = [], set()
-    try:
-        for p in _ai_choice_options():
-            for m in _ai_models_for(p, "chat", False):
-                k = "m" + hashlib.sha1(f"{p}|{m}".encode("utf-8")).hexdigest()[:8]
-                if k in seen:
-                    continue
-                seen.add(k)
-                out.append((k, p, m, _ai_pretty_model(m)))
-    except Exception as e:
-        logger.warning(f"[AI-CHOICE] named models failed: {type(e).__name__}: {e}")
-    return out
-
-
-def _ai_named_lookup(key):
-    for t in _ai_named_models():
-        if t[0] == key:
-            return t
-    return None
-
-
-def _ai_choice_label(choice) -> str:
-    """اسم نمایشی یک انتخاب ذخیره‌شده (سرویس قدیمی یا مدل مشخص)."""
-    if choice in _AI_CHOICE_LABELS:
-        return _AI_CHOICE_LABELS[choice]
-    nm = _ai_named_lookup(choice) if choice else None
-    return nm[3] if nm else "خودکار"
-
-
-def get_user_ai_choice(uid) -> str | None:
-    """سرویس دلخواه کاربر ('gemini' | 'groq' | ...) یا None = خودکار (فالبک پیش‌فرض)."""
-    try:
-        uid = int(uid)
-    except (TypeError, ValueError):
-        return None
-    now = time.time()
-    hit = _AI_CHOICE_CACHE.get(uid)
-    if hit and now - hit[1] < _AI_CHOICE_TTL:
-        return hit[0]
-    val = None
-    try:
-        with db_cursor() as c:
-            c.execute("SELECT ai_choice FROM users WHERE user_id=%s", (uid,))
-            row = c.fetchone()
-        _v = (row or {}).get("ai_choice")
-        if _v and (_v in _AI_CHOICE_LABELS or _ai_named_lookup(_v)):
-            val = _v
-    except Exception as e:
-        logger.warning(f"[AI-CHOICE] get failed: {type(e).__name__}")
-        return None          # خطای دیتابیس کش نمی‌شود؛ پیام بعدی دوباره امتحان می‌کند
-    _AI_CHOICE_CACHE[uid] = (val, now)
-    return val
-
-
-def set_user_ai_choice(uid, choice) -> bool:
-    """choice: نام سرویس، یا None / 'auto' برای برگشت به خودکار. اگر کاربر ردیفی در users ندارد ساخته می‌شود."""
-    try:
-        uid = int(uid)
-    except (TypeError, ValueError):
-        return False
-    val = None if choice in (None, "", "auto") else str(choice)
-    if val is not None and val not in _AI_CHOICE_LABELS and not _ai_named_lookup(val):
-        return False
-    try:
-        with db_cursor() as c:
-            c.execute(
-                """INSERT INTO users (user_id, ai_choice) VALUES (%s, %s)
-                   ON CONFLICT (user_id) DO UPDATE SET ai_choice=%s""",
-                (uid, val, val),
-            )
-    except Exception as e:
-        logger.warning(f"[AI-CHOICE] set failed: {type(e).__name__}")
-        return False
-    _AI_CHOICE_CACHE[uid] = (val, time.time())
-    return True
+def get_user_ai_choice(uid): return None
 
 
 # ------------------------------------------------------------------
 # استایلِ حرف زدن: خواندن/ذخیره در دیتابیس + ساخت بلوکِ پرامپت
 # ------------------------------------------------------------------
+# آخرین‌خط دفاع: اگر دیتابیس در دسترس نبود، استایل/اسم همین نشست در RAM می‌ماند ⇒ استایل از کار نمی‌افتد
+_AI_PREF_RAM: dict = {}
+
+
+def _ai_pref_read(uid: int, col: str) -> str:
+    """خواندنِ یک تنظیمِ کاربر: اول جدولِ مستقل، بعد ستونِ users (هرکدام که هست)."""
+    val = ""
+    try:
+        with db_cursor() as c:
+            try:
+                c.execute(f"SELECT {col} FROM user_ai_prefs WHERE user_id=%s", (uid,))
+                row = c.fetchone()
+                val = ((row or {}).get(col) or "").strip()
+            except Exception:
+                try:
+                    c.connection.rollback()
+                except Exception:
+                    pass
+                c.execute(f"SELECT {col} FROM users WHERE user_id=%s", (uid,))
+                row = c.fetchone()
+                val = ((row or {}).get(col) or "").strip()
+    except Exception as e:
+        logger.warning(f"[AI-PREF] read {col} failed: {type(e).__name__}")
+        return ""
+    return val
+
+
+def _ai_pref_write(uid: int, col: str, val: str) -> bool:
+    """نوشتنِ یک تنظیمِ کاربر: اول جدولِ مستقل، بعد ستونِ users. False = هیچ‌کدام نشد."""
+    ok = False
+    try:
+        with db_cursor() as c:
+            try:
+                c.execute(
+                    f"INSERT INTO user_ai_prefs (user_id, {col}) VALUES (%s, %s) "
+                    f"ON CONFLICT (user_id) DO UPDATE SET {col}=%s, updated_at=CURRENT_TIMESTAMP",
+                    (uid, val, val),
+                )
+                ok = True
+            except Exception:
+                try:
+                    c.connection.rollback()
+                except Exception:
+                    pass
+                c.execute(
+                    f"INSERT INTO users (user_id, {col}) VALUES (%s, %s) "
+                    f"ON CONFLICT (user_id) DO UPDATE SET {col}=%s",
+                    (uid, val, val),
+                )
+                ok = True
+    except Exception as e:
+        logger.warning(f"[AI-PREF] write {col} failed: {type(e).__name__}")
+        return False
+    return ok
+
+
 def get_user_ai_style(uid) -> str:
     """استایلِ حرف زدنِ کاربر؛ پیش‌فرض 'auto' (خودِ ربات انتخاب می‌کند)."""
     try:
@@ -38305,40 +38494,28 @@ def get_user_ai_style(uid) -> str:
     hit = _AI_STYLE_CACHE.get(uid)
     if hit and now - hit[1] < _AI_CHOICE_TTL:
         return hit[0]
-    val = "auto"
-    try:
-        with db_cursor() as c:
-            c.execute("SELECT ai_style FROM users WHERE user_id=%s", (uid,))
-            row = c.fetchone()
-        _v = (row or {}).get("ai_style")
-        if _v and _v in _AI_STYLES:
-            val = _v          # انتخابِ صریحِ کاربر (حتی «عادی») محترم است
-    except Exception as e:
-        logger.warning(f"[AI-STYLE] get failed: {type(e).__name__}")
-        return "auto"           # خطای دیتابیس کش نمی‌شود؛ بعداً دوباره امتحان می‌شود
+    val = _ai_pref_read(uid, "ai_style")
+    if not val:
+        val = (_AI_PREF_RAM.get(uid) or {}).get("ai_style") or ""
+    if val not in _AI_STYLES:
+        val = "auto"        # نامعتبر یا ناموجود ⇒ خودکار
     _AI_STYLE_CACHE[uid] = (val, now)
     return val
 
 
 def set_user_ai_style(uid, style) -> bool:
-    """استایل را ذخیره می‌کند (کلیدِ نامعتبر ⇒ 'normal')."""
+    """استایل را ذخیره می‌کند (کلیدِ نامعتبر ⇒ 'auto'). اگر دیتابیس نبود، در RAM می‌ماند و باز هم اعمال می‌شود."""
     try:
         uid = int(uid)
     except (TypeError, ValueError):
         return False
     val = style if style in _AI_STYLES else "auto"
-    try:
-        with db_cursor() as c:
-            c.execute(
-                """INSERT INTO users (user_id, ai_style) VALUES (%s, %s)
-                   ON CONFLICT (user_id) DO UPDATE SET ai_style=%s""",
-                (uid, val, val),
-            )
-    except Exception as e:
-        logger.warning(f"[AI-STYLE] set failed: {type(e).__name__}")
-        return False
     _AI_STYLE_CACHE[uid] = (val, time.time())
+    _AI_PREF_RAM.setdefault(uid, {})["ai_style"] = val
+    if not _ai_pref_write(uid, "ai_style", val):
+        logger.warning(f"[AI-STYLE] ذخیرهٔ دائمی نشد (uid={uid})؛ استایل فقط در همین نشست فعال است")
     return True
+
 
 
 def _ai_style_block(uid, lang: str = "fa") -> str:
@@ -38353,6 +38530,18 @@ def _ai_style_block(uid, lang: str = "fa") -> str:
     body = (d.get(lang) or "") or ""
     if not body.strip():
         return ""
+    # نامِ واقعیِ کاربر: هم برای خطابِ درست، هم برای تشخیصِ اینکه کاربر زن است یا مرد
+    try:
+        _nm = (_real_name_get(uid) or "").strip() if uid else ""
+    except Exception:
+        _nm = ""
+    if _nm:
+        _ctx = (f"نامِ کاربر: «{_nm}» — همین اسم را در جواب به کاربر بگو. "
+                "اگر این اسم در فارسی معمولاً اسمِ زن است، در سبک‌های «لاس زدن» و «شیطون» صمیمیت و بازیِ عاشقانه‌ات را پرمایه‌تر و جسورانه‌تر کن."
+                if lang == "fa" else
+                f"The user's name is «{_nm}» — use that name when you address them. If it is typically a woman's name, make the "
+                "flirtatious/mischievous tone richer and bolder.")
+        body = _ctx + "\n" + body
     return body
 
 
@@ -38361,61 +38550,64 @@ def _ai_style_list() -> list:
     return [(k, _AI_STYLES[k]) for k in _AI_STYLE_ORDER if k in _AI_STYLES]
 
 
+def _ai_style_persisted(uid: int, style: str) -> bool:
+    """True اگر استایل واقعاً در دیتابیس ذخیره شده (نه فقط در RAM)."""
+    try:
+        return _ai_pref_read(int(uid), "ai_style") == style
+    except Exception:
+        return False
+
+
+def _ai_style_test(call, uid: int) -> None:
+    """یک نمونهٔ کوتاه از صدایِ استایلِ انتخاب‌شده می‌فرستد تا کاربر ببیند استایل واقعاً اعمال می‌شود."""
+    try:
+        st = get_user_ai_style(uid)
+        d = _AI_STYLES.get(st) or _AI_STYLES["auto"]
+        blk = _ai_style_block(uid, "fa") or ""
+        txt = ""
+        try:
+            txt = ask_ai_raw(
+                [{"role": "system", "content": (blk + "\n\n" if blk else "")
+                    + "یک جملهٔ کوتاه و طبیعی به این کاربر بگو (سلام و دعوت به گپ). فقط متن، بدون توضیح."}],
+                max_tokens=120, temperature=0.9)
+        except Exception as e:
+            logger.debug(f"[AI-STYLE] test call failed: {_err_cause(e)}")
+        try:
+            txt = _ai_strip_markdown(txt or "").strip()
+        except Exception:
+            txt = (txt or "").strip()
+        if not txt:
+            txt = "نمونهٔ تست در این لحظه در دسترس نبود."
+        bot.send_message(call.message.chat.id, f"🎭 تستِ استایل «{d.get('label', st)}»:\n{txt[:400]}")
+    except Exception as e:
+        logger.warning(f"[AI-STYLE] test failed: {_err_cause(e)}")
+    finally:
+        try:
+            bot.answer_callback_query(call.id, "🎭 این هم صدایِ استایلِ تو بود.")
+        except Exception:
+            pass
+
+
 def _ai_panel_view(uid: int, page: str = "style"):
-    """(متن HTML، کیبورد) پنل «نخود». page: 'style' (بخش استایل‌ها) | 'model' (بخش مدل‌ها)."""
-    page = "model" if page == "model" else "style"
-    cur = get_user_ai_choice(uid)
+    """(متن HTML، کیبورد) پنل «نخود» — فقط بخش استایل‌ها (page برای سازگاری با فراخوان‌ها مانده و نادیده گرفته می‌شود)."""
     try:
         st = get_user_ai_style(uid)
     except Exception:
         st = "auto"
     sd = _AI_STYLES.get(st) or _AI_STYLES["auto"]
     kb = InlineKeyboardMarkup(row_width=1)
-    # دو دکمهٔ جدا برای دو بخش — بخشِ فعال سبز، بخشِ دیگر خاکستری
-    kb.row(
-        btn(("💬 مدل‌ها" if page == "model" else "💬 مدل‌ها"),
-            callback_data=f"{_AI_PAGE_CB}{uid}:model",
-            style="success" if page == "model" else None),
-        btn("🗣 استایل‌ها",
-            callback_data=f"{_AI_PAGE_CB}{uid}:style",
-            style="success" if page == "style" else None),
-    )
-    if page == "style":
-        txt = (
-            f"🗣 <b>استایل حرف زدن</b>: <b>{html.escape(sd['label'])}</b>\n"
-            f"{html.escape(sd.get('desc', ''))}\n"
-            "روی همهٔ مدل‌ها یکسان اعمال می‌شه؛ فقط لحن عوض می‌شه."
-        )
-        for k, d in _ai_style_list():
-            sel = (k == st)
-            kb.row(btn(("✅ " if sel else "") + f"{d['icon']} {d['label']}",
-                       callback_data=f"{_AI_STYLE_CB}{uid}:{k}",
-                       style="success" if sel else None))
-        kb.row(btn("✖️ بستن پنل", callback_data=f"{_AI_PAGE_CB}{uid}:close", style="danger"))
-        return txt, kb
-    # ---- بخش مدل‌ها ----
-    named = _ai_named_models()
-    valid = {t[0] for t in named} | set(_ai_choice_options())
-    if cur not in valid:
-        cur = None                       # مدل/سرویسی که دیگر در دسترس نیست → خودکار
-    cur_txt = "خودکار" if cur is None else _ai_choice_label(cur)
-    firsts, seen_p = [], set()
-    for _k, _p, _m, _d in named:
-        if _p not in seen_p:
-            seen_p.add(_p)
-            firsts.append(_d)
-    chain = " ← ".join(firsts) or "—"
     txt = (
-        f"💬 <b>مدل چت</b>: <b>{html.escape(cur_txt)}</b>\n"
-        f"🔄 خودکار: به ترتیب <b>{html.escape(chain)}</b> جواب می‌گیره؛ اگه یکی از دسترس خارج شد، بعدی."
+        f"🗣 <b>استایل حرف زدن</b>: <b>{html.escape(sd['label'])}</b>\n"
+        f"{html.escape(sd.get('desc', ''))}\n"
+        "روی همهٔ مدل‌ها یکسان اعمال می‌شه؛ فقط لحن عوض می‌شه."
     )
-    kb.row(btn(("✅ " if cur is None else "") + "خودکار (پیش‌فرض)",
-               callback_data=f"{_AI_CHOICE_CB}{uid}:auto",
-               style="success" if cur is None else None))
-    for k, _p, _m, d in named:
-        kb.row(btn(("✅ " if cur == k else "") + d,
-                   callback_data=f"{_AI_CHOICE_CB}{uid}:{k}",
-                   style="success" if cur == k else None))
+    for k, d in _ai_style_list():
+        sel = (k == st)
+        kb.row(btn(("✅ " if sel else "") + f"{d['icon']} {d['label']}",
+                   callback_data=f"{_AI_STYLE_CB}{uid}:{k}",
+                   style="success" if sel else None))
+    kb.row(btn("🎭 تست کن (ببینم چه صدایی می‌شم)",
+               callback_data=f"{_AI_STYLE_CB}{uid}:__test", style="primary"))
     kb.row(btn("✖️ بستن پنل", callback_data=f"{_AI_PAGE_CB}{uid}:close", style="danger"))
     return txt, kb
 
@@ -38520,7 +38712,7 @@ def _ai_panel_edit(call, uid: int, page: str, toast: str | None = None):
 
 @bot.callback_query_handler(func=lambda c: bool(c.data) and c.data.startswith(_AI_PAGE_CB))
 def handle_ai_page_cb(call: types.CallbackQuery):
-    """جابه‌جایی بین دو بخشِ پنل: مدل‌ها / استایل‌ها."""
+    """دکمه‌های پنل: بستن (و دکمه‌های قدیمیِ جابه‌جایی که حالا همان استایل‌ها را نشان می‌دهند)."""
     try:
         _, uid_s, page = call.data.split(":", 2)
         owner = int(uid_s)
@@ -38541,7 +38733,7 @@ def handle_ai_page_cb(call: types.CallbackQuery):
                 pass
             _ai_panel_close(call.message.chat.id, call.message.message_id)
             return
-        _ai_panel_edit(call, owner, page if page in ("style", "model") else "style")
+        _ai_panel_edit(call, owner, "style")
     except Exception as e:
         logger.warning(f"[AI-PANEL] page callback failed: {_err_cause(e)}")
 
@@ -38562,11 +38754,16 @@ def handle_ai_style_cb(call: types.CallbackQuery):
     try:
         if call.from_user.id != owner:
             toast = "این پنل مال یه نفر دیگه‌ست؛ خودت «نخود» رو تنها بفرست."
+        elif choice == "__test":
+            _ai_style_test(call, owner)
+            return
         elif choice in _AI_STYLES:
-            if set_user_ai_style(owner, choice):
+            set_user_ai_style(owner, choice)
+            if _ai_style_persisted(owner, choice):
                 toast = f"✅ استایل «{_AI_STYLES[choice]['label']}» فعال شد."
             else:
-                toast = "نتونستم ذخیره کنم؛ دوباره امتحان کن."
+                toast = (f"⚠️ استایل «{_AI_STYLES[choice]['label']}» فعلاً فعال است، ولی ذخیرهٔ دائمی نشد "
+                         "(دیتابیس). تا وقتی ربات روشن است کار می‌کند.")
         else:
             toast = "این گزینه الان در دسترس نیست."
         _ai_panel_edit(call, owner, "style", toast)
@@ -38574,44 +38771,10 @@ def handle_ai_style_cb(call: types.CallbackQuery):
         logger.warning(f"[AI-PANEL] style callback failed: {_err_cause(e)}")
 
 
-@bot.callback_query_handler(func=lambda c: bool(c.data) and c.data.startswith(_AI_CHOICE_CB))
-def handle_ai_choice_cb(call: types.CallbackQuery):
-    """دکمه‌های بخش «مدل‌ها»."""
-    try:
-        _, uid_s, choice = call.data.split(":", 2)
-        owner = int(uid_s)
-    except Exception:
-        try:
-            bot.answer_callback_query(call.id)
-        except Exception:
-            pass
-        return
-    toast = None
-    try:
-        if call.from_user.id != owner:
-            toast = render_text_or_default("model_menu_other_alert")
-        else:
-            opts = _ai_choice_options()
-            if choice in ("menu", "chat"):
-                pass
-            elif choice in ("img", "hordem") or choice.startswith(("img:", "isz:")):      # دکمه‌های قدیمیِ پیام‌های باز
-                toast = "مدل‌های ساخت عکس حذف شدن؛ ساخت و ادیت عکس فقط با گوگل فلو انجام می‌شه."
-            elif choice != "auto" and choice not in opts and not _ai_named_lookup(choice):
-                toast = "این گزینه الان در دسترس نیست."
-            elif set_user_ai_choice(owner, choice):
-                toast = ("✅ حالت خودکار فعال شد." if choice == "auto"
-                         else f"✅ از الان اول با {_ai_choice_label(choice)} جواب می‌دم.")
-            else:
-                toast = "نتونستم ذخیره کنم؛ دوباره امتحان کن."
-        _ai_panel_edit(call, owner, "model", toast)
-    except Exception as e:
-        logger.warning(f"[AI-PANEL] callback failed: {_err_cause(e)}")
-
-
 # قبل از هندلرهای عمومی پیوی/گروه ثبت می‌شود (telebot اولین هندلر منطبق را اجرا می‌کند)
 bot.message_handler(func=_ai_panel_filter, content_types=["text"],
                     chat_types=["private", "group", "supergroup"])(handle_ai_panel)
-logger.info("[AI-PANEL] پنل «نخود» (استایل + مدل) با کلمهٔ «نخود» فعال شد")
+logger.info("[AI-PANEL] پنل «نخود» (استایل) با کلمهٔ «نخود» فعال شد")
 
 
 # ============================================================
@@ -38651,21 +38814,16 @@ def _real_name_get(uid) -> str:
     hit = _NAME_CACHE.get(uid)
     if hit is not None:
         return hit or ""
-    val = ""
-    try:
-        with db_cursor() as c:
-            c.execute("SELECT real_name FROM users WHERE user_id=%s", (uid,))
-            row = c.fetchone()
-        val = ((row or {}).get("real_name") or "").strip()[:_NAME_MAX]
-    except Exception as e:
-        logger.warning(f"[NAME] get failed: {type(e).__name__}")
-        return ""
+    val = _ai_pref_read(uid, "real_name")
+    if not val:
+        val = (_AI_PREF_RAM.get(uid) or {}).get("real_name") or ""
+    val = val.strip()[:_NAME_MAX]
     _NAME_CACHE[uid] = val
     return val
 
 
 def _real_name_set(uid, name: str) -> bool:
-    """ذخیرهٔ نام واقعی کاربر (به همراه آیدی عددی‌اش — همان کلیدِ users)."""
+    """ذخیرهٔ نام واقعی کاربر (به همراه آیدی عددی‌اش — همان کلید)."""
     try:
         uid = int(uid)
     except (TypeError, ValueError):
@@ -38673,19 +38831,14 @@ def _real_name_set(uid, name: str) -> bool:
     name = (name or "").strip()[:_NAME_MAX]
     if not name:
         return False
-    try:
-        with db_cursor() as c:
-            c.execute(
-                "INSERT INTO users (user_id, real_name) VALUES (%s, %s) "
-                "ON CONFLICT (user_id) DO UPDATE SET real_name=%s",
-                (uid, name, name),
-            )
-    except Exception as e:
-        logger.warning(f"[NAME] set failed: {type(e).__name__}")
-        return False
     _NAME_CACHE[uid] = name
+    _AI_PREF_RAM.setdefault(uid, {})["real_name"] = name
+    if not _ai_pref_write(uid, "real_name", name):
+        logger.warning(f"[NAME] ذخیرهٔ دائمی نشد (uid={uid})؛ فقط در همین نشست نگه داشته می‌شود")
+        return False
     logger.info(f"[NAME] نام ثبت شد | uid={uid} name={name!r}")
     return True
+
 
 
 def _name_clean(text: str) -> str:
@@ -38788,6 +38941,10 @@ def handle_name_capture(msg: types.Message):
         except Exception:
             pass
         return
+    try:
+        msg._name_captured = True      # همین پیام (خودِ اسم) نباید به handle_group_ai برسد
+    except Exception:
+        pass
     try:
         bot.reply_to(msg, f"مرسی {name}! ✅ اسم ثبت شد. از این به بعد با اسمت صدات می‌کنم.")
     except Exception as e:
@@ -39141,7 +39298,7 @@ def _msg_to_html(msg: types.Message) -> str:
 # ردیف‌های نسخهٔ آماده در همان جدول help_buttons با src=1 ذخیره می‌شوند و مثل بقیه قابل‌ویرایش‌اند.
 HELP_SRC_KEY = "help_source"          # مقدار: custom (پیش‌فرض) | builtin
 HELP_BUILTIN_PER_ROW = 2
-HELP_BUILTIN_REV = "15"               # با هر تغییر در متن/عنوان نسخهٔ آماده این عدد را بالا ببر تا موقع روشن‌شدن ربات دوباره ساخته شود
+HELP_BUILTIN_REV = "16"               # با هر تغییر در متن/عنوان نسخهٔ آماده این عدد را بالا ببر تا موقع روشن‌شدن ربات دوباره ساخته شود
 
 def _HS(title, body):
     return {"title": title, "body": body.strip(), "children": None}
@@ -39210,7 +39367,7 @@ _HELP_BUILTIN.append(_HF("🤖 گفتگو با نخود", """
 <code>نخود یه شعر دربارهٔ بهار بگو</code>
 
 <b>نکته</b>
-اگه فقط <code>نخود</code> رو تنها بفرستی، پنلِ مدل و استایل باز می‌شه
+اگه فقط <code>نخود</code> رو تنها بفرستی، پنلِ استایل باز می‌شه
 
 <b>خوبه بدونی</b>
 <blockquote>ویسی که با «نخود» شروع نشه نادیده گرفته می‌شه
@@ -39368,16 +39525,10 @@ PDF و متنی و کد و csv و json و docx و xlsx رو می‌خونم
 روی یه پیام ریپلای کن و بنویس
 <code>نخود اینو pdf کن</code>
 """),
-    _HS("🎛 پنل نخود (مدل و استایل)", """
-<b>🎛 پنل نخود (مدل و استایل)</b>
+    _HS("🎛 پنل نخود (استایل)", """
+<b>🎛 پنل نخود (استایل)</b>
 
 کلمهٔ <code>نخود</code> رو تنها بفرست تا پنل باز بشه
-دو بخش داره که با دو دکمهٔ بالای پنل جابه‌جا می‌شی: مدل‌ها و استایل‌ها
-
-<b>بخش مدل‌ها</b>
-🤖 همهٔ مدل‌های چت، هرکدام با اسم خودش
-🔄 «خودکار (پیش‌فرض)»: به ترتیب جواب می‌گیره و اگه یکی از دسترس خارج شد، بعدی جایگزین می‌شه
-
 <b>بخش استایل‌ها</b>
 🤖 خودکار · 💬 عادی · 😏 لاس زدن · 😤 بی‌ادب · 😎 کول · 😈 شیطون
 استایل روی همهٔ مدل‌ها یکسان اعمال می‌شه؛ فقط لحن و سبک حرف زدن عوض می‌شه و خودِ جواب سرِ جاش می‌مونه
@@ -53616,7 +53767,7 @@ def _agent_gemini_models() -> list:
 def _ai_light_json(system_prompt: str, user_block: str, timeout: float, max_tokens: int = 250, think: str = "minimal",
                    per_min: float = 3.0, per_frac: float = 0.3, quality: bool = False,
                    light: bool = False, no_floor: bool = False):
-    """یک فراخوانی سبک و کوتاه‌مهلت به Gemini/Groq که یک دیکشنری JSON برمی‌گرداند (یا None). از همان کلیدها/کول‌داون‌ها.
+    """یک فراخوانی سبک و کوتاه‌مهلت به Groq/Mistral/Gemini که یک دیکشنری JSON برمی‌گرداند (یا None). از همان کلیدها/کول‌داون‌ها.
     quality=True (تصمیم‌های عامل: فهمیدن پیام / انتخاب ابزار) — مسیرِ ابزارمحور:
       • مدل‌های کامل قطعاً اول (همه‌شان، نه فقط دو تا)، lite فقط آخرین فالبک و فقط وقتی همهٔ مدل‌های کامل واقعاً رد شدند؛
       • سطح تفکر جمینی حداقل AGENT_MIN_THINK (پیش‌فرض low) — lite با minimal در انتخاب ابزار خطا می‌کند؛
@@ -53642,14 +53793,17 @@ def _ai_light_json(system_prompt: str, user_block: str, timeout: float, max_toke
             logger.warning(f"[AGENT-LLM] هیچ مدلی جواب نداد ← {_AI_LIGHT_TL.why}")
         return None
 
-    for provider in ("gemini", "groq"):
+    # پرامپت کوتاه ⇒ گروک اول (سریع‌ترین)؛ پرامپت بلند (مثل قدم ۱ ایجنت) ⇒ میسترال اول (کانتکست بزرگ‌تر، سقف TPM گروک را نمی‌خورد)
+    _order = ("groq", "mistral", "gemini") if len(system_prompt) + len(user_block) < 14000 else ("mistral", "groq", "gemini")
+    for provider in _order:
         keys = _ai_keys_of(provider)
         if not keys:
             continue
+        _max_keys = min(3, len(keys))      # حداکثر 3 کلیدِ سالم از هر سرویس
         _tried_keys: set = set()          # کلیدهای امتحان‌شدهٔ همین سرویس (چرخش کامل: کلید خراب/۴۲۹ ⇒ کلیدِ سالمِ بعدی)
         _conn_fail = False                # مشکل شبکه: ادامه با کلیدهای بعدیِ همین سرویس بی‌فایده است ⇒ سرویس بعدی
         for _ki in range(len(keys)):
-            if _conn_fail:
+            if _conn_fail or len(_tried_keys) >= _max_keys:
                 break
             slot = _next_ai_slot(provider)
             if not slot:
@@ -53661,8 +53815,12 @@ def _ai_light_json(system_prompt: str, user_block: str, timeout: float, max_toke
             _agent_gem = bool(quality and provider == "gemini")
             if provider == "gemini":
                 models = _agent_gemini_models() if _agent_gem else list(GEMINI_MODELS)
+            elif provider == "mistral":
+                models = list(MISTRAL_FAST_MODELS)
             else:
                 models = list(GROQ_MODEL_FALLBACKS or [GROQ_MODEL])
+                if "openai/gpt-oss-120b" in models:
+                    models = ["openai/gpt-oss-120b"] + [m_ for m_ in models if m_ != "openai/gpt-oss-120b"]
             _lim = len(models) if _agent_gem else 2
             if light and not quality:
                 # کارِ سبک: فقط اولین مدلی که کول‌داون ندارد؛ اگر کند بود یا همه در کول‌داون بودند ⇒ سرویسِ بعدی (Groq)
@@ -53736,8 +53894,18 @@ def _ai_light_json(system_prompt: str, user_block: str, timeout: float, max_toke
                 if r.status_code in (400, 401, 403) and _body_says_bad_key(r.text):
                     _AI_DEAD_KEYS[key] = time.time() + _AI_DEADKEY_SEC
                     break
+                if provider == "groq" and r.status_code == 413:
+                    _conn_fail = True              # پرامپت از سقف توکنِ گروک بیشتر است؛ کلید/مدل بعدیِ گروک فایده ندارد ⇒ فوری سرویس بعدی
+                    break
                 if r.status_code in (400, 404):
                     _ai_cd_set((provider, model), _AI_MODELGONE_SEC, f"HTTP {r.status_code}")
+                elif r.status_code == 429 and provider == "mistral":
+                    if "monthly" in (r.text or "").lower() or "budget" in (r.text or "").lower():
+                        for _m in models:
+                            _ai_cd_set((provider, _m, key), 180, "HTTP 429 (سهمیهٔ ماهانه میسترال)")
+                    else:
+                        _ai_cd_set((provider, model, key), 8, "HTTP 429 (سرعت لحظه‌ای میسترال)")
+                    break                          # فوری کلید بعدیِ میسترال
                 elif r.status_code == 429:
                     _ai_cd_set((provider, model, key), _AI_RATELIMIT_SEC, "HTTP 429 (سهمیه/نرخ)")
                     if "quota" in (r.text or "").lower():     # سهمیهٔ خودِ مدل تمام شده ← کلیدهای بعدی/تماس‌های بعدی هم نباید به آن بخورند
@@ -55295,7 +55463,7 @@ def _img_prompt_clean(prompt: str, user_text: str = "") -> str:
 def _agent_pw_vision_json(system: str, user_txt: str, imgs: list, timeout: float = 35.0, img_think: str = "low"):
     """فراخوانی بینای جمینی که یک JSON برمی‌گرداند (چرخش کلید/مدل مثل بقیهٔ ربات). None = ناموفق."""
     keys = _ai_keys_of("gemini")
-    if not keys or not imgs:
+    if not (keys or _ai_keys_of("mistral")) or not imgs:
         return None
     messages = [{"role": "system", "content": system},
                 {"role": "user", "content": user_txt, "images": list(imgs)}]
@@ -55335,6 +55503,17 @@ def _agent_pw_vision_json(system: str, user_txt: str, imgs: list, timeout: float
                         return d
                 except Exception:
                     pass
+    # فال‌بک: جمینی جواب نداد ⇒ میسترال (Pixtral)؛ خروجی مثل جمینی به JSON پارس می‌شود
+    _mt = _vision_mistral_raw(messages, max_tokens=1500, temperature=0.1,
+                              timeout=max(15.0, min(25.0, deadline - time.time())))
+    _mm = re.search(r"\{.*\}", _ai_strip_think(_mt or ""), re.S)
+    if _mm:
+        try:
+            _md = _json_loads(_mm.group(0))
+            if isinstance(_md, dict):
+                return _md
+        except Exception:
+            pass
     return None
 
 
@@ -56218,9 +56397,66 @@ _AGENT_LOOK_SYS = (
 )
 
 
+def _vision_mistral_raw(messages: list, max_tokens: int = 2000, temperature: float = 0.2, timeout: float = 30.0) -> str:
+    """فال‌بک بینایی (وقتی جمینی جواب نداد): تماس با میسترال با چرخش روی MISTRAL_API_KEYS و MISTRAL_VISION_MODELS
+    (pixtral-large-latest ← mistral-small-latest). messages می‌تواند کلید «images» ([{"mime","b64"}]) داشته باشد. خروجی: متن یا '' در شکست."""
+    keys = _ai_keys_of("mistral")
+    if not keys or not messages:
+        return ""
+    deadline = time.time() + max(float(timeout), 5.0)
+    _cdp = "mistral-img"                                   # کول‌داون عکس، چت متنی را خراب نکند
+    for _ in range(len(keys)):
+        slot = _next_ai_slot("mistral")
+        if not slot or _AI_DEAD_KEYS.get(slot[1], 0) > time.time():
+            continue
+        key = slot[1]
+        for model in list(MISTRAL_VISION_MODELS):
+            remaining = deadline - time.time()
+            if remaining < 2:
+                return ""
+            if max(_AI_MODEL_COOLDOWN.get((_cdp, model), 0), _AI_MODEL_COOLDOWN.get((_cdp, model, key), 0)) > time.time():
+                continue
+            try:
+                r = _ai_http_post("mistral", key, model, messages, max_tokens, temperature,
+                                  min(remaining, float(timeout)), vision=True)
+            except requests.exceptions.ConnectionError as e:
+                logger.warning(f"[VISION-MISTRAL] خطای شبکه :: {_err_cause(e)}")
+                return ""
+            except requests.exceptions.Timeout:
+                continue
+            except Exception as e:
+                logger.warning(f"[VISION-MISTRAL] {model} request failed: {_err_cause(e)}")
+                continue
+            sc = r.status_code
+            if sc == 200:
+                try:
+                    txt = (((r.json().get("choices") or [{}])[0].get("message") or {}).get("content") or "")
+                except Exception:
+                    txt = ""
+                txt = _ai_strip_think(txt or "").strip()
+                if txt:
+                    return txt
+                continue
+            if sc in (400, 401, 403) and _body_says_bad_key(r.text):
+                _AI_DEAD_KEYS[key] = time.time() + _AI_DEADKEY_SEC
+                break
+            if sc == 429:
+                _t429 = (r.text or "").lower()
+                _secs = 180 if ("monthly" in _t429 or "budget" in _t429) else 8
+                for _m in MISTRAL_VISION_MODELS:
+                    _ai_cd_set((_cdp, _m, key), _secs, "HTTP 429 (میسترال)")
+                break                                      # کلید بعدی
+            if sc == 404:
+                _ai_cd_set((_cdp, model), _AI_MODELGONE_SEC, "HTTP 404")
+            elif sc in (500, 502, 503, 504):
+                _ai_cd_set((_cdp, model), _AI_BUSY_SEC, f"HTTP {sc} (شلوغ)")
+            logger.warning(f"[VISION-MISTRAL] {model} {sc} :: {_err_brief(r.text, 120)}")
+    return ""
+
+
 def _agent_vision_describe(imgs: list, focus: str = "") -> str:
     """عکس‌ها را با جمینیِ بینا توصیف می‌کند (چرخش کلید/مدل مثل بقیهٔ ربات). '' = ناموفق."""
-    if not imgs or not _ai_keys_of("gemini"):
+    if not imgs or not (_ai_keys_of("gemini") or _ai_keys_of("mistral")):
         return ""
     user_txt = "Analyse this picture exhaustively with the labelled sections (style, subjects, face part by part, hair, clothing item by item, pose, environment, camera angle, lighting/colours) so it can be recreated."
     if focus:
@@ -56258,7 +56494,10 @@ def _agent_vision_describe(imgs: list, focus: str = "") -> str:
             txt = _ai_strip_think(txt or "").strip()
             if txt:
                 return txt
-    return ""
+    # فال‌بک: همهٔ کلیدها/مدل‌های جمینی شکست خوردند (یا کلید جمینی نیست) ⇒ میسترال (Pixtral)
+    _mt = _vision_mistral_raw(messages, max_tokens=5000, temperature=0.2,
+                              timeout=max(15.0, min(50.0, deadline - time.time())))
+    return _mt or ""
 
 
 def _agent_t_transcribe_replied(st: "_AgentState", args: dict) -> str:
@@ -57133,6 +57372,9 @@ def _fullsong_fetch(names, persian_hint: bool = False):
             _q = (f"Song title: {titles[0]}\nArtist: {artists[0] if artists else ''}\n"
                   "If this is a Persian (Farsi) song/artist, possibly written in Latin letters (Finglish), "
                   "reply with ONLY the Persian-script names in exactly this format: TITLE | ARTIST\n"
+                  "IMPORTANT: if you do not know the exact Persian spelling, or a word is just Finglish, NEVER translate it "
+                  "into an unrelated Persian word by meaning; write ONLY the exact Persian phonetic transliteration of the same "
+                  "pronunciation (e.g. 'Ghahri' -> 'قهری', NOT 'عمیق'). If you are not sure, reply with ONLY: NONE\n"
                   "If it is not a Persian song, reply with ONLY: NONE")
             _ans = _song_gemini_ask(_q, max_tokens=80)
             _ans = (_ans or "").strip().strip("`\"' \n")
@@ -57146,7 +57388,14 @@ def _fullsong_fetch(names, persian_hint: bool = False):
                     logger.info(f"[FULLSONG] نام فارسی از Gemini :: {_t_fa} | {_a_fa}")
         except Exception as _e_fs:
             logger.info(f"[FULLSONG] نام فارسی از Gemini نشد :: {type(_e_fs).__name__}")
+    # اگر از قبل عنوانِ لاتین داریم و titles[0] فارسی است، نسخهٔ فارسی (که ممکن است از Gemini آمده باشد) دوباره
+    # لاتین‌سازی نمی‌شود (_song_bilingual روی ورودیِ فارسی _song_latinize را صدا می‌زند ⇒ اسمِ توهمی لاتین می‌شد).
+    _has_latin_t = any(_re_fs.search(r"[A-Za-z]", x or "") for x in titles)
+    _has_latin_a = (not artists) or any(_re_fs.search(r"[A-Za-z]", x or "") for x in artists)
+    _skip_bi = bool(_has_latin_t and _has_latin_a and _fa_rx.search(titles[0] or ""))
     try:                                                  # لاتین کنار اصلی (SoundCloud/IA/YouTube بیشتر لاتین‌اند) + فارسی کنار لاتین
+        if _skip_bi:
+            raise StopIteration
         bi = _song_bilingual(titles[0], artists[0] if artists else "", fa_hint=persian_hint)
         if bi["title"] and bi["title"] not in titles:
             titles.append(bi["title"])                    # لاتین آخرِ لیست می‌ماند (YT/SC از آخر می‌خوانند)
@@ -60928,11 +61177,12 @@ def _ms_img_part(x):
 
 
 def _ms_vision_solve(user_txt: str, imgs: list) -> str:
-    """حل مسئله از روی عکس با مدل‌های بینایی جمینی؛ متن خام JSON را برمی‌گرداند ('' در شکست)."""
+    """حل مسئله از روی عکس با مدل‌های بینایی جمینی (فال‌بک: میسترال)؛ متن خام JSON را برمی‌گرداند ('' در شکست)."""
+    _ms_fb_msgs = None
     try:
         keys = [k for k in (_ai_keys_of("gemini") or []) if k]
-        models = list(_img_models()[:3])
-        if not keys or not models:
+        models = list(_img_models()[:3]) if keys else []
+        if not keys and not _ai_keys_of("mistral"):
             return ""
         parts = [{"type": "text", "text": (user_txt or "").strip() or "مسئلهٔ داخل عکس را حل کن."}]
         for im in list(imgs or [])[:4]:
@@ -60943,6 +61193,7 @@ def _ms_vision_solve(user_txt: str, imgs: list) -> str:
             return ""
         messages = [{"role": "system", "content": _MS_SOLVER_PROMPT},
                     {"role": "user", "content": parts}]
+        _ms_fb_msgs = messages
         slot = _ms_slot()
         for model in models:
             if _ms_cd_active(model):
@@ -60977,6 +61228,11 @@ def _ms_vision_solve(user_txt: str, imgs: list) -> str:
                     _ms_cd_set(model, 45)
     except Exception as e:
         _ms_log.debug("vision_solve failed: %s", e)
+    if _ms_fb_msgs:
+        # فال‌بک: جمینی جواب نداد ⇒ میسترال (Pixtral)
+        _mt = _vision_mistral_raw(_ms_fb_msgs, max_tokens=4000, temperature=0.1, timeout=35.0)
+        if _mt:
+            return _mt
     return ""
 
 
@@ -63639,8 +63895,8 @@ def _gif_tag_sleep(sec: float) -> None:
 def _gif_vision_tags(imgs_b64):
     """imgs_b64: یک رشته یا فهرستی از base64 (حداکثر 4).
     خروجی: (tokens, text, meaning, display) | None (= ناموفق، بعداً دوباره)."""
-    if not _ai_keys_of("gemini"):
-        _gif_set_err(True, "کلید جمینی تنظیم نیست")
+    if not (_ai_keys_of("gemini") or _ai_keys_of("mistral")):
+        _gif_set_err(True, "کلید جمینی/میسترال تنظیم نیست")
         return None
     if isinstance(imgs_b64, str):
         imgs_b64 = [imgs_b64]
@@ -63651,12 +63907,28 @@ def _gif_vision_tags(imgs_b64):
                 {"role": "user", "content": "Index this GIF.", "images": imgs}]
     deadline = time.time() + 80
     last_err, bad_json = "", False
+
+    def _gif_pack(d):
+        gtext = _gif_clean_free(d.get("text"), 400)
+        meaning = _gif_clean_free(d.get("meaning"), 420)
+        tags = [str(x) for x in (d.get("tags") or []) if isinstance(x, (str, int, float))]
+        moods = [str(x) for x in (d.get("moods") or []) if isinstance(x, str) and x in _GIF_MOODS]
+        # ترتیب مهم است: اول کلمات متنِ روی گیف، بعد معنی، بعد برچسب‌ها (اگر سقف رسید، آخری‌ها می‌افتند)
+        words = list(dict.fromkeys(
+            _gif_tokens(gtext) + _gif_tokens(meaning) + _gif_tokens(" ".join(tags))
+            + [t for mo in moods for t in _gif_tokens(mo.replace("_", " "))]))
+        disp = _gif_clean_display(tags)
+        if not words:
+            return ("", "", "", "")
+        _GIF_TAG_ERR.update(transient=False, msg="")
+        return (" ".join(words)[:1800], gtext, meaning, "، ".join(disp))
+
     for _ in range(len(_ai_keys_of("gemini"))):
         slot = _next_ai_slot("gemini")
         if not slot or _AI_DEAD_KEYS.get(slot[1], 0) > time.time():
             continue
         key = slot[1]
-        for model in _img_models()[:2]:
+        for model in _img_models()[:4]:
             remaining = deadline - time.time()
             if remaining < 3:
                 _gif_set_err(not bad_json, last_err or "مهلت تمام شد")
@@ -63683,19 +63955,20 @@ def _gif_vision_tags(imgs_b64):
             if not isinstance(d, dict):
                 bad_json, last_err = True, f"{model}: پاسخ مدل JSON معتبر نبود (احتمالاً بریده شد)"
                 continue
-            gtext = _gif_clean_free(d.get("text"), 400)
-            meaning = _gif_clean_free(d.get("meaning"), 420)
-            tags = [str(x) for x in (d.get("tags") or []) if isinstance(x, (str, int, float))]
-            moods = [str(x) for x in (d.get("moods") or []) if isinstance(x, str) and x in _GIF_MOODS]
-            # ترتیب مهم است: اول کلمات متنِ روی گیف، بعد معنی، بعد برچسب‌ها (اگر سقف رسید، آخری‌ها می‌افتند)
-            words = list(dict.fromkeys(
-                _gif_tokens(gtext) + _gif_tokens(meaning) + _gif_tokens(" ".join(tags))
-                + [t for mo in moods for t in _gif_tokens(mo.replace("_", " "))]))
-            disp = _gif_clean_display(tags)
-            if not words:
-                return ("", "", "", "")
-            _GIF_TAG_ERR.update(transient=False, msg="")
-            return (" ".join(words)[:1800], gtext, meaning, "، ".join(disp))
+            return _gif_pack(d)
+    # فال‌بک: جمینی جواب نداد ⇒ میسترال (Pixtral)؛ خروجی مثل جمینی به (tokens, gtext, meaning, display) پارس می‌شود
+    if _ai_keys_of("mistral"):
+        _mt = _vision_mistral_raw(messages, max_tokens=3500, temperature=0.2,
+                                  timeout=max(15.0, min(60.0, deadline - time.time())))
+        try:
+            _mm = re.search(r"\{.*\}", _ai_strip_think(_mt or ""), re.S)
+            _md = _json_loads(_mm.group(0)) if _mm else None
+        except Exception:
+            _md = None
+        if isinstance(_md, dict):
+            return _gif_pack(_md)
+        if _mt:
+            bad_json, last_err = True, "mistral: پاسخ مدل JSON معتبر نبود"
     _gif_set_err(not bad_json, last_err or "همهٔ کلیدها/مدل‌ها در دسترس نبودند (محدودیت یا کول‌داون)")
     return None
 
@@ -63932,6 +64205,69 @@ def _gif_rebuild_summary() -> str:
     return "\n".join(lines)
 
 
+# ---------------------------------------------------------------- «🏷 برچسب بزن» (بدون نیاز به اسکن)
+_GIF_TN = {"running": False, "cancel": False, "total": 0, "ok": 0, "err": ""}
+_GIF_TAG_LOCK = threading.Lock()      # کارگر پس‌زمینه و «برچسب بزن» هیچ‌وقت هم‌زمان یک گیف را برنمی‌دارند
+
+
+def _gif_requeue_unlabeled_all() -> int:
+    """همهٔ گیف‌های کتابخانه که برچسب هوشمند ندارند (از هر کانال یا ایمپورتِ فورواردی) به صف برمی‌گردند؛ تعدادشان برمی‌گردد."""
+    with db_cursor() as c:
+        c.execute("UPDATE gif_library SET ai_done=FALSE, ai_tries=0 "
+                  "WHERE ai_done=FALSE OR COALESCE(ai_tags,'')='' RETURNING id")
+        n = len(c.fetchall() or [])
+    if n:
+        _gif_invalidate()
+    return n
+
+
+def _gif_tagnow_job() -> None:
+    """گیف‌های بی‌برچسبِ کتابخانه را همین الان یکی‌یکی برچسب می‌زند (و ته کپشن کانال می‌نویسد)؛ آخرش گزارش به ادمین."""
+    s = _GIF_TN
+    gap = max(60.0 / max(1, _GIF_TAG_PER_MIN), 4.0)
+    waits = 0
+    try:
+        s["total"] = _gif_requeue_unlabeled_all()
+        _GIF_TAG_ERR.update(transient=False, msg="")
+        while not s["cancel"] and not _shutdown_started.is_set():
+            with _GIF_TAG_LOCK:
+                r = _gif_tag_one()
+            if r == "idle":
+                break
+            if r == "ok":
+                s["ok"] += 1
+                waits = 0
+                time.sleep(gap)
+            elif r == "wait":                      # خطای موقتِ API/کلید/محدودیت؛ سه بار پشت‌سرهم ← توقف و گزارش
+                waits += 1
+                if waits >= 3:
+                    s["err"] = _GIF_TAG_ERR.get("msg") or "خطای موقت API"
+                    break
+                time.sleep(20)
+            else:
+                waits = 0
+                time.sleep(3)
+    except Exception as e:
+        s["err"] = _err_cause(e)
+        logger.warning(f"[GIF] tagnow crashed: {_err_cause(e)}")
+    finally:
+        s["running"] = False
+        try:
+            stt = _gif_admin_stats()
+            lines = ["🏷 <b>برچسب‌زنی گیف‌ها " + ("متوقف شد" if s["cancel"] else "تموم شد") + "</b>",
+                     f"✅ برچسب گرفتن: <b>{s['ok']}</b> از <b>{s['total']}</b>"]
+            if stt["pending"]:
+                lines.append(f"⏳ هنوز تو صف: <b>{stt['pending']}</b>")
+            if stt["stuck"]:
+                lines.append(f"⚠️ بعد از سه بار تلاش ناموفق: <b>{stt['stuck']}</b>")
+            err = s["err"] or (_GIF_TAG_ERR.get("msg") if (stt["pending"] or stt["stuck"]) else "")
+            if err:
+                lines.append("آخرین خطا: <code>" + html.escape(str(err)[:250]) + "</code>")
+            bot.send_message(ADMIN_ID, "\n".join(lines), parse_mode="HTML")
+        except Exception:
+            pass
+
+
 def _gif_tag_worker() -> None:
     """کارگر پس‌زمینه: اول صفِ بازسازی (اگر روشن باشد)، بعد گیف‌های بدون برچسب را با بینایی جمینی برچسب می‌زند."""
     time.sleep(45)
@@ -63952,7 +64288,11 @@ def _gif_tag_worker() -> None:
                     continue
                 time.sleep(max(gap, 4.0) if r == "ok" else (90 if r == "wait" else 15))
                 continue
-            r = _gif_tag_one()
+            if _GIF_TN["running"]:
+                time.sleep(5)
+                continue
+            with _GIF_TAG_LOCK:
+                r = _gif_tag_one()
             if r == "idle":
                 _gif_tag_sleep(60)
             else:
@@ -64098,7 +64438,7 @@ def _gif_scan_job(channel_id: int, last_id: int) -> None:
             elif ok_n == 0 and not s["msg"].startswith("خطا"):
                 extra += "\n⚠️ هیچ پستی خوانده نشد؛ یا پستِ جدیدی نبود یا شمارهٔ آخرین پست از اشارهٔ ذخیره‌شده کمتر بود. «🔁 اسکن کامل از اول» رو بزن."
             if requeued:
-                extra += f"\n🏷 {requeued} گیفِ بی‌برچسب هم «جدید» حساب شد و تو صف برچسب‌گذاری رفت"
+                extra += f"\n🏷 {requeued} گیفِ بی‌برچسب هم «جدید» حساب شد و تو صف برچسب‌گذاری رفت (برای شروع فوری تو پنل «🏷 برچسب بزن» رو بزن)"
             if s["found"] and not (_GIF_ON and _GIF_AI_TAG and get_setting("gif_ai_tag", "1") != "0" and _ai_keys_of("gemini")):
                 extra += "\n⚠️ برچسب هوشمند خاموشه یا کلید جمینی نیست؛ تا درست نشه برچسب‌گذاری انجام نمی‌شه."
             if _GIF_TAG_ERR.get("msg"):
@@ -64156,13 +64496,16 @@ def admin_gif_text() -> str:
                       f"(تموم‌شده: {_GIF_RB['ok']} | نوشته‌شده تو کانال: {_GIF_RB['cap_ok']})"]
         if _GIF_RB["err"]:
             lines.append(f"آخرین خطا: <code>{html.escape(_GIF_RB['err'])}</code>")
+    if _GIF_TN["running"]:
+        lines += ["", f"🏷 برچسب‌زنی در حال اجراست: <b>{_GIF_TN['ok']}</b> از <b>{_GIF_TN['total']}</b> انجام شد (برای دیدن پیشرفت «تازه‌سازی» رو بزن)"]
     if _GIF_IMPORT["n"] or _GIF_IMPORT["dup"]:
         lines.append(f"📥 آخرین ایمپورت فورواردی: {_GIF_IMPORT['n']} جدید، {_GIF_IMPORT['dup']} تکراری")
     lines += ["",
               "• ربات باید در کانال <b>ادمین</b> باشد (تا پست‌های کانال را ببیند). گیف‌های تازهٔ کانال خودکار اضافه می‌شوند.",
               "• برچسب هر گیف = کپشن + هشتگ‌ها + متنِ ریپلای‌هایی که روی گیف در کانال می‌گذاری + برچسب هوشمند.",
               "• برچسب هوشمند هر گیف ته کپشنش تو کانال هم نوشته می‌شه (ربات باید اجازهٔ «ویرایش پیام‌ها» داشته باشه).",
-              "• گیف‌های قدیمی: «اسکن کانال» یا «ایمپورت فورواردی»."]
+              "• گیف‌های قدیمی: «اسکن کانال» یا «ایمپورت فورواردی».",
+              "• گیف‌های بی‌برچسب: دکمهٔ «🏷 برچسب بزن» (بدون اسکن، همون لحظه شروع می‌کنه)."]
     return "\n".join(lines)
 
 
@@ -64183,6 +64526,10 @@ def admin_gif_menu() -> InlineKeyboardMarkup:
     kb.add(btn("📥 ایمپورت فورواردی", callback_data="adm:gif_import", style="primary"))
     kb.add(btn("🏷 برچسب هوشمند: روشن" if ai else "🏷 برچسب هوشمند: خاموش", callback_data="adm:gif_ai",
                style="success" if ai else "danger"))
+    if _GIF_TN["running"]:
+        kb.add(btn("⛔️ توقف برچسب‌زنی", callback_data="adm:gif_tagstop", style="danger"))
+    else:
+        kb.add(btn("🏷 برچسب بزن", callback_data="adm:gif_tagnow", style="success"))
     if get_setting("gif_rb_active", "0") == "1":
         kb.add(btn("⛔️ توقف بازسازی", callback_data="adm:gif_rbstop", style="danger"))
     else:
@@ -64293,6 +64640,28 @@ def gif_admin_callback(call, data: str) -> bool:
         n = _gif_rebuild_start()
         bot.answer_callback_query(call.id, f"بازسازی شروع شد ({n} گیف)", show_alert=True)
         _gif_admin_show_menu(mid)
+        return True
+    if data == "adm:gif_tagnow":
+        if _GIF_TN["running"]:
+            bot.answer_callback_query(call.id, "برچسب‌زنی همین الان در حال اجراست", show_alert=True)
+            return True
+        if get_setting("gif_rb_active", "0") == "1":
+            bot.answer_callback_query(call.id, "بازسازی برچسب‌ها در حال اجراست؛ اول متوقفش کن", show_alert=True)
+            return True
+        if not (_GIF_ON and _GIF_AI_TAG and get_setting("gif_ai_tag", "1") != "0"):
+            bot.answer_callback_query(call.id, "برچسب هوشمند خاموشه (دکمهٔ «برچسب هوشمند» یا GIF_AI_TAG/GIF_REPLY تو .env)", show_alert=True)
+            return True
+        if not _ai_keys_of("gemini"):
+            bot.answer_callback_query(call.id, "کلید جمینی تنظیم نیست", show_alert=True)
+            return True
+        _GIF_TN.update(running=True, cancel=False, total=0, ok=0, err="")
+        threading.Thread(target=_gif_tagnow_job, name="gif-tagnow", daemon=True).start()
+        bot.answer_callback_query(call.id, "برچسب‌زنی شروع شد؛ آخرش برات گزارش میام 🏷", show_alert=True)
+        _gif_admin_show_menu(mid)
+        return True
+    if data == "adm:gif_tagstop":
+        _GIF_TN["cancel"] = True
+        bot.answer_callback_query(call.id, "درخواست توقف ثبت شد (بعد از گیفِ جاری می‌ایسته)")
         return True
     if data == "adm:gif_rbstop":
         _gif_rebuild_stop()
@@ -66551,6 +66920,14 @@ def _agent_block(st: "_AgentState", step: int, force_final: bool, tools: dict) -
         parts.append(_und)
     env = [f"- Now (Tehran): {datetime.now(TEHRAN_TZ).strftime('%Y-%m-%d %H:%M')}",
            f"- A picture is attached to the user's message or to the message they replied to: {'yes' if st.has_img else 'no'}"]
+    # صدایِ این پاسخ (استایلِ کاربر) — نزدیکِ پیامِ کاربر، پس خیلی اثرگذار است
+    try:
+        _sty_env = _ai_style_block(getattr(st, "uid", 0) or 0, "en")
+    except Exception:
+        _sty_env = ""
+    if _sty_env:
+        _one = _sty_env.split("\n")[0].strip()
+        env.append(f"- SPOKEN STYLE FOR YOUR REPLY (you MUST use this voice now, it overrides the default personality): {_one}")
     if st.allowed_urls:
         env.append("- Links the user shared:")
         for i, u in enumerate(st.allowed_urls, 1):
@@ -67014,9 +67391,10 @@ def _agent_run(msg, reply_msg, question, hist, wait_msg, uid, urls, lr_fut, has_
         ptools = {k: v for k, v in ptools.items() if k != "send_gif"}
         logger.info(f"[GIF] send_gif از پرامپت حذف شد — دلیل: {_gif_why}")
     system = _agent_system_prompt_v2(ptools, tools)
-    # استایلِ حرف زدنِ کاربر (پنل «نخود») — لحنِ متنِ نهاییِ عامل را هم عوض می‌کند
+    # استایلِ حرف زدنِ کاربر (پنل «نخود»): بالای پرامپت + پایینش ⇒ مدل واقعاً همان صدا را می‌گیرد
     _sty_blk = _ai_style_block(uid, "en")
     if _sty_blk:
+        system = _sty_blk + "\n\n" + system
         system += "\n\n" + _sty_blk
     if len(ptools) != len(tools):
         logger.info(f"[AGENT] پرامپت هرس شد: حذف {sorted(set(tools) - set(ptools))}")
@@ -67353,6 +67731,8 @@ def _preagent_intents(question: str, has_pic: bool, has_doc: bool, has_reply: bo
 def handle_group_ai(msg: types.Message):
     """هوش مصنوعی در گروه — با «نخود » یا منشن ربات اول جمله، یا ریپلای روی پیام ربات.
     عکس هم پشتیبانی می‌شود (کپشن، ریپلای روی عکس، پیگیری روی جواب قبلی دربارهٔ عکس) — بخش «تحلیل تصویر»."""
+    if getattr(msg, "_name_captured", False):
+        return                      # پیامِ «فقط اسم» را handle_name_capture مصرف کرده ⇒ جواب هوش مصنوعی نده
     # آلبوم (media_group_id مشترک): هر عضو فقط وارد بافر می‌شود؛ بعد از debounce یک پیامِ ادغام‌شده همین تابع را یک‌بار صدا می‌زند
     # (قبل از محدودیت نرخ، پیام انتظار («دارم عکس رو نگاه می‌کنم…») و Agent ⇒ عکسِ دوم دیگر مسیر جدا نمی‌سازد).
     try:
@@ -70809,6 +71189,9 @@ if __name__ == "__main__":
     try:
         logger.info(f"[STARTUP] version={BOT_VERSION} build={AI_BUILD} gemini_models={GEMINI_MODELS} gem_timeout={_AI_GEMINI_TIMEOUT:.0f}s "
                     f"budget={os.environ.get('AI_TOTAL_TIMEOUT_SEC', '50')}s")
+        logger.info(f"[STARTUP] ai-keys mistral={len(_ai_keys_of('mistral'))} groq={len(_ai_keys_of('groq'))} "
+                    f"gemini={len(_ai_keys_of('gemini'))} | routes: chat={'>'.join(_AI_ROUTE_PROVIDERS.get('chat', ()))} "
+                    f"agent=groq>mistral>gemini (پرامپت کوتاه) / mistral>groq>gemini (>=14000 کاراکتر) vision=gemini>mistral")
     except Exception as _e:
         logger.warning(f"[STARTUP] ai-config log failed: {_e}")
     try:
