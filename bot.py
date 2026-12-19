@@ -3502,7 +3502,7 @@ def _lwb_identify_phrase(phrase: str, search_fn: Callable[..., list], artist_hin
             import concurrent.futures as _cf
             _ex = _cf.ThreadPoolExecutor(max_workers=1)
             try:
-                _raw = _ex.submit(llm_fn, _prompt).result(timeout=5) or ""   # سقف ۵ ثانیه؛ گیر کردن روی مدل کند کل بازیابی را نمی‌خواباند
+                _raw = _ex.submit(llm_fn, _prompt).result(timeout=8) or ""   # سقف ۸ ثانیه؛ گیر کردن روی مدل کند کل بازیابی را نمی‌خواباند
             finally:
                 _ex.shutdown(wait=False)
             _mm = re.search(r"\{.*\}", _raw, re.S)
@@ -26241,6 +26241,109 @@ def _song_phrase_hit(phrase: str, matched: str, threshold: float = 0.68) -> bool
     return best >= threshold
 
 
+# ── شباهتِ «آوایی» برای غلط‌های رونویسی ویس (قهوه↔قهری، کاویشتیام↔آشتیم) ──────────────────────────
+# رونویسیِ ویس/آواز اغلب کلمه‌ها را هم‌آوا ولی غلط می‌نویسد؛ مقایسهٔ حرف‌به‌حرفِ _song_phrase_hit آن‌وقت رد می‌کند،
+# در حالی که وب و گروک آهنگ را درست پیدا کرده‌اند. اینجا فقط «اسکلتِ صامتی» کلمه‌ها مقایسه می‌شود.
+_SONG_SK_MAP = {}
+for _g in ("سثص", "زذضظ", "تط", "قغ", "حه", "کگ"):
+    for _c in _g[1:]:
+        _SONG_SK_MAP[_c] = _g[0]
+_SONG_SK_VOW = frozenset("اآویئءأؤإ")
+
+
+def _song_skel(w: str) -> str:
+    """کلمه → اسکلت صامتی (مصوت‌ها و حروف هم‌صدا یکی می‌شوند؛ حرف اول کلمه حفظ می‌شود)."""
+    out = []
+    for ch in _song_norm(w).replace(" ", ""):
+        ch = _SONG_SK_MAP.get(ch, ch)
+        if ch in _SONG_SK_VOW and out:
+            continue
+        out.append(ch)
+    return "".join(out)
+
+
+def _song_loose_sim(phrase: str, text: str) -> float:
+    """شباهتِ آوایی بیت با بهترین پنجرهٔ متن (0..1). بیتِ درست با غلط شنیداری ≈0.6–0.95؛ متنِ بی‌ربط ≈0.3."""
+    pa = [_song_skel(w) for w in _song_norm(phrase).split()]
+    pb = [_song_skel(w) for w in _song_norm(text).split()]
+    pa, pb = [x for x in pa if x], [x for x in pb if x]
+    if not pa or not pb:
+        return 0.0
+    A = " ".join(pa)
+    best = difflib.SequenceMatcher(None, A, " ".join(pb)).ratio()
+    L = len(pa)
+    for size in {max(1, L - 2), max(1, L - 1), L, L + 1}:
+        for i in range(0, max(1, len(pb) - size + 1)):
+            best = max(best, difflib.SequenceMatcher(None, A, " ".join(pb[i:i + size])).ratio())
+    return best
+
+
+def _song_repair_phrase(phrase: str, web_text: str, min_ratio: float = 0.74) -> str:
+    """بیتِ کاربر (با غلط رونویسی) ← همان بیت با املای واقعیِ نتایج وب. فقط متنی برمی‌گرداند که عیناً در web_text هست
+    (نه ساختهٔ مدل). \"\" = پنجرهٔ به‌اندازهٔ کافی شبیه پیدا نشد."""
+    pw = _song_norm(phrase).split()
+    L = len(pw)
+    if L < 4:
+        return ""
+    toks = _song_norm(web_text).split()[:900]
+    if len(toks) < 3:
+        return ""
+    sk_t = [_song_skel(t) for t in toks]
+    sk_p = [_song_skel(t) for t in pw]
+    segs = [(0, L)]
+    if L >= 7:
+        h = L // 2 + 1
+        segs += [(0, h), (L - h, L)]
+    best_r, best_txt = 0.0, ""
+    for a, b in segs:
+        n = b - a
+        ps = " ".join(sk_p[a:b])
+        pset = set(sk_p[a:b])
+        need = max(2, n // 2)
+        sm = difflib.SequenceMatcher(None, "", ps)
+        for size in sorted({n - 1, n, n + 1}):
+            if size < 3:
+                continue
+            for i in range(0, len(toks) - size + 1):
+                win = sk_t[i:i + size]
+                if len(pset.intersection(win)) < need:        # لنگر: حداقل نیمی از کلمه‌ها اسکلتِ یکسان داشته باشند
+                    continue
+                sm.set_seq1(" ".join(win))
+                if sm.real_quick_ratio() < best_r or sm.quick_ratio() < best_r:
+                    continue
+                r = sm.ratio()
+                if r > best_r or (r == best_r and len(best_txt.split()) < size):
+                    best_r, best_txt = r, " ".join(toks[i:i + size])
+    return best_txt if best_r >= min_ratio else ""
+
+
+def _song_loose_accept(d, phrase: str, searched: bool = True):
+    """جوابِ ساختاریافتهٔ مدلِ وب‌گرد (گروک) که بیتِ رونویسی‌شده با matched_text نمی‌خواند ولی از نظر آوایی نزدیک است.
+    خطای رونویسیِ ویس نباید جوابِ پیداشده را دور بریزد؛ ولی فقط وقتی مدل واقعاً جستجو کرده و اطمینانش بالا/متوسط است.
+    شباهتِ ≥0.6 با confidence=high → قطعی؛ در غیر این صورت فقط «حدس» (فایل فرستاده نمی‌شود)."""
+    try:
+        if not isinstance(d, dict) or not d.get("found") or not searched:
+            return d
+        conf = _song_s(d.get("confidence")).lower()
+        m = _song_s(d.get("matched_text"))
+        if conf not in ("high", "medium") or not m or _song_phrase_hit(phrase, m):
+            return d
+        if not (_song_s(d.get("song_title")) or _song_s(d.get("poem_title"))):
+            return d
+        sim = _song_loose_sim(phrase, m)
+        if sim < 0.45:
+            return d
+        d = dict(d)
+        d["_loose_ok"] = True
+        if sim < 0.6 or conf != "high":
+            d["_unverified"] = True
+        logger.info(f"[SONG-LOOSE] بیتِ رونویسی‌شده با متنِ منبع آوایی جور شد sim={sim:.2f} conf={conf} "
+                    f"unsure={bool(d.get('_unverified'))}: {phrase[:30]!r} ~ {m[:40]!r}")
+    except Exception as _e:
+        logger.warning(f"[SONG-LOOSE] خطا: {type(_e).__name__}: {str(_e)[:80]}")
+    return d
+
+
 def _song_catalog_check(title: str, artist: str) -> bool:
     """تأیید اضافه: آیا Deezer این آهنگ را با این خواننده دارد؟ (رایگان؛ هر خطا → False؛ هرگز جواب را بلاک نمی‌کند)"""
     if not (_SONG_CATALOG_ON and title and artist):
@@ -26266,6 +26369,8 @@ You MUST use web search. NEVER answer from memory, never guess.
 
 USER_MESSAGE: «{msg}»
 LINE_TO_IDENTIFY: «{phrase}»
+NOTE: the line may come from speech recognition of a voice message: some words can be misheard or misspelled
+(similar-sounding words). Match by sound and meaning too, and in "matched_text" copy the retrieved page's real wording.
 
 Procedure:
 1. Search the exact line in quotes. If nothing relevant, search variants one by one: Arabic letters ي/ك instead of ی/ک;
@@ -26343,7 +26448,7 @@ def _song_format(d: dict, phrase: str):
     comp = _song_s(d.get("composer"))
     diff = _song_s(d.get("line_differs_from_source"))
     conf = _song_s(d.get("confidence")).lower()
-    hit = found and _song_phrase_hit(phrase, _song_s(d.get("matched_text")))
+    hit = found and (bool(d.get("_loose_ok")) or _song_phrase_hit(phrase, _song_s(d.get("matched_text"))))
     if not found or not (song or poem or poet) or not hit:
         return None
     sure = conf in ("high", "medium")
@@ -26401,6 +26506,7 @@ _SONG_NEED_LINE = "یه بیت از آهنگ رو بنویس (یا روی پیا
 #   SONG_GEMINI_SEARCH=1  → تلاش اضافه با Google Search خودِ جمینی (نیاز به حساب دارای Billing؛ روی کلید رایگان 429 می‌دهد) — پیش‌فرض خاموش
 _SONG_WEB_ON = os.environ.get("SONG_WEB_SEARCH", "1").strip().lower() not in ("0", "false", "off", "no")
 _SONG_GEMINI_ON = os.environ.get("SONG_GEMINI_SEARCH", "0").strip().lower() in ("1", "true", "on", "yes")
+_SONG_LITE_FIRST = os.environ.get("SONG_GEMINI_LITE_FIRST", "1").strip().lower() not in ("0", "false", "off", "no")
 try:
     _SONG_GEMINI_BUDGET = float(os.environ.get("SONG_GEMINI_BUDGET_SEC", "40") or 40)
 except ValueError:
@@ -28129,6 +28235,10 @@ def _song_gemini_ask(prompt: str, search_web: bool = False, max_tokens: int = 60
         return None
     messages = [{"role": "user", "content": prompt}]
     models = list(GEMINI_MODELS) or ["gemini-3.6-flash", "gemini-3.5-flash-lite"]
+    if not search_web and _SONG_LITE_FIRST and len(models) > 1:
+        # استخراج از نتایجی که خودمان دادیم (و کد بعدش راستی‌آزمایی می‌کند) به مدلِ کامل نیاز ندارد؛ lite اول = بدون
+        # سوزاندن ۵+۵ ثانیه روی مدل‌های کامل وقتی سهمیه/کندی دارند (در لاگ: 429 و ReadTimeout قبل از رسیدن به lite)
+        models.sort(key=lambda m_: 0 if "lite" in m_.lower() else 1)
     deadline = time.time() + min(_SONG_GEMINI_BUDGET, 14)        # سقفِ کلِ تابع: حداکثر ۱۴ ثانیه
     _cdp = "gemini-search" if search_web else "gemini-song"     # کول‌دان جدا از چت عادی
     for _ in range(len(keys)):
@@ -28657,6 +28767,13 @@ def _song_ddg_gemini(phrase: str):
         _f.cancel()
     res = _web_merge(*[_by_idx[i] for i in sorted(_by_idx)])
     web = _web_results_text(res)
+    if web and not _song_phrase_hit(phrase, web):
+        # رونویسیِ ویس گاهی کلمه‌ها را هم‌آوا ولی غلط می‌نویسد؛ موتور جستجو همان آهنگ را آورده ولی املای متن فرق دارد.
+        # اگر پنجره‌ای از خودِ نتایج آوایی شبیه بیت بود، با همان املای واقعی ادامه می‌دهیم (متن عیناً از نتایج است).
+        _rep = _song_repair_phrase(phrase, web)
+        if _rep:
+            logger.info(f"[SONG-WEB] بیت با املای نتایج اصلاح شد (غلط رونویسی؟): {phrase[:30]!r} → {_rep[:40]!r}")
+            phrase = _rep
     if not (web and _song_phrase_hit(phrase, web)):
         logger.info(f"[SONG-WEB] بیت در نتایج وب دیده نشد: {phrase[:30]!r}")
         return None, None
@@ -28738,9 +28855,12 @@ def _song_groq_search(user_text: str, phrase: str):
                         continue
                     if _song_title_is_lyric(phrase, _song_s(d.get("song_title"))):
                         d["song_title"] = None
+                    d = _song_loose_accept(d, phrase, searched=bool(msg.get("executed_tools")))
                     ans = _song_format(d, phrase) or _SONG_NOT_FOUND
                     logger.info(f"[SONG-GROQ] {model} phrase={phrase[:40]!r} found={bool(d.get('found'))} "
                                 f"conf={d.get('confidence')} tools_used={len(msg.get('executed_tools') or [])} "
+                                f"song={_song_s(d.get('song_title'))[:30]!r} singer={_song_s(d.get('singer'))[:30]!r} "
+                                f"matched={_song_s(d.get('matched_text'))[:40]!r} loose={bool(d.get('_loose_ok'))} "
                                 f"-> {'answer' if ans != _SONG_NOT_FOUND else 'not-found'}")
                     return ans
                 if r.status_code in (400, 401, 403) and _body_says_bad_key(r.text):
