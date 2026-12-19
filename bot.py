@@ -7626,21 +7626,6 @@ AI_PROVIDERS["cloudflare"] = {
     "example": "ACCOUNT_ID:cfut_xxx,ACCOUNT_ID2:cfut_yyy",
 }
 
-# Mistral — چت + بینایی (Pixtral)، API سازگار با OpenAI. env: MISTRAL_API_KEYS (کلید ~32 کاراکتر حروف/عدد، بدون پیشوند ثابت)
-AI_PROVIDERS["mistral"] = {
-    "label": "میسترال (Mistral)",
-    "short": "Mistral",
-    "env": "MISTRAL_API_KEYS",
-    "prefix": "@mi",     # عمداً با هیچ کلیدی شروع نمی‌شود؛ قالب کلید با key_re چک می‌شود
-    "key_re": r"[A-Za-z0-9_\-]{20,}",
-    "key_hint": "حداقل 20 کاراکتر حروف/عدد",
-    "url": "https://api.mistral.ai/v1/chat/completions",
-    "ping_url": "https://api.mistral.ai/v1/models",
-    "console": "https://console.mistral.ai/api-keys/",
-    "icon": "🌬",
-    "example": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
-}
-
 # ----------------------------------------------------------------------------
 # سرویس‌های غیر-چت (فعلاً: تولید ویس با ElevenLabs). در چرخهٔ چت گروک/جمینی شرکت نمی‌کنند،
 # ولی پنل «تست API»، دکمهٔ «➕ افزودن» و «🗑 حذف مرده‌ها» همه‌شان را می‌شناسد.
@@ -7684,7 +7669,6 @@ _AI_KEY_ENV_NAMES = {
     "cloudflare": ["CLOUDFLARE_API_KEYS", "CLOUDFLARE_API_KEY",
                    "CLOUDFLARE_IMAGE_MODEL", "CLOUDFLARE_IMAGE_MODELS",
                    "CLOUDFLARE_MODEL", "CLOUDFLARE_MODEL_FALLBACKS"],
-    "mistral": ["MISTRAL_API_KEYS", "MISTRAL_API_KEY"],
     "elevenlabs": ["ELEVENLABS_API_KEYS", "ELEVENLABS_API_KEY"],
 }
 
@@ -7736,8 +7720,6 @@ def _ai_prefix_label(provider: str) -> str:
 
 def _ai_key_ok(provider: str, k: str) -> bool:
     """قالب کلید معتبر است؟ (سرویس‌هایی با key_re مثل الون‌لبز با regex، بقیه با پیشوند)"""
-    if provider == "mistral":
-        return bool(re.fullmatch(r"[A-Za-z0-9_\-]{20,}", k or ""))
     rx = API_SERVICES[provider].get("key_re")
     if rx:
         return re.fullmatch(rx, k or "") is not None
@@ -7883,33 +7865,6 @@ def _parse_cloudflare_models_env() -> list:
     )
 
 
-def _parse_mistral_models_env() -> list:
-    """مدل‌های چت میسترال به ترتیب اولویت. env: MISTRAL_MODEL (اولین) و MISTRAL_MODEL_FALLBACKS"""
-    return _parse_model_list(
-        "MISTRAL_MODEL", "MISTRAL_MODEL_FALLBACKS",
-        "mistral-large-latest,mistral-medium-latest,mistral-small-latest",
-        ("gsk_", "AIza", "AQ.", "sk-", "sk_"),
-    )
-
-
-def _parse_mistral_fast_models_env() -> list:
-    """مدل‌های سریع‌تر میسترال (کوچک‌ترها اول). env: MISTRAL_FAST_MODEL و MISTRAL_FAST_MODEL_FALLBACKS"""
-    return _parse_model_list(
-        "MISTRAL_FAST_MODEL", "MISTRAL_FAST_MODEL_FALLBACKS",
-        "mistral-small-latest,mistral-medium-latest,mistral-large-latest",
-        ("gsk_", "AIza", "AQ.", "sk-", "sk_"),
-    )
-
-
-def _parse_mistral_vision_models_env() -> list:
-    """مدل‌های میسترال که ورودی عکس را می‌پذیرند. env: MISTRAL_VISION_MODEL و MISTRAL_VISION_MODEL_FALLBACKS"""
-    return _parse_model_list(
-        "MISTRAL_VISION_MODEL", "MISTRAL_VISION_MODEL_FALLBACKS",
-        "pixtral-large-latest,mistral-small-latest",
-        ("gsk_", "AIza", "AQ.", "sk-", "sk_"),
-    )
-
-
 GROQ_API_KEYS: list = []
 GEMINI_API_KEYS: list = []
 CLOUDFLARE_API_KEYS: list = []
@@ -7918,10 +7873,6 @@ OPENROUTER_API_KEYS: list = []
 OPENROUTER_MODELS: list = []
 OPENROUTER_VISION_MODELS: list = []
 ELEVENLABS_API_KEYS: list = []
-MISTRAL_API_KEYS: list = []
-MISTRAL_MODELS: list = ["mistral-large-latest", "mistral-medium-latest", "mistral-small-latest"]
-MISTRAL_FAST_MODELS: list = ["mistral-small-latest", "mistral-medium-latest", "mistral-large-latest"]
-MISTRAL_VISION_MODELS: list = ["pixtral-large-latest", "mistral-small-latest"]
 GEMINI_MODELS: list = []
 GROQ_MODEL_FALLBACKS: list = []
 GROQ_MODEL = "qwen/qwen3.8-27b"
@@ -7930,7 +7881,7 @@ GROQ_WEB_MODELS: list = []
 _AI_KEYS_LOCK = threading.RLock()
 _ai_env_sig = "unset"
 _ai_slot_index = 0
-_ai_slot_index_by_provider = {"groq": 0, "gemini": 0, "openrouter": 0, "cloudflare": 0, "mistral": 0, "elevenlabs": 0}
+_ai_slot_index_by_provider = {"groq": 0, "gemini": 0, "openrouter": 0, "cloudflare": 0, "elevenlabs": 0}
 
 
 def _ai_env_signature():
@@ -7949,7 +7900,6 @@ def reload_ai_keys(force: bool = False) -> bool:
     global GEMINI_API_KEYS, GEMINI_MODELS
     global OPENROUTER_API_KEYS, OPENROUTER_MODELS, OPENROUTER_VISION_MODELS
     global ELEVENLABS_API_KEYS, CLOUDFLARE_API_KEYS, CLOUDFLARE_MODELS
-    global MISTRAL_API_KEYS, MISTRAL_MODELS, MISTRAL_FAST_MODELS, MISTRAL_VISION_MODELS
     sig = _ai_env_signature()
     with _AI_KEYS_LOCK:
         if not force and sig == _ai_env_sig:
@@ -7966,10 +7916,6 @@ def reload_ai_keys(force: bool = False) -> bool:
         ELEVENLABS_API_KEYS = _extract_ai_keys("elevenlabs")
         CLOUDFLARE_API_KEYS = _extract_ai_keys("cloudflare")
         CLOUDFLARE_MODELS = _parse_cloudflare_models_env()
-        MISTRAL_API_KEYS = _extract_ai_keys("mistral")
-        MISTRAL_MODELS = _parse_mistral_models_env()
-        MISTRAL_FAST_MODELS = _parse_mistral_fast_models_env()
-        MISTRAL_VISION_MODELS = _parse_mistral_vision_models_env()
         _ai_env_sig = sig
         return True
 
@@ -8236,42 +8182,6 @@ def _img_hedge_key(cur_key: str, model: str):
     return None
 
 
-def _mistral_clean_messages(messages: list) -> list:
-    """پیام‌های داخلی ربات → قالب OpenAI برای میسترال:
-    • کلید «images» ([{"mime","b64"}]) به بخش‌های image_url (data URL) تبدیل می‌شود؛
-    • پیام‌های متنیِ پشت‌سرهمِ هم‌نقش با دو خط‌جدید ادغام می‌شوند (میسترال روی نقش‌های متوالی 400 می‌دهد)."""
-    out = []
-    for m in messages or []:
-        role = m.get("role") or "user"
-        content = m.get("content")
-        imgs = m.get("images") or []
-        if imgs:
-            text_str = content if isinstance(content, str) else ""
-            content = [{"type": "text", "text": text_str}] + [
-                {"type": "image_url", "image_url": {"url": f"data:{im['mime']};base64,{im['b64']}"}}
-                for im in imgs
-            ]
-        elif content is None:
-            content = ""
-        if out and out[-1]["role"] == role and isinstance(out[-1]["content"], str) and isinstance(content, str):
-            out[-1]["content"] = out[-1]["content"] + "\n\n" + content
-        else:
-            out.append({"role": role, "content": content})
-    return out
-
-
-def _ai_http_post_mistral(provider, key, model, messages, max_tokens, temperature, timeout, vision: bool = False,
-                          search_web: bool = False, think=None, img_think=None):
-    """درخواست چت میسترال (API سازگار با OpenAI): بدنهٔ خالص، بدون هیچ پارامتر اختصاصی جمینی/گروک (thinking / reasoning_effort)."""
-    body = {"model": model, "messages": _mistral_clean_messages(messages),
-            "max_tokens": max_tokens, "temperature": temperature}
-    return _ai_post_retry(
-        AI_PROVIDERS["mistral"]["url"],
-        headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
-        json=body, timeout=timeout,
-    )
-
-
 def _ai_http_post(provider, key, model, messages, max_tokens, temperature, timeout, vision: bool = False,
                   search_web: bool = False, think=None, img_think=None):
     """پوشش با سقف زمانیِ واقعی (wall-clock). timeout در requests فقط «بین دو دریافت بایت» است؛
@@ -8295,8 +8205,7 @@ def _ai_http_post(provider, key, model, messages, max_tokens, temperature, timeo
             _think += "(forced)"
     else:
         _think = "-"
-    _post_fn = _ai_http_post_mistral if provider == "mistral" else _ai_http_post_raw
-    fut = _AI_CALL_POOL.submit(_post_fn, provider, key, model, messages, max_tokens, temperature,
+    fut = _AI_CALL_POOL.submit(_ai_http_post_raw, provider, key, model, messages, max_tokens, temperature,
                                timeout, vision, search_web, think, img_think)
     # --- درخواست پوششی (hedge) برای تحلیل عکس: اگر جواب تا IMG_HEDGE_SEC نیامد، همان مدل با یک کلید دیگر هم‌زمان
     # امتحان می‌شود و اولین جواب موفق برنده است. مدل عوض نمی‌شود، پس دقت همان است؛ فقط دُمِ تأخیر (کلید کند/صف) کوتاه می‌شود.
@@ -8523,7 +8432,6 @@ def _ai_keys_of(provider: str) -> list:
         "gemini": GEMINI_API_KEYS,
         "openrouter": OPENROUTER_API_KEYS,
         "cloudflare": CLOUDFLARE_API_KEYS,
-        "mistral": MISTRAL_API_KEYS,
         "elevenlabs": ELEVENLABS_API_KEYS,
     }.get(provider, [])
 
@@ -23465,7 +23373,7 @@ _AI_SELF_FEATURES = (
     "تغییر سن و چهره فقط برای بزرگسال‌هاست. ساخت و ادیت چند ده ثانیه طول می‌کشد و دکمهٔ «لغو» دارد؛ هر نفر در روز سقف مشخصی ساخت و ادیت دارد "
     "(ادمین ربات معاف) و وقتی پر شود می‌گویم و فردا دوباره می‌شود.\n"
     "خبر و اینترنت: برای اخبار و اتفاق‌های تازه و سؤال‌هایی که جوابشان به‌روز می‌شود از وب جستجو می‌کنم؛ اگر پیدا نکنم صادقانه می‌گویم.\n"
-    "پنل نخود (استایل): کلمهٔ «نخود» را تنها بفرست (یا /نخود) تا پنل باز شود؛ آنجا می‌توانی استایل حرف زدن (عادی، لاس زدن، بی‌ادب و …) را عوض کنی؛ مدل چت همیشه خودکار است و قابل انتخاب نیست. استایل روی همهٔ مدل‌ها یکسان اعمال می‌شود. \n"
+    "پنل نخود (مدل و استایل): کلمهٔ «نخود» را تنها بفرست (یا /نخود) تا پنل باز شود؛ آنجا می‌توانی مدل چت را انتخاب کنی و استایل حرف زدن (عادی، لاس زدن، بی‌ادب و …) را عوض کنی. استایل روی همهٔ مدل‌ها یکسان اعمال می‌شود. \n"
     "هوا: /هوا یا «هوای تهران چطوره» (شهر پیش‌فرض از «پرامپت شخصی» خوانده می‌شود). ورزش: «بازی امشب» یا «نتیجه دیشب» برای فوتبال و NBA. تاریخ: تبدیل شمسی و میلادی و «تعطیل بعدی کیه».\n"
     "گروه: فایل مشکوک (APK و اسکریپت و آرشیو) بدون باز کردن کاملش بررسی می‌شود و به فایل خیلی پرخطر بسته به تنظیم گروه ممکن است پیامش پاک و فرستنده موقتاً میوت شود (تنظیمش با ادمین گروه است)؛ \n"
     "روزنامهٔ شبانه (پوستر روزنامه از اتفاقات 24 ساعت گروه) را ادمین‌ها روشن می‌کنند؛ \n"
@@ -25019,14 +24927,14 @@ _AI_NON_CHAT_PROVIDERS = ("cloudflare",)     # کلید دارند ولی توی
 
 
 def _ai_chat_order() -> tuple:
-    """ترتیب سرویس‌های مسیر چت. پیش‌فرض: میسترال ← گروک ← جمینی (سرویسی که کلید ندارد خودکار رد می‌شود).
-    برای عوض‌کردن: AI_CHAT_ORDER=gemini,mistral,groq در .env."""
-    raw = (os.environ.get("AI_CHAT_ORDER", "") or "mistral,groq,gemini")
+    """ترتیب سرویس‌های مسیر چت. پیش‌فرض: جمینی ← گروک ← اوپن‌روتر (اوپن‌روتر سهمیهٔ رایگان کم دارد؛ آخر می‌ماند).
+    برای عوض‌کردن: AI_CHAT_ORDER=openrouter,gemini,groq در .env."""
+    raw = (os.environ.get("AI_CHAT_ORDER", "") or "gemini,groq,openrouter")
     order = []
     for p in _split_env_list(raw.lower()):
         if p in AI_PROVIDERS and p not in order and p not in _AI_NON_CHAT_PROVIDERS:   # کلودفلر = فقط عکس
             order.append(p)
-    return tuple(order) or ("mistral", "groq", "gemini")
+    return tuple(order) or ("gemini", "groq", "openrouter")
 
 
 def _ai_market_order() -> tuple:
@@ -25644,9 +25552,7 @@ _CHAT_RULES = """
 """
 
 
-def _ai_models_for(provider: str, route: str, web: bool, vision: bool = False) -> list:
-    if provider == "mistral":
-        return list(MISTRAL_VISION_MODELS if vision else MISTRAL_MODELS)
+def _ai_models_for(provider: str, route: str, web: bool) -> list:
     if provider == "gemini":
         return list(GEMINI_MODELS)
     if provider == "openrouter":
@@ -28129,11 +28035,6 @@ _SONG_GEMINI_PROMPT = """با استفاده از ابزار Google Search عب�
 def _song_gemini_ask(prompt: str, search_web: bool = False, max_tokens: int = 600):
     """یک سؤال به جمینی با چرخش کلید/مدل. search_web=True → Google Search (فقط جواب «گراندینگ‌شده» قبول می‌شود).
     برمی‌گرداند: متن جواب، یا None اگر هیچ کلید/مدلی جواب نداد."""
-    if not search_web:
-        # بدون جستجوی وب نیازی به جمینی نیست: اول زنجیرهٔ گروک ← میسترال ← جمینی؛ فقط اگر جوابی نیامد مسیر قبلیِ جمینی
-        _ans = ask_ai_raw([{"role": "user", "content": prompt}], max_tokens=max_tokens, temperature=0.1)
-        if _ans:
-            return _ans
     keys = _ai_keys_of("gemini")
     if not keys:
         return None
@@ -31616,8 +31517,6 @@ _AI_MODEL_NAMES = {
     "kimi-k3": "Kimi K3", "kimi-k2.6": "Kimi K2.6", "claude-sonnet-5": "Claude Sonnet 5", "claude-opus-5": "Claude Opus 5",
     "qwen3.7-plus": "Qwen 3.7 Plus", "qwen3.8-27b": "Qwen 3.8 27B", "qwen3.8-max": "Qwen 3.8 Max",
     "grok-4.7": "Grok 4.7", "grok-4.3": "Grok 4.3", "grok-4.20": "Grok 4.20", "glm-5.3": "GLM 5.3",
-    "mistral-large-latest": "Mistral Large", "mistral-medium-latest": "Mistral Medium",
-    "mistral-small-latest": "Mistral Small", "pixtral-large-latest": "Pixtral Large",
 }
 
 
@@ -31860,7 +31759,7 @@ def ask_chand_ai(
         else:
             _upref, _pref_model = None, None
     if images:
-        providers = [p for p in ("gemini", "mistral") if _ai_keys_of(p)]     # عکس: اول جمینی؛ اگر سهمیهٔ کلیدهایش تمام شد میسترال (Pixtral)
+        providers = [p for p in providers if p in ("gemini", "openrouter")]     # فقط این دو عکس را می‌فهمند
     # مسیر «market»/وب معمولاً فقط گروک دارد؛ اگر جمینی کلید دارد ممکن است پایین‌تر (با نتایج DDG/بینگ) اضافه شود
     _gem_web_possible = bool(_AI_GEMINI_WEB_ON and route == "market" and not images and _ai_keys_of("gemini"))
     if not providers and not _gem_web_possible:
@@ -32102,8 +32001,7 @@ def ask_chand_ai(
             break
         n_keys = len(_ai_keys_of(provider))
         messages = _messages_for(provider)
-        models = ((list(MISTRAL_VISION_MODELS) if provider == "mistral"
-                   else list(OPENROUTER_VISION_MODELS) if provider == "openrouter" else _img_models())
+        models = ((list(OPENROUTER_VISION_MODELS) if provider == "openrouter" else _img_models())
                   or _ai_models_for(provider, route, web)) if images \
             else list(_ai_models_for(provider, route, web))
         if (_pref_model and provider == _upref and not images
@@ -32133,7 +32031,6 @@ def ask_chand_ai(
         _conn_fail = False
         logger.info(f"[AI] start route={route} provider={provider} keys={n_keys} order={models} "
                     f"budget={_total_budget:.0f}s gem_timeout={_AI_GEMINI_TIMEOUT:.0f}s build={AI_BUILD}")
-        _prompt_too_big = False
         for _ in range(n_keys):
             if time.time() > _deadline:
                 break
@@ -32228,16 +32125,6 @@ def ask_chand_ai(
                         _AI_DEAD_KEYS[key] = time.time() + _AI_DEADKEY_SEC
                         logger.warning(f"[AI] {provider} key rejected ({_mask_key(key)}) — skipped for 1h")
                         break
-                    elif provider == "groq" and (r.status_code == 413 or (
-                            r.status_code == 400 and any(_t in (r.text or "").lower()
-                                                         for _t in ("context_length", "tokens per minute")))):
-                        # پرامپت از سقف توکنِ این مدلِ گروک بیشتر است (نه مشکل کلید/مدل): کول‌داونِ بلند نگذار و دوباره فشرده نکن؛
-                        # سریع مدل بعدیِ گروک و بعد سرویس بعدی (میسترال/جمینی) جواب بدهد
-                        last_err = f"model {model} {r.status_code} (پرامپت بزرگ)"
-                        _prompt_too_big = True
-                        _fb_why.append(f"{model}: HTTP {r.status_code} (پرامپت بزرگ)")
-                        logger.warning(f"[AI] groq/{model} {r.status_code} prompt too large — next model/provider :: {_err_brief(r.text)}")
-                        continue
                     elif r.status_code in (400, 404):
                         last_err = f"model {model} {r.status_code}"
                         _gone = 6 * 3600 if (model in GROQ_WEB_MODELS and r.status_code == 404) else _AI_MODELGONE_SEC   # compound بدون دسترسی: 6 ساعت کنار
@@ -32265,20 +32152,6 @@ def ask_chand_ai(
                                 pass
                             _again413["m"] = model          # retryِ محلیِ همین مدل (لیستِ models دست‌نخورده می‌ماند)
                         continue
-                    elif r.status_code == 429 and provider == "mistral":
-                        _t429 = (r.text or "").lower()
-                        last_err = f"model {model} 429"
-                        if "monthly" in _t429 or "budget" in _t429:
-                            # سهمیهٔ ماهانه/بودجهٔ این کلید تمام شده: همهٔ مدل‌های همین کلید 180 ثانیه کنار
-                            for _m in models:
-                                _ai_cd_set((_cdp, _m, key), 180, "HTTP 429 (سهمیهٔ ماهانه میسترال)")
-                            _fb_why.append(f"{model}: HTTP 429 (سهمیهٔ ماهانه)")
-                        else:
-                            # خطای سرعتِ لحظه‌ای (rate/second): فقط همین (سرویس، مدل، کلید) 8 ثانیه کنار
-                            _ai_cd_set((_cdp, model, key), 8, "HTTP 429 (سرعت لحظه‌ای میسترال)")
-                            _fb_why.append(f"{model}: HTTP 429 (سرعت لحظه‌ای)")
-                        logger.warning(f"[AI] mistral/{model} 429 — next mistral key :: {_err_brief(r.text)}")
-                        break          # کلید بعدیِ میسترال (نه رها کردن سرویس)
                     elif r.status_code == 429:
                         # سقف نرخ معمولاً «به‌ازای هر مدل» است؛ مدل بعدی همین کلید را امتحان کن
                         last_err = f"model {model} 429"
@@ -32317,8 +32190,6 @@ def ask_chand_ai(
                     break
             if _conn_fail:
                 break
-            if _prompt_too_big:
-                break          # مشکل اندازهٔ پرامپت است نه کلید؛ کلیدهای بعدیِ همین سرویس فایده ندارند
     if _skipped_cd and _tries == 0 and not _retry:
         # همهٔ مدل‌ها در کول‌داون بودند و هیچ درخواستی نرفت — یک بار کول‌داون‌ها را پاک کن و دوباره امتحان کن
         _AI_MODEL_COOLDOWN.clear()
@@ -32394,20 +32265,8 @@ def ask_ai_raw(messages: list, max_tokens: int = 3000, temperature: float = 0.2,
     except ValueError:
         budget = 120.0
     deadline = time.time() + budget
-    # خروجی بزرگ (ترجمه/اعراب/اصلاح کد/حل مسئله، max_tokens>=4000) ⇒ میسترال اول (مدل‌های کامل)؛
-    # چتِ معمولی ⇒ گروک اول و بعد میسترال (مدل‌های سریع)؛ جمینی (فقط ۲ کلید) همیشه آخرین فالبک می‌ماند.
-    _big = max_tokens >= 4000
-    if _big:
-        _raw_order = ("mistral", "groq", "gemini")
-    elif route == "chat":
-        _raw_order = ("groq", "mistral", "gemini")
-    else:
-        _raw_order = tuple(_AI_ROUTE_PROVIDERS.get(route, ()))
-    for provider in [p for p in _raw_order if _ai_keys_of(p)]:
-        if provider == "mistral":
-            models = list(MISTRAL_MODELS if _big else MISTRAL_FAST_MODELS)
-        else:
-            models = _ai_models_for(provider, route, False)
+    for provider in [p for p in _AI_ROUTE_PROVIDERS.get(route, ()) if _ai_keys_of(p)]:
+        models = _ai_models_for(provider, route, False)
         conn_fail = False
         for _ in range(len(_ai_keys_of(provider))):
             if conn_fail or time.time() > deadline:
@@ -32453,13 +32312,6 @@ def ask_ai_raw(messages: list, max_tokens: int = 3000, temperature: float = 0.2,
                 if sc in (400, 404):
                     _AI_MODEL_COOLDOWN[(provider, model)] = time.time() + _AI_MODELGONE_SEC
                     continue
-                if sc == 429 and provider == "mistral":
-                    # فقط خودِ کلید (روی هر سه مدلِ میسترال) کنار می‌رود: خطای سرعتِ لحظه‌ای 8 ثانیه، سهمیهٔ ماهانه/بودجه 180 ثانیه؛ فوری کلید بعدی
-                    _t429 = (r.text or "").lower()
-                    _secs = 180 if ("monthly" in _t429 or "budget" in _t429) else 8
-                    for _m in set(MISTRAL_MODELS) | set(MISTRAL_FAST_MODELS):
-                        _ai_cd_set((provider, _m, key), _secs, "HTTP 429 (میسترال)")
-                    break
                 if sc == 429:
                     _AI_MODEL_COOLDOWN[(provider, model, key)] = time.time() + _AI_RATELIMIT_SEC
                     continue
@@ -32740,21 +32592,6 @@ def _test_one_key(provider: str, key: str) -> dict:
             if r.status_code != 200:
                 res.update(detail=f"{r.status_code} {brief}")
                 return res
-        elif provider == "mistral":
-            r = _tst_get(
-                AI_PROVIDERS["mistral"]["ping_url"],
-                headers={"Authorization": f"Bearer {key}"}, timeout=12,
-            )
-            if r.status_code == 401:
-                res.update(status="dead", detail="401 نامعتبر")
-                return res
-            if r.status_code == 429:
-                res.update(status="limit", detail="429 محدودیت نرخ")
-                return res
-            if r.status_code != 200:
-                res.update(detail=f"models {r.status_code} {_err_brief(r.text)}")
-                return res
-            models = list(MISTRAL_FAST_MODELS[:1]) or models    # تست سلامت با سریع‌ترین مدل (یک درخواست)
         elif provider == "cloudflare":
             return _test_cf_key(key, res)
         saw_402 = False
@@ -32828,9 +32665,6 @@ def _svc_info_lines(p: str) -> list:
     if p == "openrouter":
         return [f"مدل: <code>{', '.join(OPENROUTER_MODELS)}</code>",
                 f"مدل تحلیل عکس: <code>{', '.join(OPENROUTER_VISION_MODELS)}</code>"]
-    if p == "mistral":
-        return [f"مدل: <code>{', '.join(MISTRAL_MODELS)}</code>",
-                f"مدل تحلیل عکس: <code>{', '.join(MISTRAL_VISION_MODELS)}</code>"]
     if p == "cloudflare":
         return [f"مدل عکس: <code>{', '.join(CLOUDFLARE_MODELS)}</code>", "فقط ساخت عکس (در چت استفاده نمی‌شود)"]
     if p == "elevenlabs":
@@ -38232,17 +38066,24 @@ def flow_generate_image(prompt: str, size=None, refs=None, progress=None):
 # پنل «نخود» — انتخاب مدل چت + استایل حرف زدن (پیوی و گروه)
 #   • کاربر فقط کلمهٔ «نخود» را تنها می‌فرستد (یا /نخود) → همین پنل باز می‌شود.
 #     دستور /مدل و /model حذف شده‌اند.
-#   • پنل فقط بخش «🗣 استایل‌ها» (استایلِ حرف زدنِ ربات) را دارد؛ انتخاب مدل حذف شده و همیشه خودکار است.
+#   • پنل دو بخشِ جدا دارد که با دو دکمهٔ بالای پنل جابه‌جا می‌شوند (نه قاطی هم):
+#       🗣 استایل‌ها  ← استایلِ حرف زدنِ ربات
+#       💬 مدل‌ها    ← مدلِ چت (+ «خودکار» با فالبک)
+#     دکمهٔ بخشِ فعال سبز است و دکمه‌های بخشِ دیگر خاکستری.
 #   • استایل روی «همهٔ» مدل‌ها یکسان اعمال می‌شود (چه جمینی، چه گروک، چه پولیناشنز)
 #     چون به پرامپتِ سیستم اضافه می‌شود و ربطی به سرویس/مدل ندارد.
-#   • ذخیره: users.ai_style (استایل)؛ کش ۵ دقیقه‌ای.
+#   • ذخیره: users.ai_choice (مدل) و users.ai_style (استایل)؛ کش ۵ دقیقه‌ای.
 #   • دکمه‌ها فقط برای همان کسی که پنل را باز کرده کار می‌کنند (آیدی داخل callback_data).
 # ============================================================
+_AI_CHOICE_LABELS = {"gemini": "جمینی", "groq": "گروک", "openrouter": "پولیناشنز"}   # فقط برای حالت‌های قدیمیِ ذخیره‌شده
+_AI_CHOICE_CMDS = ()          # دستور /مدل حذف شد؛ فقط پنل با کلمهٔ «نخود» باز می‌شود
 _AI_MENU_CHAT_PROVIDERS = ("gemini", "groq")
+_AI_CHOICE_CB = "aim:"        # دکمه‌های بخش «مدل‌ها»
 _AI_STYLE_CB = "ais:"         # دکمه‌های بخش «استایل‌ها»
-_AI_PAGE_CB = "aip:"          # دکمهٔ بستنِ پنل
+_AI_PAGE_CB = "aip:"          # دکمه‌های جابه‌جایی بین دو بخش + بستنِ پنل
 _AI_PANEL_TTL = 60            # ثانیه: پنل اگر باز بماند خودکار بسته می‌شود
 _AI_CHOICE_TTL = 300
+_AI_CHOICE_CACHE = _LockedTTLCache(maxsize=10000, ttl=_AI_CHOICE_TTL)      # uid -> (مقدار یا None، زمان)
 _AI_STYLE_CACHE = _LockedTTLCache(maxsize=10000, ttl=_AI_CHOICE_TTL)       # uid -> (استایل، زمان)
 
 # ------------------------------------------------------------------
@@ -38422,7 +38263,95 @@ _AI_STYLES = {
 }
 
 
-def get_user_ai_choice(uid): return None
+def _ai_choice_options() -> list:
+    """سرویس‌های قابل‌انتخاب برای چت (کلید دارند)، به ترتیب پیش‌فرض ربات."""
+    try:
+        reload_ai_keys()
+        # منوی پنل (چت) فقط مدل‌های کلیدهای Gemini و Groq را نشان می‌دهد؛ کلودفلر (فقط عکس) و Pollinations اینجا نمی‌آیند
+        return [p for p in _AI_ROUTE_PROVIDERS.get("chat", ())
+                if p in _AI_MENU_CHAT_PROVIDERS and p in _AI_CHOICE_LABELS and _ai_keys_of(p)]
+    except Exception:
+        return []
+
+
+def _ai_named_models() -> list:
+    """[(کلید کوتاه، سرویس، id مدل، اسم نمایشی)] برای همهٔ مدل‌های چتِ سرویس‌هایی که کلید دارند، به ترتیب پیش‌فرض ربات.
+    کلید = هشِ ثابتِ «سرویس|مدل» (حداکثر 9 کاراکتر؛ ستون ai_choice فقط 16 کاراکتر است) پس با عوض‌شدن ترتیب env همان می‌ماند."""
+    out, seen = [], set()
+    try:
+        for p in _ai_choice_options():
+            for m in _ai_models_for(p, "chat", False):
+                k = "m" + hashlib.sha1(f"{p}|{m}".encode("utf-8")).hexdigest()[:8]
+                if k in seen:
+                    continue
+                seen.add(k)
+                out.append((k, p, m, _ai_pretty_model(m)))
+    except Exception as e:
+        logger.warning(f"[AI-CHOICE] named models failed: {type(e).__name__}: {e}")
+    return out
+
+
+def _ai_named_lookup(key):
+    for t in _ai_named_models():
+        if t[0] == key:
+            return t
+    return None
+
+
+def _ai_choice_label(choice) -> str:
+    """اسم نمایشی یک انتخاب ذخیره‌شده (سرویس قدیمی یا مدل مشخص)."""
+    if choice in _AI_CHOICE_LABELS:
+        return _AI_CHOICE_LABELS[choice]
+    nm = _ai_named_lookup(choice) if choice else None
+    return nm[3] if nm else "خودکار"
+
+
+def get_user_ai_choice(uid) -> str | None:
+    """سرویس دلخواه کاربر ('gemini' | 'groq' | ...) یا None = خودکار (فالبک پیش‌فرض)."""
+    try:
+        uid = int(uid)
+    except (TypeError, ValueError):
+        return None
+    now = time.time()
+    hit = _AI_CHOICE_CACHE.get(uid)
+    if hit and now - hit[1] < _AI_CHOICE_TTL:
+        return hit[0]
+    val = None
+    try:
+        with db_cursor() as c:
+            c.execute("SELECT ai_choice FROM users WHERE user_id=%s", (uid,))
+            row = c.fetchone()
+        _v = (row or {}).get("ai_choice")
+        if _v and (_v in _AI_CHOICE_LABELS or _ai_named_lookup(_v)):
+            val = _v
+    except Exception as e:
+        logger.warning(f"[AI-CHOICE] get failed: {type(e).__name__}")
+        return None          # خطای دیتابیس کش نمی‌شود؛ پیام بعدی دوباره امتحان می‌کند
+    _AI_CHOICE_CACHE[uid] = (val, now)
+    return val
+
+
+def set_user_ai_choice(uid, choice) -> bool:
+    """choice: نام سرویس، یا None / 'auto' برای برگشت به خودکار. اگر کاربر ردیفی در users ندارد ساخته می‌شود."""
+    try:
+        uid = int(uid)
+    except (TypeError, ValueError):
+        return False
+    val = None if choice in (None, "", "auto") else str(choice)
+    if val is not None and val not in _AI_CHOICE_LABELS and not _ai_named_lookup(val):
+        return False
+    try:
+        with db_cursor() as c:
+            c.execute(
+                """INSERT INTO users (user_id, ai_choice) VALUES (%s, %s)
+                   ON CONFLICT (user_id) DO UPDATE SET ai_choice=%s""",
+                (uid, val, val),
+            )
+    except Exception as e:
+        logger.warning(f"[AI-CHOICE] set failed: {type(e).__name__}")
+        return False
+    _AI_CHOICE_CACHE[uid] = (val, time.time())
+    return True
 
 
 # ------------------------------------------------------------------
@@ -38589,25 +38518,62 @@ def _ai_style_test(call, uid: int) -> None:
 
 
 def _ai_panel_view(uid: int, page: str = "style"):
-    """(متن HTML، کیبورد) پنل «نخود» — فقط بخش استایل‌ها (page برای سازگاری با فراخوان‌ها مانده و نادیده گرفته می‌شود)."""
+    """(متن HTML، کیبورد) پنل «نخود». page: 'style' (بخش استایل‌ها) | 'model' (بخش مدل‌ها)."""
+    page = "model" if page == "model" else "style"
+    cur = get_user_ai_choice(uid)
     try:
         st = get_user_ai_style(uid)
     except Exception:
         st = "auto"
     sd = _AI_STYLES.get(st) or _AI_STYLES["auto"]
     kb = InlineKeyboardMarkup(row_width=1)
-    txt = (
-        f"🗣 <b>استایل حرف زدن</b>: <b>{html.escape(sd['label'])}</b>\n"
-        f"{html.escape(sd.get('desc', ''))}\n"
-        "روی همهٔ مدل‌ها یکسان اعمال می‌شه؛ فقط لحن عوض می‌شه."
+    # دو دکمهٔ جدا برای دو بخش — بخشِ فعال سبز، بخشِ دیگر خاکستری
+    kb.row(
+        btn(("💬 مدل‌ها" if page == "model" else "💬 مدل‌ها"),
+            callback_data=f"{_AI_PAGE_CB}{uid}:model",
+            style="success" if page == "model" else None),
+        btn("🗣 استایل‌ها",
+            callback_data=f"{_AI_PAGE_CB}{uid}:style",
+            style="success" if page == "style" else None),
     )
-    for k, d in _ai_style_list():
-        sel = (k == st)
-        kb.row(btn(("✅ " if sel else "") + f"{d['icon']} {d['label']}",
-                   callback_data=f"{_AI_STYLE_CB}{uid}:{k}",
-                   style="success" if sel else None))
-    kb.row(btn("🎭 تست کن (ببینم چه صدایی می‌شم)",
-               callback_data=f"{_AI_STYLE_CB}{uid}:__test", style="primary"))
+    if page == "style":
+        txt = (
+            f"🗣 <b>استایل حرف زدن</b>: <b>{html.escape(sd['label'])}</b>\n"
+            f"{html.escape(sd.get('desc', ''))}\n"
+            "روی همهٔ مدل‌ها یکسان اعمال می‌شه؛ فقط لحن عوض می‌شه."
+        )
+        for k, d in _ai_style_list():
+            sel = (k == st)
+            kb.row(btn(("✅ " if sel else "") + f"{d['icon']} {d['label']}",
+                       callback_data=f"{_AI_STYLE_CB}{uid}:{k}",
+                       style="success" if sel else None))
+        kb.row(btn("🎭 تست کن (ببینم چه صدایی می‌شم)",
+                   callback_data=f"{_AI_STYLE_CB}{uid}:__test", style="primary"))
+        kb.row(btn("✖️ بستن پنل", callback_data=f"{_AI_PAGE_CB}{uid}:close", style="danger"))
+        return txt, kb
+    # ---- بخش مدل‌ها ----
+    named = _ai_named_models()
+    valid = {t[0] for t in named} | set(_ai_choice_options())
+    if cur not in valid:
+        cur = None                       # مدل/سرویسی که دیگر در دسترس نیست → خودکار
+    cur_txt = "خودکار" if cur is None else _ai_choice_label(cur)
+    firsts, seen_p = [], set()
+    for _k, _p, _m, _d in named:
+        if _p not in seen_p:
+            seen_p.add(_p)
+            firsts.append(_d)
+    chain = " ← ".join(firsts) or "—"
+    txt = (
+        f"💬 <b>مدل چت</b>: <b>{html.escape(cur_txt)}</b>\n"
+        f"🔄 خودکار: به ترتیب <b>{html.escape(chain)}</b> جواب می‌گیره؛ اگه یکی از دسترس خارج شد، بعدی."
+    )
+    kb.row(btn(("✅ " if cur is None else "") + "خودکار (پیش‌فرض)",
+               callback_data=f"{_AI_CHOICE_CB}{uid}:auto",
+               style="success" if cur is None else None))
+    for k, _p, _m, d in named:
+        kb.row(btn(("✅ " if cur == k else "") + d,
+                   callback_data=f"{_AI_CHOICE_CB}{uid}:{k}",
+                   style="success" if cur == k else None))
     kb.row(btn("✖️ بستن پنل", callback_data=f"{_AI_PAGE_CB}{uid}:close", style="danger"))
     return txt, kb
 
@@ -38712,7 +38678,7 @@ def _ai_panel_edit(call, uid: int, page: str, toast: str | None = None):
 
 @bot.callback_query_handler(func=lambda c: bool(c.data) and c.data.startswith(_AI_PAGE_CB))
 def handle_ai_page_cb(call: types.CallbackQuery):
-    """دکمه‌های پنل: بستن (و دکمه‌های قدیمیِ جابه‌جایی که حالا همان استایل‌ها را نشان می‌دهند)."""
+    """جابه‌جایی بین دو بخشِ پنل: مدل‌ها / استایل‌ها."""
     try:
         _, uid_s, page = call.data.split(":", 2)
         owner = int(uid_s)
@@ -38733,7 +38699,7 @@ def handle_ai_page_cb(call: types.CallbackQuery):
                 pass
             _ai_panel_close(call.message.chat.id, call.message.message_id)
             return
-        _ai_panel_edit(call, owner, "style")
+        _ai_panel_edit(call, owner, page if page in ("style", "model") else "style")
     except Exception as e:
         logger.warning(f"[AI-PANEL] page callback failed: {_err_cause(e)}")
 
@@ -38771,10 +38737,44 @@ def handle_ai_style_cb(call: types.CallbackQuery):
         logger.warning(f"[AI-PANEL] style callback failed: {_err_cause(e)}")
 
 
+@bot.callback_query_handler(func=lambda c: bool(c.data) and c.data.startswith(_AI_CHOICE_CB))
+def handle_ai_choice_cb(call: types.CallbackQuery):
+    """دکمه‌های بخش «مدل‌ها»."""
+    try:
+        _, uid_s, choice = call.data.split(":", 2)
+        owner = int(uid_s)
+    except Exception:
+        try:
+            bot.answer_callback_query(call.id)
+        except Exception:
+            pass
+        return
+    toast = None
+    try:
+        if call.from_user.id != owner:
+            toast = render_text_or_default("model_menu_other_alert")
+        else:
+            opts = _ai_choice_options()
+            if choice in ("menu", "chat"):
+                pass
+            elif choice in ("img", "hordem") or choice.startswith(("img:", "isz:")):      # دکمه‌های قدیمیِ پیام‌های باز
+                toast = "مدل‌های ساخت عکس حذف شدن؛ ساخت و ادیت عکس فقط با گوگل فلو انجام می‌شه."
+            elif choice != "auto" and choice not in opts and not _ai_named_lookup(choice):
+                toast = "این گزینه الان در دسترس نیست."
+            elif set_user_ai_choice(owner, choice):
+                toast = ("✅ حالت خودکار فعال شد." if choice == "auto"
+                         else f"✅ از الان اول با {_ai_choice_label(choice)} جواب می‌دم.")
+            else:
+                toast = "نتونستم ذخیره کنم؛ دوباره امتحان کن."
+        _ai_panel_edit(call, owner, "model", toast)
+    except Exception as e:
+        logger.warning(f"[AI-PANEL] callback failed: {_err_cause(e)}")
+
+
 # قبل از هندلرهای عمومی پیوی/گروه ثبت می‌شود (telebot اولین هندلر منطبق را اجرا می‌کند)
 bot.message_handler(func=_ai_panel_filter, content_types=["text"],
                     chat_types=["private", "group", "supergroup"])(handle_ai_panel)
-logger.info("[AI-PANEL] پنل «نخود» (استایل) با کلمهٔ «نخود» فعال شد")
+logger.info("[AI-PANEL] پنل «نخود» (استایل + مدل) با کلمهٔ «نخود» فعال شد")
 
 
 # ============================================================
@@ -39298,7 +39298,7 @@ def _msg_to_html(msg: types.Message) -> str:
 # ردیف‌های نسخهٔ آماده در همان جدول help_buttons با src=1 ذخیره می‌شوند و مثل بقیه قابل‌ویرایش‌اند.
 HELP_SRC_KEY = "help_source"          # مقدار: custom (پیش‌فرض) | builtin
 HELP_BUILTIN_PER_ROW = 2
-HELP_BUILTIN_REV = "16"               # با هر تغییر در متن/عنوان نسخهٔ آماده این عدد را بالا ببر تا موقع روشن‌شدن ربات دوباره ساخته شود
+HELP_BUILTIN_REV = "15"               # با هر تغییر در متن/عنوان نسخهٔ آماده این عدد را بالا ببر تا موقع روشن‌شدن ربات دوباره ساخته شود
 
 def _HS(title, body):
     return {"title": title, "body": body.strip(), "children": None}
@@ -39367,7 +39367,7 @@ _HELP_BUILTIN.append(_HF("🤖 گفتگو با نخود", """
 <code>نخود یه شعر دربارهٔ بهار بگو</code>
 
 <b>نکته</b>
-اگه فقط <code>نخود</code> رو تنها بفرستی، پنلِ استایل باز می‌شه
+اگه فقط <code>نخود</code> رو تنها بفرستی، پنلِ مدل و استایل باز می‌شه
 
 <b>خوبه بدونی</b>
 <blockquote>ویسی که با «نخود» شروع نشه نادیده گرفته می‌شه
@@ -39525,10 +39525,16 @@ PDF و متنی و کد و csv و json و docx و xlsx رو می‌خونم
 روی یه پیام ریپلای کن و بنویس
 <code>نخود اینو pdf کن</code>
 """),
-    _HS("🎛 پنل نخود (استایل)", """
-<b>🎛 پنل نخود (استایل)</b>
+    _HS("🎛 پنل نخود (مدل و استایل)", """
+<b>🎛 پنل نخود (مدل و استایل)</b>
 
 کلمهٔ <code>نخود</code> رو تنها بفرست تا پنل باز بشه
+دو بخش داره که با دو دکمهٔ بالای پنل جابه‌جا می‌شی: مدل‌ها و استایل‌ها
+
+<b>بخش مدل‌ها</b>
+🤖 همهٔ مدل‌های چت، هرکدام با اسم خودش
+🔄 «خودکار (پیش‌فرض)»: به ترتیب جواب می‌گیره و اگه یکی از دسترس خارج شد، بعدی جایگزین می‌شه
+
 <b>بخش استایل‌ها</b>
 🤖 خودکار · 💬 عادی · 😏 لاس زدن · 😤 بی‌ادب · 😎 کول · 😈 شیطون
 استایل روی همهٔ مدل‌ها یکسان اعمال می‌شه؛ فقط لحن و سبک حرف زدن عوض می‌شه و خودِ جواب سرِ جاش می‌مونه
@@ -53767,7 +53773,7 @@ def _agent_gemini_models() -> list:
 def _ai_light_json(system_prompt: str, user_block: str, timeout: float, max_tokens: int = 250, think: str = "minimal",
                    per_min: float = 3.0, per_frac: float = 0.3, quality: bool = False,
                    light: bool = False, no_floor: bool = False):
-    """یک فراخوانی سبک و کوتاه‌مهلت به Groq/Mistral/Gemini که یک دیکشنری JSON برمی‌گرداند (یا None). از همان کلیدها/کول‌داون‌ها.
+    """یک فراخوانی سبک و کوتاه‌مهلت به Gemini/Groq که یک دیکشنری JSON برمی‌گرداند (یا None). از همان کلیدها/کول‌داون‌ها.
     quality=True (تصمیم‌های عامل: فهمیدن پیام / انتخاب ابزار) — مسیرِ ابزارمحور:
       • مدل‌های کامل قطعاً اول (همه‌شان، نه فقط دو تا)، lite فقط آخرین فالبک و فقط وقتی همهٔ مدل‌های کامل واقعاً رد شدند؛
       • سطح تفکر جمینی حداقل AGENT_MIN_THINK (پیش‌فرض low) — lite با minimal در انتخاب ابزار خطا می‌کند؛
@@ -53793,17 +53799,14 @@ def _ai_light_json(system_prompt: str, user_block: str, timeout: float, max_toke
             logger.warning(f"[AGENT-LLM] هیچ مدلی جواب نداد ← {_AI_LIGHT_TL.why}")
         return None
 
-    # پرامپت کوتاه ⇒ گروک اول (سریع‌ترین)؛ پرامپت بلند (مثل قدم ۱ ایجنت) ⇒ میسترال اول (کانتکست بزرگ‌تر، سقف TPM گروک را نمی‌خورد)
-    _order = ("groq", "mistral", "gemini") if len(system_prompt) + len(user_block) < 14000 else ("mistral", "groq", "gemini")
-    for provider in _order:
+    for provider in ("gemini", "groq"):
         keys = _ai_keys_of(provider)
         if not keys:
             continue
-        _max_keys = min(3, len(keys))      # حداکثر 3 کلیدِ سالم از هر سرویس
         _tried_keys: set = set()          # کلیدهای امتحان‌شدهٔ همین سرویس (چرخش کامل: کلید خراب/۴۲۹ ⇒ کلیدِ سالمِ بعدی)
         _conn_fail = False                # مشکل شبکه: ادامه با کلیدهای بعدیِ همین سرویس بی‌فایده است ⇒ سرویس بعدی
         for _ki in range(len(keys)):
-            if _conn_fail or len(_tried_keys) >= _max_keys:
+            if _conn_fail:
                 break
             slot = _next_ai_slot(provider)
             if not slot:
@@ -53815,12 +53818,8 @@ def _ai_light_json(system_prompt: str, user_block: str, timeout: float, max_toke
             _agent_gem = bool(quality and provider == "gemini")
             if provider == "gemini":
                 models = _agent_gemini_models() if _agent_gem else list(GEMINI_MODELS)
-            elif provider == "mistral":
-                models = list(MISTRAL_FAST_MODELS)
             else:
                 models = list(GROQ_MODEL_FALLBACKS or [GROQ_MODEL])
-                if "openai/gpt-oss-120b" in models:
-                    models = ["openai/gpt-oss-120b"] + [m_ for m_ in models if m_ != "openai/gpt-oss-120b"]
             _lim = len(models) if _agent_gem else 2
             if light and not quality:
                 # کارِ سبک: فقط اولین مدلی که کول‌داون ندارد؛ اگر کند بود یا همه در کول‌داون بودند ⇒ سرویسِ بعدی (Groq)
@@ -53894,18 +53893,8 @@ def _ai_light_json(system_prompt: str, user_block: str, timeout: float, max_toke
                 if r.status_code in (400, 401, 403) and _body_says_bad_key(r.text):
                     _AI_DEAD_KEYS[key] = time.time() + _AI_DEADKEY_SEC
                     break
-                if provider == "groq" and r.status_code == 413:
-                    _conn_fail = True              # پرامپت از سقف توکنِ گروک بیشتر است؛ کلید/مدل بعدیِ گروک فایده ندارد ⇒ فوری سرویس بعدی
-                    break
                 if r.status_code in (400, 404):
                     _ai_cd_set((provider, model), _AI_MODELGONE_SEC, f"HTTP {r.status_code}")
-                elif r.status_code == 429 and provider == "mistral":
-                    if "monthly" in (r.text or "").lower() or "budget" in (r.text or "").lower():
-                        for _m in models:
-                            _ai_cd_set((provider, _m, key), 180, "HTTP 429 (سهمیهٔ ماهانه میسترال)")
-                    else:
-                        _ai_cd_set((provider, model, key), 8, "HTTP 429 (سرعت لحظه‌ای میسترال)")
-                    break                          # فوری کلید بعدیِ میسترال
                 elif r.status_code == 429:
                     _ai_cd_set((provider, model, key), _AI_RATELIMIT_SEC, "HTTP 429 (سهمیه/نرخ)")
                     if "quota" in (r.text or "").lower():     # سهمیهٔ خودِ مدل تمام شده ← کلیدهای بعدی/تماس‌های بعدی هم نباید به آن بخورند
@@ -55463,7 +55452,7 @@ def _img_prompt_clean(prompt: str, user_text: str = "") -> str:
 def _agent_pw_vision_json(system: str, user_txt: str, imgs: list, timeout: float = 35.0, img_think: str = "low"):
     """فراخوانی بینای جمینی که یک JSON برمی‌گرداند (چرخش کلید/مدل مثل بقیهٔ ربات). None = ناموفق."""
     keys = _ai_keys_of("gemini")
-    if not (keys or _ai_keys_of("mistral")) or not imgs:
+    if not keys or not imgs:
         return None
     messages = [{"role": "system", "content": system},
                 {"role": "user", "content": user_txt, "images": list(imgs)}]
@@ -55503,17 +55492,6 @@ def _agent_pw_vision_json(system: str, user_txt: str, imgs: list, timeout: float
                         return d
                 except Exception:
                     pass
-    # فال‌بک: جمینی جواب نداد ⇒ میسترال (Pixtral)؛ خروجی مثل جمینی به JSON پارس می‌شود
-    _mt = _vision_mistral_raw(messages, max_tokens=1500, temperature=0.1,
-                              timeout=max(15.0, min(25.0, deadline - time.time())))
-    _mm = re.search(r"\{.*\}", _ai_strip_think(_mt or ""), re.S)
-    if _mm:
-        try:
-            _md = _json_loads(_mm.group(0))
-            if isinstance(_md, dict):
-                return _md
-        except Exception:
-            pass
     return None
 
 
@@ -56397,66 +56375,9 @@ _AGENT_LOOK_SYS = (
 )
 
 
-def _vision_mistral_raw(messages: list, max_tokens: int = 2000, temperature: float = 0.2, timeout: float = 30.0) -> str:
-    """فال‌بک بینایی (وقتی جمینی جواب نداد): تماس با میسترال با چرخش روی MISTRAL_API_KEYS و MISTRAL_VISION_MODELS
-    (pixtral-large-latest ← mistral-small-latest). messages می‌تواند کلید «images» ([{"mime","b64"}]) داشته باشد. خروجی: متن یا '' در شکست."""
-    keys = _ai_keys_of("mistral")
-    if not keys or not messages:
-        return ""
-    deadline = time.time() + max(float(timeout), 5.0)
-    _cdp = "mistral-img"                                   # کول‌داون عکس، چت متنی را خراب نکند
-    for _ in range(len(keys)):
-        slot = _next_ai_slot("mistral")
-        if not slot or _AI_DEAD_KEYS.get(slot[1], 0) > time.time():
-            continue
-        key = slot[1]
-        for model in list(MISTRAL_VISION_MODELS):
-            remaining = deadline - time.time()
-            if remaining < 2:
-                return ""
-            if max(_AI_MODEL_COOLDOWN.get((_cdp, model), 0), _AI_MODEL_COOLDOWN.get((_cdp, model, key), 0)) > time.time():
-                continue
-            try:
-                r = _ai_http_post("mistral", key, model, messages, max_tokens, temperature,
-                                  min(remaining, float(timeout)), vision=True)
-            except requests.exceptions.ConnectionError as e:
-                logger.warning(f"[VISION-MISTRAL] خطای شبکه :: {_err_cause(e)}")
-                return ""
-            except requests.exceptions.Timeout:
-                continue
-            except Exception as e:
-                logger.warning(f"[VISION-MISTRAL] {model} request failed: {_err_cause(e)}")
-                continue
-            sc = r.status_code
-            if sc == 200:
-                try:
-                    txt = (((r.json().get("choices") or [{}])[0].get("message") or {}).get("content") or "")
-                except Exception:
-                    txt = ""
-                txt = _ai_strip_think(txt or "").strip()
-                if txt:
-                    return txt
-                continue
-            if sc in (400, 401, 403) and _body_says_bad_key(r.text):
-                _AI_DEAD_KEYS[key] = time.time() + _AI_DEADKEY_SEC
-                break
-            if sc == 429:
-                _t429 = (r.text or "").lower()
-                _secs = 180 if ("monthly" in _t429 or "budget" in _t429) else 8
-                for _m in MISTRAL_VISION_MODELS:
-                    _ai_cd_set((_cdp, _m, key), _secs, "HTTP 429 (میسترال)")
-                break                                      # کلید بعدی
-            if sc == 404:
-                _ai_cd_set((_cdp, model), _AI_MODELGONE_SEC, "HTTP 404")
-            elif sc in (500, 502, 503, 504):
-                _ai_cd_set((_cdp, model), _AI_BUSY_SEC, f"HTTP {sc} (شلوغ)")
-            logger.warning(f"[VISION-MISTRAL] {model} {sc} :: {_err_brief(r.text, 120)}")
-    return ""
-
-
 def _agent_vision_describe(imgs: list, focus: str = "") -> str:
     """عکس‌ها را با جمینیِ بینا توصیف می‌کند (چرخش کلید/مدل مثل بقیهٔ ربات). '' = ناموفق."""
-    if not imgs or not (_ai_keys_of("gemini") or _ai_keys_of("mistral")):
+    if not imgs or not _ai_keys_of("gemini"):
         return ""
     user_txt = "Analyse this picture exhaustively with the labelled sections (style, subjects, face part by part, hair, clothing item by item, pose, environment, camera angle, lighting/colours) so it can be recreated."
     if focus:
@@ -56494,10 +56415,7 @@ def _agent_vision_describe(imgs: list, focus: str = "") -> str:
             txt = _ai_strip_think(txt or "").strip()
             if txt:
                 return txt
-    # فال‌بک: همهٔ کلیدها/مدل‌های جمینی شکست خوردند (یا کلید جمینی نیست) ⇒ میسترال (Pixtral)
-    _mt = _vision_mistral_raw(messages, max_tokens=5000, temperature=0.2,
-                              timeout=max(15.0, min(50.0, deadline - time.time())))
-    return _mt or ""
+    return ""
 
 
 def _agent_t_transcribe_replied(st: "_AgentState", args: dict) -> str:
@@ -61177,12 +61095,11 @@ def _ms_img_part(x):
 
 
 def _ms_vision_solve(user_txt: str, imgs: list) -> str:
-    """حل مسئله از روی عکس با مدل‌های بینایی جمینی (فال‌بک: میسترال)؛ متن خام JSON را برمی‌گرداند ('' در شکست)."""
-    _ms_fb_msgs = None
+    """حل مسئله از روی عکس با مدل‌های بینایی جمینی؛ متن خام JSON را برمی‌گرداند ('' در شکست)."""
     try:
         keys = [k for k in (_ai_keys_of("gemini") or []) if k]
-        models = list(_img_models()[:3]) if keys else []
-        if not keys and not _ai_keys_of("mistral"):
+        models = list(_img_models()[:3])
+        if not keys or not models:
             return ""
         parts = [{"type": "text", "text": (user_txt or "").strip() or "مسئلهٔ داخل عکس را حل کن."}]
         for im in list(imgs or [])[:4]:
@@ -61193,7 +61110,6 @@ def _ms_vision_solve(user_txt: str, imgs: list) -> str:
             return ""
         messages = [{"role": "system", "content": _MS_SOLVER_PROMPT},
                     {"role": "user", "content": parts}]
-        _ms_fb_msgs = messages
         slot = _ms_slot()
         for model in models:
             if _ms_cd_active(model):
@@ -61228,11 +61144,6 @@ def _ms_vision_solve(user_txt: str, imgs: list) -> str:
                     _ms_cd_set(model, 45)
     except Exception as e:
         _ms_log.debug("vision_solve failed: %s", e)
-    if _ms_fb_msgs:
-        # فال‌بک: جمینی جواب نداد ⇒ میسترال (Pixtral)
-        _mt = _vision_mistral_raw(_ms_fb_msgs, max_tokens=4000, temperature=0.1, timeout=35.0)
-        if _mt:
-            return _mt
     return ""
 
 
@@ -63895,8 +63806,8 @@ def _gif_tag_sleep(sec: float) -> None:
 def _gif_vision_tags(imgs_b64):
     """imgs_b64: یک رشته یا فهرستی از base64 (حداکثر 4).
     خروجی: (tokens, text, meaning, display) | None (= ناموفق، بعداً دوباره)."""
-    if not (_ai_keys_of("gemini") or _ai_keys_of("mistral")):
-        _gif_set_err(True, "کلید جمینی/میسترال تنظیم نیست")
+    if not _ai_keys_of("gemini"):
+        _gif_set_err(True, "کلید جمینی تنظیم نیست")
         return None
     if isinstance(imgs_b64, str):
         imgs_b64 = [imgs_b64]
@@ -63907,22 +63818,6 @@ def _gif_vision_tags(imgs_b64):
                 {"role": "user", "content": "Index this GIF.", "images": imgs}]
     deadline = time.time() + 80
     last_err, bad_json = "", False
-
-    def _gif_pack(d):
-        gtext = _gif_clean_free(d.get("text"), 400)
-        meaning = _gif_clean_free(d.get("meaning"), 420)
-        tags = [str(x) for x in (d.get("tags") or []) if isinstance(x, (str, int, float))]
-        moods = [str(x) for x in (d.get("moods") or []) if isinstance(x, str) and x in _GIF_MOODS]
-        # ترتیب مهم است: اول کلمات متنِ روی گیف، بعد معنی، بعد برچسب‌ها (اگر سقف رسید، آخری‌ها می‌افتند)
-        words = list(dict.fromkeys(
-            _gif_tokens(gtext) + _gif_tokens(meaning) + _gif_tokens(" ".join(tags))
-            + [t for mo in moods for t in _gif_tokens(mo.replace("_", " "))]))
-        disp = _gif_clean_display(tags)
-        if not words:
-            return ("", "", "", "")
-        _GIF_TAG_ERR.update(transient=False, msg="")
-        return (" ".join(words)[:1800], gtext, meaning, "، ".join(disp))
-
     for _ in range(len(_ai_keys_of("gemini"))):
         slot = _next_ai_slot("gemini")
         if not slot or _AI_DEAD_KEYS.get(slot[1], 0) > time.time():
@@ -63955,20 +63850,19 @@ def _gif_vision_tags(imgs_b64):
             if not isinstance(d, dict):
                 bad_json, last_err = True, f"{model}: پاسخ مدل JSON معتبر نبود (احتمالاً بریده شد)"
                 continue
-            return _gif_pack(d)
-    # فال‌بک: جمینی جواب نداد ⇒ میسترال (Pixtral)؛ خروجی مثل جمینی به (tokens, gtext, meaning, display) پارس می‌شود
-    if _ai_keys_of("mistral"):
-        _mt = _vision_mistral_raw(messages, max_tokens=3500, temperature=0.2,
-                                  timeout=max(15.0, min(60.0, deadline - time.time())))
-        try:
-            _mm = re.search(r"\{.*\}", _ai_strip_think(_mt or ""), re.S)
-            _md = _json_loads(_mm.group(0)) if _mm else None
-        except Exception:
-            _md = None
-        if isinstance(_md, dict):
-            return _gif_pack(_md)
-        if _mt:
-            bad_json, last_err = True, "mistral: پاسخ مدل JSON معتبر نبود"
+            gtext = _gif_clean_free(d.get("text"), 400)
+            meaning = _gif_clean_free(d.get("meaning"), 420)
+            tags = [str(x) for x in (d.get("tags") or []) if isinstance(x, (str, int, float))]
+            moods = [str(x) for x in (d.get("moods") or []) if isinstance(x, str) and x in _GIF_MOODS]
+            # ترتیب مهم است: اول کلمات متنِ روی گیف، بعد معنی، بعد برچسب‌ها (اگر سقف رسید، آخری‌ها می‌افتند)
+            words = list(dict.fromkeys(
+                _gif_tokens(gtext) + _gif_tokens(meaning) + _gif_tokens(" ".join(tags))
+                + [t for mo in moods for t in _gif_tokens(mo.replace("_", " "))]))
+            disp = _gif_clean_display(tags)
+            if not words:
+                return ("", "", "", "")
+            _GIF_TAG_ERR.update(transient=False, msg="")
+            return (" ".join(words)[:1800], gtext, meaning, "، ".join(disp))
     _gif_set_err(not bad_json, last_err or "همهٔ کلیدها/مدل‌ها در دسترس نبودند (محدودیت یا کول‌داون)")
     return None
 
@@ -71189,9 +71083,6 @@ if __name__ == "__main__":
     try:
         logger.info(f"[STARTUP] version={BOT_VERSION} build={AI_BUILD} gemini_models={GEMINI_MODELS} gem_timeout={_AI_GEMINI_TIMEOUT:.0f}s "
                     f"budget={os.environ.get('AI_TOTAL_TIMEOUT_SEC', '50')}s")
-        logger.info(f"[STARTUP] ai-keys mistral={len(_ai_keys_of('mistral'))} groq={len(_ai_keys_of('groq'))} "
-                    f"gemini={len(_ai_keys_of('gemini'))} | routes: chat={'>'.join(_AI_ROUTE_PROVIDERS.get('chat', ()))} "
-                    f"agent=groq>mistral>gemini (پرامپت کوتاه) / mistral>groq>gemini (>=14000 کاراکتر) vision=gemini>mistral")
     except Exception as _e:
         logger.warning(f"[STARTUP] ai-config log failed: {_e}")
     try:
