@@ -8831,6 +8831,40 @@ def _gem_content_parts(content) -> list:
     return [{"text": content or ""}]
 
 
+# --- Z.AI: سقف هم‌زمانی (پلن رایگان flash معمولاً 1 درخواستِ هم‌زمان؛ بیشتر = 429) ---
+try:
+    _ZAI_SEM = threading.Semaphore(max(1, int(os.environ.get("ZAI_CONCURRENCY", "1") or 1)))
+except ValueError:
+    _ZAI_SEM = threading.Semaphore(1)
+
+_ZAI_NO_COT = ("\n\n[قانون خروجی — بالاترین اولویت] فقط و فقط جوابِ نهایی را بنویس. هرگز فکرکردن، تحلیلِ پیام کاربر، "
+               "برنامه‌ریزی، پیش‌نویس، «باید ببینم/پس جوابم میشه» یا توضیح دربارهٔ دستورها و قوانین را در خروجی ننویس؛ "
+               "اولین کلمهٔ خروجی باید خودِ جواب باشد.")
+
+_ZAI_COT_MARK = re.compile(
+    r"(?:پس\s+)?(?:جواب|پاسخ)(?:م|\s*نهایی(?:م)?)?(?:\s*(?:می‌?شود|میشه|می‌?شه|این است|اینه))?\s*[:：]"
+    r"|(?:final\s+(?:answer|response)|my\s+(?:final\s+)?(?:answer|response)|response)\s*[:：]", re.I)
+_ZAI_QUOTES = {'"': '"', "«": "»", "“": "”", "'": "'"}
+
+
+def _zai_clean(text: str) -> str:
+    """اگر GLM زنجیرهٔ فکرش را داخل content نوشت (… «پس جوابم میشه: "…"»)، فقط جوابِ نهایی را نگه می‌دارد. بدون نشانه = دست‌نخورده."""
+    t = _ai_strip_think(text or "").strip()
+    ms = list(_ZAI_COT_MARK.finditer(t))
+    if not ms:
+        return t
+    m = ms[-1]
+    head, tail = t[:m.start()].strip(), t[m.end():].strip()
+    if len(head) < 40 or not tail:          # نشانه اول متن بود یا بعدش چیزی نیست: جواب عادی است
+        return t
+    if tail[:1] in _ZAI_QUOTES:
+        close = _ZAI_QUOTES[tail[0]]
+        j = tail.rfind(close)
+        inner = tail[1:j] if j > 0 else tail[1:]
+        return inner.strip() or t
+    return tail
+
+
 def _ai_http_post_raw(provider, key, model, messages, max_tokens, temperature, timeout, vision: bool = False,
                       search_web: bool = False, think=None, img_think=None):
     """یک درخواست چت. گروک: OpenAI-style. جمینی: generateContent بومی.
@@ -8838,6 +8872,13 @@ def _ai_http_post_raw(provider, key, model, messages, max_tokens, temperature, t
     search_web=True (فقط جمینی): جستجوی زندهٔ گوگل (Grounding) برای درخواست متنی هم فعال می‌شود."""
     if provider != "gemini":
         _msgs = _or_messages(messages) if provider == "openrouter" else messages
+        if provider == "zai":
+            _msgs = [dict(m_) for m_ in _msgs]
+            _si = next((i_ for i_, m_ in enumerate(_msgs) if m_.get("role") == "system" and isinstance(m_.get("content"), str)), None)
+            if _si is not None:
+                _msgs[_si]["content"] += _ZAI_NO_COT
+            else:
+                _msgs.insert(0, {"role": "system", "content": _ZAI_NO_COT.strip()})
         payload = {"model": model, "messages": _msgs, "max_tokens": max_tokens, "temperature": temperature}
         _hdrs = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
         _url = AI_PROVIDERS[provider]["url"]
@@ -8866,11 +8907,22 @@ def _ai_http_post_raw(provider, key, model, messages, max_tokens, temperature, t
             payload["reasoning_effort"] = "low"
 
         def _post(pl):
-            return _ai_post_retry(
-                _url,
-                headers=_hdrs,
-                json=pl, timeout=timeout,
-            )
+            _got = False
+            if provider == "zai":
+                try:
+                    _w = float(timeout[0] if isinstance(timeout, (tuple, list)) else timeout)
+                except Exception:
+                    _w = 10.0
+                _got = _ZAI_SEM.acquire(timeout=max(1.0, min(_w, 20.0)))
+            try:
+                return _ai_post_retry(
+                    _url,
+                    headers=_hdrs,
+                    json=pl, timeout=timeout,
+                )
+            finally:
+                if _got:
+                    _ZAI_SEM.release()
 
         r = _post(payload)
         if r.status_code == 400 and effort and "reasoning" in (r.text or "").lower():
@@ -8878,8 +8930,23 @@ def _ai_http_post_raw(provider, key, model, messages, max_tokens, temperature, t
             payload.pop("reasoning_effort", None)
             r = _post(payload)
         if _zai_think and r.status_code == 400 and "thinking" in (r.text or "").lower():
+            logger.warning(f"[ZAI] {model} فیلد thinking را رد کرد :: {_err_brief(r.text)} — بدونش دوباره")
             payload.pop("thinking", None)                    # مدلی که این فیلد را نمی‌شناسد: بدونش دوباره
             r = _post(payload)
+        if provider == "zai" and r.status_code == 200:
+            try:
+                _d = r.json()
+                _msg = ((_d.get("choices") or [{}])[0].get("message")) or {}
+                _raw = _msg.get("content") or ""
+                _cl = _zai_clean(_raw)
+                _rc = len(_msg.get("reasoning_content") or "")
+                if _cl != _raw.strip() or _rc:
+                    logger.info(f"[ZAI] {model} reasoning_content={_rc}ch | content {len(_raw)}→{len(_cl)}ch (فکرِ نشتی‌شده پاک شد)")
+                if _cl != _raw:
+                    _msg["content"] = _cl
+                    return _NormResp(200, r.text, _d)
+            except Exception:
+                pass
         if provider == "cloudflare" and r.status_code in (402, 403) and not _body_says_bad_key(r.text):
             # مدلِ خارج از پلن/اکانت (مثلاً مدل‌های فقط-پولی): «مدل در دسترس نیست» حساب شود تا مدل بعدی امتحان شود، نه اینکه کل کلید رها شود
             return _NormResp(404, r.text)
