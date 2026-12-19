@@ -10,7 +10,6 @@ NOKHOD BOT v5.0.8  (نخود)
 پیام‌هایش صدا زده می‌شود.
 
 امکانات اصلی:
-— CHAT_MODEL (اختیاری، در .env): یک متغیر برای کل مدل چت/متن؛ در صدر لیست گروک/جمینی/پولیناشنز می‌نشیند (نام شامل gemini فقط به جمینی)
 — عامل هوشمند (Agent): مدل خودش از معنای پیام می‌فهمد چه ابزارهایی لازم است (خواندن لینک، دیدن عکس، جستجوی وب،
   پینترست) و آن‌ها را زنجیره‌ای اجرا می‌کند؛ مثلاً «این لینک چیه؟» = باز کردن لینک ← تحلیل عکس ← جواب
   (AGENT_MODE=0 خاموشش می‌کند)
@@ -8059,26 +8058,36 @@ AI_PROVIDERS["gemini"].update(icon="✨", example="AQ.Ab_xxx,AQ.Ab_yyy")
 # بدون تغییر کار می‌کند. (کلیدها از OPENROUTER_API_KEYS خوانده می‌شوند.)
 # در مسیر چت بعد از جمینی و گروک می‌آید (ترتیب با AI_CHAT_ORDER قابل‌تغییر است).
 # اگر روزی اوپن‌روتر واقعی خواستی: OPENROUTER_BASE_URL=https://openrouter.ai/api/v1 و OPENROUTER_API_KEYS=sk-or-...
-_OR_BASE = ((os.environ.get("OPENROUTER_BASE_URL", "")
-             or ("https://api.sambanova.ai/v1" if (os.environ.get("SAMBANOVA_API_KEYS") or os.environ.get("SAMBANOVA_API_KEY"))
-                 else "https://gen.pollinations.ai/v1")).strip().rstrip("/"))
-_OR_IS_SAMBA = "sambanova" in _OR_BASE.lower()
-_OR_NAME_FA, _OR_NAME_EN = (("سمبانوا", "SambaNova") if _OR_IS_SAMBA else ("پولیناشنز", "Pollinations"))
+_OR_BASE = ((os.environ.get("OPENROUTER_BASE_URL", "") or "https://gen.pollinations.ai/v1").strip().rstrip("/"))
 AI_PROVIDERS["openrouter"] = {
-    "label": f"{_OR_NAME_FA} ({_OR_NAME_EN})",
-    "short": _OR_NAME_EN,
+    "label": "پولیناشنز (Pollinations)",
+    "short": "Pollinations",
     "env": "OPENROUTER_API_KEYS",
     "prefix": "sk_",
     "prefixes": ("sk_", "sk-"),
-    # علاوه بر sk_/sk- کلیدِ UUID (مثل SambaNova Cloud) هم پذیرفته می‌شود
-    "key_re": r"(?:sk[_-][A-Za-z0-9_\-]{8,}|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})",
-    "key_hint": "sk_… / sk-… یا کلید UUID (مثل SambaNova)",
     "url": _OR_BASE + "/chat/completions",
     "ping_url": _OR_BASE + "/models",      # عمومی؛ فقط برای تست دسترسی شبکه
     "key_url": _OR_BASE + "/key",          # اگر واسطه نداشته باشد 404 می‌دهد و با یک درخواست آزمایشی ادامه می‌دهیم
-    "console": "https://cloud.sambanova.ai/apis" if _OR_IS_SAMBA else "https://enter.pollinations.ai/keys",
-    "icon": "🦣" if _OR_IS_SAMBA else "🌸",
-    "example": "6f341285-xxxx-xxxx-xxxx-xxxxxxxxxxxx,…" if _OR_IS_SAMBA else "sk_xxx,sk_yyy",
+    "console": "https://enter.pollinations.ai/keys",
+    "icon": "🌸",
+    "example": "sk_xxx,sk_yyy",
+}
+
+# Z.AI (GLM) — چت متنیِ سازگار-با-OpenAI. کلید = «32هگز.راز». env: ZAI_API_KEYS (با ویرگول)، مدل‌ها: ZAI_MODEL / ZAI_MODEL_FALLBACKS
+# تفکر (Reasoning) پیش‌فرض خاموش است تا جواب سریع بیاید (ZAI_THINKING=enabled برای روشن‌کردن).
+# AI_FORCE_PROVIDER=zai → گپ، بازار/وب، و تصمیم‌های عامل (انتخاب ابزار) «فقط» با همین سرویس؛ برای برگشت: خالی/حذفش کن.
+AI_PROVIDERS["zai"] = {
+    "label": "زد‌ای‌آی (Z.AI / GLM)",
+    "short": "Z.AI",
+    "env": "ZAI_API_KEYS",
+    "prefix": "hex32.",       # قالب واقعی با key_re چک می‌شود
+    "key_re": r"[0-9a-fA-F]{32}\.[A-Za-z0-9_\-]{8,}",
+    "key_hint": "32 کاراکتر هگز + نقطه + راز (ID.SECRET)",
+    "url": (os.environ.get("ZAI_BASE_URL", "") or "https://api.z.ai/api/paas/v4").strip().rstrip("/") + "/chat/completions",
+    "ping_url": (os.environ.get("ZAI_BASE_URL", "") or "https://api.z.ai/api/paas/v4").strip().rstrip("/") + "/models",
+    "console": "https://z.ai/manage-apikey/apikey-list",
+    "icon": "🧠",
+    "example": "ID.SECRET,ID2.SECRET2",
 }
 
 # Cloudflare Workers AI — فقط «ساخت عکس» (FLUX / Leonardo)، نه چت. هر «کلید» = «ACCOUNT_ID:TOKEN» (شناسهٔ اکانت 32 کاراکتری + توکن cfut_...).
@@ -8136,8 +8145,8 @@ _AI_KEY_ENV_NAMES = {
     "gemini": ["GEMINI_API_KEYS", "GEMINI_API_KEY", "GEMINI_MODEL", "GEMINI_MODEL_FALLBACKS"],
     # چت متنی (Pollinations) فقط از OPENROUTER_API_KEYS می‌خواند
     "openrouter": ["OPENROUTER_API_KEYS", "OPENROUTER_API_KEY",
-                   "SAMBANOVA_API_KEYS", "SAMBANOVA_API_KEY",      # هم‌نام‌های سمبانوا (همان اسلات)
                    "OPENROUTER_MODEL", "OPENROUTER_MODEL_FALLBACKS"],
+    "zai": ["ZAI_API_KEYS", "ZAI_API_KEY", "ZAI_MODEL", "ZAI_MODEL_FALLBACKS"],
     "cloudflare": ["CLOUDFLARE_API_KEYS", "CLOUDFLARE_API_KEY",
                    "CLOUDFLARE_IMAGE_MODEL", "CLOUDFLARE_IMAGE_MODELS",
                    "CLOUDFLARE_MODEL", "CLOUDFLARE_MODEL_FALLBACKS"],
@@ -8237,22 +8246,7 @@ def _parse_groq_keys_env() -> list:
     return _extract_ai_keys("groq")
 
 
-def _chat_model_override(provider: str, bad_prefixes: tuple) -> str:
-    """CHAT_MODEL — یک متغیر برای «کل مدل چت/متن»: هر مدلی اینجا بگذاری، در صدرِ لیستِ همهٔ سرویس‌های چت (گروک، جمینی، پولیناشنز)
-    می‌نشیند و روی GROQ_MODEL / GEMINI_MODEL / OPENROUTER_MODEL اولویت دارد؛ بقیهٔ لیست همان فالبک می‌ماند.
-    نام شامل «gemini» فقط به جمینی می‌رود و به بقیه نمی‌رود؛ هر نامِ دیگر به گروک و پولیناشنز (اگر برای سرویسی وجود نداشت 404 ← خودکار مدل بعدی).
-    مدلِ مسیر وب (GROQ_WEB_MODEL) و مدل‌های عکس دست‌نخورده‌اند."""
-    m = (_env_get("CHAT_MODEL") or "").strip().strip('"').strip("'").strip()
-    if not m or m.startswith(bad_prefixes):
-        return ""
-    is_gem = "gemini" in m.lower()
-    if (provider == "gemini") != is_gem:
-        return ""
-    return m
-
-
-def _parse_model_list(primary_name: str, fallbacks_name: str, default_csv: str, bad_prefixes: tuple,
-                      chat_provider: str = "") -> list:
+def _parse_model_list(primary_name: str, fallbacks_name: str, default_csv: str, bad_prefixes: tuple) -> list:
     models, seen = [], set()
     raw = _env_get(fallbacks_name) or default_csv
     for part in _split_env_list(raw):
@@ -8266,12 +8260,6 @@ def _parse_model_list(primary_name: str, fallbacks_name: str, default_csv: str, 
         if primary in models:
             models.remove(primary)
         models.insert(0, primary)
-    if chat_provider:
-        _ov = _chat_model_override(chat_provider, bad_prefixes)
-        if _ov:
-            if _ov in models:
-                models.remove(_ov)
-            models.insert(0, _ov)
     if not models:
         models = [default_csv.split(",")[0]]
     return models
@@ -8283,7 +8271,6 @@ def _parse_groq_models_env() -> list:
         "GROQ_MODEL", "GROQ_MODEL_FALLBACKS",
         "qwen/qwen3.8-27b,openai/gpt-oss-120b,openai/gpt-oss-20b",
         ("gsk_", "sk-or-"),
-        chat_provider="groq",
     )
 
 
@@ -8318,7 +8305,6 @@ def _parse_gemini_models_env() -> list:
         # 3.8 دوم: کیفیت بالاتر ولی کندتر (مهلتِ تلاشِ مدل اول را می‌خورد)؛ برای امتحانش GEMINI_MODEL=gemini-3.8-flash را در .env بگذار.
         "gemini-3.6-flash,gemini-3.8-flash,gemini-3.5-flash-lite,gemini-3.1-flash-lite",
         ("gsk_", "sk-or-", "AIza", "AQ."),
-        chat_provider="gemini",
     )
     try:
         _fl = next((i for i, m in enumerate(models) if "lite" in m.lower()), None)
@@ -8339,7 +8325,6 @@ def _parse_openrouter_models_env() -> list:
         # ارزان‌ترها اول (در حالت «خودکار» اگر جمینی و گروک جواب ندادند همین‌ها مصرف می‌شوند)؛ گران‌ها با انتخاب از منوی /مدل
         "deepseek/deepseek-v4-pro,qwen/qwen3.7-plus,moonshotai/kimi-k3,openai/gpt-5.5,anthropic/claude-sonnet-5,x-ai/grok-4.7,x-ai/grok-4.3",
         ("gsk_", "AIza", "AQ.", "sk-", "sk_"),
-        chat_provider="openrouter",
     )
 
 
@@ -8349,6 +8334,16 @@ def _parse_openrouter_vision_models_env() -> list:
     ms = [m.strip().strip('"').strip("'") for m in _split_env_list(raw)]
     ms = [m for m in ms if m and not m.startswith(("gsk_", "AIza", "AQ.", "sk-", "sk_"))]
     return ms or ["openai/gpt-5.4-mini", "qwen/qwen3-vl-30b-a3b-instruct"]
+
+
+def _parse_zai_models_env() -> list:
+    """مدل‌های Z.AI برای چت (به ترتیب اولویت؛ مدلِ ردشده خودکار بعدی). env: ZAI_MODEL / ZAI_MODEL_FALLBACKS — حروف کوچک."""
+    ms = _parse_model_list(
+        "ZAI_MODEL", "ZAI_MODEL_FALLBACKS",
+        "glm-4.7-flash,glm-4.5-flash",
+        ("gsk_", "AIza", "AQ.", "sk-", "sk_"),
+    )
+    return [m.strip().lower() for m in ms if m and m.strip()]
 
 
 def _parse_cloudflare_models_env() -> list:
@@ -8365,6 +8360,8 @@ GROQ_API_KEYS: list = []
 GEMINI_API_KEYS: list = []
 CLOUDFLARE_API_KEYS: list = []
 CLOUDFLARE_MODELS: list = []
+ZAI_API_KEYS: list = []
+ZAI_MODELS: list = []
 OPENROUTER_API_KEYS: list = []
 OPENROUTER_MODELS: list = []
 OPENROUTER_VISION_MODELS: list = []
@@ -8377,7 +8374,7 @@ GROQ_WEB_MODELS: list = []
 _AI_KEYS_LOCK = threading.RLock()
 _ai_env_sig = "unset"
 _ai_slot_index = 0
-_ai_slot_index_by_provider = {"groq": 0, "gemini": 0, "openrouter": 0, "cloudflare": 0, "elevenlabs": 0}
+_ai_slot_index_by_provider = {"groq": 0, "gemini": 0, "zai": 0, "openrouter": 0, "cloudflare": 0, "elevenlabs": 0}
 
 
 def _ai_env_signature():
@@ -8395,6 +8392,7 @@ def reload_ai_keys(force: bool = False) -> bool:
     global GROQ_WEB_MODELS, _ai_env_sig
     global GEMINI_API_KEYS, GEMINI_MODELS
     global OPENROUTER_API_KEYS, OPENROUTER_MODELS, OPENROUTER_VISION_MODELS
+    global ZAI_API_KEYS, ZAI_MODELS
     global ELEVENLABS_API_KEYS, CLOUDFLARE_API_KEYS, CLOUDFLARE_MODELS
     sig = _ai_env_signature()
     with _AI_KEYS_LOCK:
@@ -8406,6 +8404,8 @@ def reload_ai_keys(force: bool = False) -> bool:
         GROQ_WEB_MODELS = _parse_groq_web_models_env()
         GEMINI_API_KEYS = _parse_gemini_keys_env()
         GEMINI_MODELS = _parse_gemini_models_env()
+        ZAI_API_KEYS = _extract_ai_keys("zai")
+        ZAI_MODELS = _parse_zai_models_env()
         OPENROUTER_API_KEYS = _extract_ai_keys("openrouter")
         OPENROUTER_MODELS = _parse_openrouter_models_env()
         OPENROUTER_VISION_MODELS = _parse_openrouter_vision_models_env()
@@ -8625,7 +8625,7 @@ def _err_cause(e, n: int = 110) -> str:
 
 from concurrent.futures import TimeoutError as _FutTimeout
 BOT_VERSION = "5.0.7"   # ورژن ربات؛ در پیام «ربات روشن شد» (خط دوم) نمایش داده می‌شود
-AI_BUILD = "2026-12-18-r36-agentfix"   # برای اطمینان از اینکه نسخهٔ جدید روی سرور آمده؛ در لاگ [AI] start و [STARTUP] چاپ می‌شود
+AI_BUILD = "2026-12-20-r37-zai"   # برای اطمینان از اینکه نسخهٔ جدید روی سرور آمده؛ در لاگ [AI] start و [STARTUP] چاپ می‌شود
 _AI_CALL_POOL = ThreadPoolExecutor(max_workers=48, thread_name_prefix="ai-call")
 from concurrent.futures import wait as _fut_wait, FIRST_COMPLETED as _FUT_FIRST
 
@@ -8849,6 +8849,10 @@ def _ai_http_post_raw(provider, key, model, messages, max_tokens, temperature, t
             _hdrs["HTTP-Referer"] = os.environ.get("OPENROUTER_REFERER", "https://t.me")
             _hdrs["X-Title"] = os.environ.get("OPENROUTER_TITLE", "Telegram Bot")
         effort = None
+        _zai_think = False
+        if provider == "zai" and (os.environ.get("ZAI_THINKING", "") or "").strip().lower() not in ("enabled", "on", "1", "true"):
+            payload["thinking"] = {"type": "disabled"}       # GLM: بدون Reasoning؛ جواب مستقیم و سریع
+            _zai_think = True
         if provider == "groq" and ("groq", model) not in _AI_NO_THINK_MODELS:
             effort = _groq_reasoning_effort(model, think)
             if effort:
@@ -8872,6 +8876,9 @@ def _ai_http_post_raw(provider, key, model, messages, max_tokens, temperature, t
         if r.status_code == 400 and effort and "reasoning" in (r.text or "").lower():
             _AI_NO_THINK_MODELS.add((provider, model))
             payload.pop("reasoning_effort", None)
+            r = _post(payload)
+        if _zai_think and r.status_code == 400 and "thinking" in (r.text or "").lower():
+            payload.pop("thinking", None)                    # مدلی که این فیلد را نمی‌شناسد: بدونش دوباره
             r = _post(payload)
         if provider == "cloudflare" and r.status_code in (402, 403) and not _body_says_bad_key(r.text):
             # مدلِ خارج از پلن/اکانت (مثلاً مدل‌های فقط-پولی): «مدل در دسترس نیست» حساب شود تا مدل بعدی امتحان شود، نه اینکه کل کلید رها شود
@@ -8977,6 +8984,7 @@ def _ai_keys_of(provider: str) -> list:
     return {
         "groq": GROQ_API_KEYS,
         "gemini": GEMINI_API_KEYS,
+        "zai": ZAI_API_KEYS,
         "openrouter": OPENROUTER_API_KEYS,
         "cloudflare": CLOUDFLARE_API_KEYS,
         "elevenlabs": ELEVENLABS_API_KEYS,
@@ -22380,7 +22388,7 @@ def _news_llm(system: str, user: str, max_tokens: int = 1600, timeout: float = 4
     """یک فراخوانی متنیِ ساده با همان کلیدها/کول‌داون‌های هوش مصنوعی اصلی (Gemini سپس Groq)؛ متن خام یا None."""
     messages = [{"role": "system", "content": system}, {"role": "user", "content": user}]
     deadline = time.time() + timeout
-    for provider in ("gemini", "groq"):
+    for provider in _ai_light_providers():
         keys = _ai_keys_of(provider)
         if not keys:
             continue
@@ -22392,7 +22400,7 @@ def _news_llm(system: str, user: str, max_tokens: int = 1600, timeout: float = 4
                 break
         if not key:
             continue
-        models = list(GEMINI_MODELS) if provider == "gemini" else list(GROQ_MODEL_FALLBACKS or [GROQ_MODEL])
+        models = _ai_loop_models(provider)
         for model in models[:3]:
             remaining = deadline - time.time()
             if remaining < 3:
@@ -24168,7 +24176,7 @@ def _admin_status_report() -> str:
     try:
         now = time.time()
         parts = []
-        for pv in ("gemini", "groq", "openrouter", "cloudflare"):
+        for pv in ("gemini", "groq", "zai", "openrouter", "cloudflare"):
             ks = _ai_keys_of(pv)
             dead = sum(1 for k in ks if _AI_DEAD_KEYS.get(k, 0) > now)
             parts.append(f"{pv}: {len(ks)} کلید" + (f" ({dead} مرده)" if dead else ""))
@@ -25461,7 +25469,7 @@ def _ai_leak_secrets() -> list:
             vals.add(str(_pw))
     except Exception:
         pass
-    for _n in ("GROQ_API_KEYS", "GEMINI_API_KEYS", "OPENROUTER_API_KEYS", "CLOUDFLARE_API_KEYS", "ELEVENLABS_API_KEYS"):
+    for _n in ("GROQ_API_KEYS", "GEMINI_API_KEYS", "ZAI_API_KEYS", "OPENROUTER_API_KEYS", "CLOUDFLARE_API_KEYS", "ELEVENLABS_API_KEYS"):
         try:
             for k in (globals().get(_n) or []):
                 k = str(k).strip()
@@ -25519,9 +25527,32 @@ def _ai_leak_guard(content: str, relaxed: bool = False) -> str:
 _AI_NON_CHAT_PROVIDERS = ("cloudflare",)     # کلید دارند ولی توی چت/بازار/وب شرکت نمی‌کنند (فقط ساخت عکس)
 
 
+def _ai_force_provider() -> str:
+    """AI_FORCE_PROVIDER=zai → همهٔ مسیرهای متنی (گپ، بازار/وب، عامل/انتخاب ابزار، خبر، نیت) فقط با این سرویس. خالی = خاموش."""
+    v = (os.environ.get("AI_FORCE_PROVIDER", "") or "").strip().lower()
+    return v if (v in AI_PROVIDERS and v not in _AI_NON_CHAT_PROVIDERS) else ""
+
+
+def _ai_light_providers() -> tuple:
+    """سرویس‌های فراخوانی‌های سبک/عامل (به ترتیب). حالت اجباری: فقط همان سرویس."""
+    f = _ai_force_provider()
+    return (f,) if f else ("gemini", "groq")
+
+
+def _ai_loop_models(provider: str) -> list:
+    if provider == "gemini":
+        return list(GEMINI_MODELS)
+    if provider == "zai":
+        return list(ZAI_MODELS)
+    return list(GROQ_MODEL_FALLBACKS or [GROQ_MODEL])
+
+
 def _ai_chat_order() -> tuple:
     """ترتیب سرویس‌های مسیر چت. پیش‌فرض: جمینی ← گروک ← اوپن‌روتر (اوپن‌روتر سهمیهٔ رایگان کم دارد؛ آخر می‌ماند).
     برای عوض‌کردن: AI_CHAT_ORDER=openrouter,gemini,groq در .env."""
+    _f = _ai_force_provider()
+    if _f:
+        return (_f,)
     raw = (os.environ.get("AI_CHAT_ORDER", "") or "gemini,groq,openrouter")
     order = []
     for p in _split_env_list(raw.lower()):
@@ -25533,6 +25564,9 @@ def _ai_chat_order() -> tuple:
 def _ai_market_order() -> tuple:
     """ترتیب سرویس‌های مسیر بازار/وب (حالت «خودکار»). پیش‌فرض: گروک (جستجوی وب داخلی) و بعد بقیهٔ سرویس‌های چت.
     اگر AI_MARKET_ORDER در .env باشد دقیقاً همان ترتیب (و فقط همان سرویس‌ها) استفاده می‌شود."""
+    _f = _ai_force_provider()
+    if _f:
+        return (_f,)
     raw = (os.environ.get("AI_MARKET_ORDER", "") or "").strip().lower()
     order = []
     for p in _split_env_list(raw):
@@ -25875,7 +25909,7 @@ def _ai_intent_llm(user_text: str, history: list, reply_ctx: str = ""):
         {"role": "user", "content": user_block},
     ]
     deadline = time.time() + _AI_INTENT_TIMEOUT
-    for provider in ("gemini", "groq"):
+    for provider in _ai_light_providers():
         keys = _ai_keys_of(provider)
         if not keys:
             continue
@@ -25887,7 +25921,7 @@ def _ai_intent_llm(user_text: str, history: list, reply_ctx: str = ""):
                 break
         if not key:
             continue
-        models = list(GEMINI_MODELS) if provider == "gemini" else list(GROQ_MODEL_FALLBACKS or [GROQ_MODEL])
+        models = _ai_loop_models(provider)
         for model in models[:2]:
             remaining = deadline - time.time()
             if remaining < 0.8:
@@ -26148,6 +26182,8 @@ _CHAT_RULES = """
 def _ai_models_for(provider: str, route: str, web: bool) -> list:
     if provider == "gemini":
         return list(GEMINI_MODELS)
+    if provider == "zai":
+        return list(ZAI_MODELS)
     if provider == "openrouter":
         return list(OPENROUTER_MODELS)
     if provider == "cloudflare":
@@ -32388,7 +32424,7 @@ _AI_CTX_TIMEOUT = _env_float("AI_CTX_TIMEOUT_SEC", 40.0)
 # مدلی که واقعاً جواب داد (بعد از فالبک‌ها) در ترد-لوکال ذخیره می‌شود و هندلر ته جوابِ متنی می‌چسباند. به ویس/OCR اضافه نمی‌شود.
 # برای عوض‌کردن اسم نمایشی، همین دیکشنری را ویرایش کن.
 _AI_SHOW_MODEL = os.environ.get("AI_SHOW_MODEL", "1").strip().lower() not in ("0", "false", "off", "no")
-_AI_PROVIDER_LABEL = {"groq": "Groq", "gemini": "Gemini", "openrouter": _OR_NAME_EN, "cloudflare": "Cloudflare"}   # فقط برای لاگ؛ ته جواب اسم مدل می‌آید
+_AI_PROVIDER_LABEL = {"groq": "Groq", "gemini": "Gemini", "zai": "Z.AI", "openrouter": "Pollinations", "cloudflare": "Cloudflare"}   # فقط برای لاگ؛ ته جواب اسم مدل می‌آید
 _AI_MODEL_TL = threading.local()
 # ته جواب فقط «اسم مدل» می‌آید («— DeepSeek V4 Pro»)؛ برچسب‌های قدیمی («— Groq · ...») هم با همین الگو پاک می‌شوند
 _AI_MODEL_TAG_RE = re.compile(r"\n+— [^\n<>]{1,60}\s*$")
@@ -32746,9 +32782,12 @@ def ask_chand_ai(
         else:
             _upref, _pref_model = None, None
     if images:
-        providers = [p for p in providers if p in ("gemini", "openrouter")]     # فقط این دو عکس را می‌فهمند
+        _img_pool = list(providers)
+        if _ai_force_provider() and "gemini" not in _img_pool and _ai_keys_of("gemini"):
+            _img_pool.append("gemini")       # GLM فلش متنی است؛ فقط «عکس» برای جمینی استثناست
+        providers = [p for p in _img_pool if p in ("gemini", "openrouter")]     # فقط این دو عکس را می‌فهمند
     # مسیر «market»/وب معمولاً فقط گروک دارد؛ اگر جمینی کلید دارد ممکن است پایین‌تر (با نتایج DDG/بینگ) اضافه شود
-    _gem_web_possible = bool(_AI_GEMINI_WEB_ON and route == "market" and not images and _ai_keys_of("gemini"))
+    _gem_web_possible = bool(_AI_GEMINI_WEB_ON and route == "market" and not images and _ai_keys_of("gemini") and not _ai_force_provider())
     if not providers and not _gem_web_possible:
         return render_text_or_default("ai_disabled_msg")
 
@@ -33689,6 +33728,9 @@ def _svc_info_lines(p: str) -> list:
     if p == "openrouter":
         return [f"مدل: <code>{', '.join(OPENROUTER_MODELS)}</code>",
                 f"مدل تحلیل عکس: <code>{', '.join(OPENROUTER_VISION_MODELS)}</code>"]
+    if p == "zai":
+        return [f"مدل: <code>{', '.join(ZAI_MODELS)}</code>",
+                f"اجباری: <code>{_ai_force_provider() or 'خاموش'}</code>"]
     if p == "cloudflare":
         return [f"مدل عکس: <code>{', '.join(CLOUDFLARE_MODELS)}</code>", "فقط ساخت عکس (در چت استفاده نمی‌شود)"]
     if p == "elevenlabs":
@@ -37785,7 +37827,7 @@ def _neshan_ai_keywords(text: str) -> list:
         {"role": "user", "content": (text or "")[:600]},
     ]
     deadline = time.time() + _NESHAN_KW_TIMEOUT
-    for provider in ("gemini", "groq"):
+    for provider in _ai_light_providers():
         keys = _ai_keys_of(provider)
         if not keys:
             continue
@@ -37797,7 +37839,7 @@ def _neshan_ai_keywords(text: str) -> list:
                 break
         if not key:
             continue
-        models = list(GEMINI_MODELS) if provider == "gemini" else list(GROQ_MODEL_FALLBACKS or [GROQ_MODEL])
+        models = _ai_loop_models(provider)
         for model in models[:2]:
             remaining = deadline - time.time()
             if remaining < 0.8:
@@ -39482,7 +39524,7 @@ def flow_generate_image(prompt: str, size=None, refs=None, progress=None):
 #   • ذخیره: users.ai_choice (مدل) و users.ai_style (استایل)؛ کش ۵ دقیقه‌ای.
 #   • دکمه‌ها فقط برای همان کسی که پنل را باز کرده کار می‌کنند (آیدی داخل callback_data).
 # ============================================================
-_AI_CHOICE_LABELS = {"gemini": "جمینی", "groq": "گروک", "openrouter": _OR_NAME_FA}   # فقط برای حالت‌های قدیمیِ ذخیره‌شده
+_AI_CHOICE_LABELS = {"gemini": "جمینی", "groq": "گروک", "openrouter": "پولیناشنز"}   # فقط برای حالت‌های قدیمیِ ذخیره‌شده
 _AI_CHOICE_CMDS = ()          # دستور /مدل حذف شد؛ فقط پنل با کلمهٔ «نخود» باز می‌شود
 _AI_MENU_CHAT_PROVIDERS = ("gemini", "groq")
 _AI_CHOICE_CB = "aim:"        # دکمه‌های بخش «مدل‌ها»
@@ -55771,7 +55813,7 @@ def _ai_light_json(system_prompt: str, user_block: str, timeout: float, max_toke
             logger.warning(f"[AGENT-LLM] هیچ مدلی جواب نداد ← {_AI_LIGHT_TL.why}")
         return None
 
-    for provider in ("gemini", "groq"):
+    for provider in _ai_light_providers():
         keys = _ai_keys_of(provider)
         if not keys:
             continue
@@ -55791,7 +55833,7 @@ def _ai_light_json(system_prompt: str, user_block: str, timeout: float, max_toke
             if provider == "gemini":
                 models = _agent_gemini_models() if _agent_gem else list(GEMINI_MODELS)
             else:
-                models = list(GROQ_MODEL_FALLBACKS or [GROQ_MODEL])
+                models = _ai_loop_models(provider)
             _lim = len(models) if _agent_gem else 2
             if light and not quality:
                 # کارِ سبک: فقط اولین مدلی که کول‌داون ندارد؛ اگر کند بود یا همه در کول‌داون بودند ⇒ سرویسِ بعدی (Groq)
