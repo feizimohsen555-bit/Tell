@@ -8897,7 +8897,7 @@ def _err_cause(e, n: int = 110) -> str:
 
 
 from concurrent.futures import TimeoutError as _FutTimeout
-BOT_VERSION = "5.0.7"   # ورژن ربات؛ در پیام «ربات روشن شد» (خط دوم) نمایش داده می‌شود
+BOT_VERSION = "5.0.8"   # ورژن ربات؛ در پیام «ربات روشن شد» (خط دوم) نمایش داده می‌شود
 AI_BUILD = "2026-12-20-r37-zai"   # برای اطمینان از اینکه نسخهٔ جدید روی سرور آمده؛ در لاگ [AI] start و [STARTUP] چاپ می‌شود
 _AI_CALL_POOL = ThreadPoolExecutor(max_workers=48, thread_name_prefix="ai-call")
 from concurrent.futures import wait as _fut_wait, FIRST_COMPLETED as _FUT_FIRST
@@ -46965,7 +46965,7 @@ def _voice_job(msg, target, wait_msg, kind, obj, mode, ckey):
 @bot.message_handler(
     func=lambda m: _voice_cmd_of(m.text or "") is not None,
     content_types=["text"],
-    chat_types=["group", "supergroup"],
+    chat_types=["group", "supergroup", "private"],
 )
 def handle_group_voice_cmd(msg: types.Message):
     """/متن و /خلاصه — روی یک ویس ریپلای کن."""
@@ -47318,6 +47318,8 @@ def _vtrig_job(msg, obj):
             to_bot = _is_reply_to_bot(msg)
         except Exception:
             pass
+        if getattr(getattr(msg, "chat", None), "type", "") == "private":
+            to_bot = True            # پیوی: هر ویس خطاب به ربات است؛ گفتنِ «نخود» اول ویس لازم نیست
 
         full = None
         tmo = _vtrig_timeout(dur)
@@ -47437,6 +47439,56 @@ def handle_group_voice_trigger(msg: types.Message):
         _VTRIG_EXECUTOR.submit(_vtrig_job, msg, obj)
     except Exception as e:
         logger.warning(f"[VTRIG] submit failed: {e}")
+
+
+def _pv_voice_filter(m) -> bool:
+    """ویسِ پیوی (بدون نیاز به «نخود»)؛ وقتی کاربر وسط ورودیِ مرحله‌ای (پنل ادمین / صندوق نامه / پرامپت شخصی) است رد می‌شود."""
+    try:
+        u = getattr(m, "from_user", None)
+        if u is None or getattr(u, "is_bot", False):
+            return False
+        if not (VOICE_TRIGGER_ENABLED and VOICE_AI_ENABLED) or getattr(m, "voice", None) is None:
+            return False
+        if u.id == ADMIN_ID and (get_admin_state() or {}).get("state"):
+            return False
+        if u.id in _MBX_WAIT or u.id in _PP_WAIT:
+            return False
+        return True
+    except Exception:
+        return False
+
+
+@bot.message_handler(func=_pv_voice_filter, content_types=["voice"], chat_types=["private"])
+def handle_pv_voice(msg: types.Message):
+    """ویس در پیوی: کل ویس به متن تبدیل و مثل پیام متنیِ پیوی جواب داده می‌شود (همان گیت ضد اسپم/جوین اجباری/سهمیهٔ روزانه)."""
+    u = msg.from_user
+    try:
+        if is_spam(msg.chat.id) or _gr_msg_locked(msg):
+            return
+    except Exception:
+        pass
+    obj = msg.voice
+    dur = int(getattr(obj, "duration", 0) or 0)
+    size = int(getattr(obj, "file_size", 0) or 0)
+    if (dur and dur > VOICE_MAX_SEC) or (size and size > VOICE_MAX_BYTES):
+        _vx_tip(msg, f"⚠️ این ویس خیلی طولانیه؛ ویس تا {VOICE_MAX_SEC // 60} دقیقه رو می‌تونم پردازش کنم.")
+        return
+    try:
+        if _pv_fj_blocked(u):
+            return
+    except Exception as e:
+        logger.warning(f"[PV-VOICE] fj check failed: {_err_cause(e)}")
+    if is_ai_rate_limited(f"vt:{msg.chat.id}:{u.id}", VOICE_RATE_WINDOW, VOICE_TRIGGER_RATE):
+        return
+    if not _pv_ai_quota_take(u.id):
+        _pv_ai_quota_notice(msg)
+        return
+    msg._pv_gated = True                  # _vtrig_text_msg کپی می‌گیرد؛ handle_group_ai دوباره is_spam/جوین نمی‌زند
+    try:
+        _VTRIG_EXECUTOR.submit(_vtrig_job, msg, obj)
+    except Exception as e:
+        logger.warning(f"[PV-VOICE] submit failed: {e}")
+        _pv_ai_quota_refund(u.id)
 
 
 
@@ -50973,6 +51025,55 @@ def _pv_ai_quota_notice(msg) -> None:
         pass
 
 
+def _pv_with_wake_word(txt: str) -> str:
+    """متنِ پیوی را برای مسیر گروه آماده می‌کند: اگر خودش با «نخود …»/منشن شروع شده، همان را برمی‌گرداند
+    (قبلاً همیشه «نخود » جلوش می‌چسبید ⇒ «نخود نخود آهنگ X رو بفرست»: اسلشِ «نخود /درخواست» و شناساییِ آهنگ/بیت خراب می‌شد)."""
+    t = (txt or "").strip()
+    try:
+        if _group_ai_question(t):               # «نخود …» + سؤال (یا منشن): پیشوند نمی‌خواهد. «نخود» تنها مثل قبل سؤال حساب می‌شود
+            return t
+    except Exception:
+        pass
+    return "نخود " + t
+
+
+# میان‌بُرهای گروه که قبل از handle_group_ai ثبت شده‌اند (بدون مدل زبانی) و در پیوی هم باید کار کنند.
+# چون پیوی مستقیم handle_group_ai را صدا می‌زند، تلگرام این هندلرها را (به‌خاطر chat_types=group) هیچ‌وقت برای پیوی اجرا نمی‌کرد.
+_PV_SHORTCUT_HANDLERS = ("handle_pinterest_simple", "handle_pinterest_more", "handle_group_translate")      # «نخود …» لازم دارند
+# بدون نیاز به صدا زدن ربات‌اند (جواب تایپیِ «ویس/متن»، «ماشین X»، دستورِ اخبار) ⇒ با متنِ خامِ کاربر سنجیده می‌شوند، نه «نخود …»
+_PV_SHORTCUT_RAW_HANDLERS = ("handle_group_translate_answer", "handle_group_car_trigger", "handle_news_command")
+
+
+def _pv_try_group_shortcuts(orig_msg, m2) -> bool:
+    """True = یکی از میان‌بُرهای گروه (ترجمه، پینترست، خودرو، اخبار) پیام را گرفت و اجرا شد."""
+    if getattr(m2, "content_type", "text") != "text":
+        return False
+    for h in list(getattr(bot, "message_handlers", None) or []):
+        fn = h.get("function")
+        name = getattr(fn, "__name__", "")
+        if name == "handle_group_ai":
+            break                                   # بعد از این، هندلر عمومیِ هوش مصنوعی است
+        if name in _PV_SHORTCUT_HANDLERS:
+            target = m2
+        elif name in _PV_SHORTCUT_RAW_HANDLERS:
+            target = orig_msg
+        else:
+            continue
+        flt = h.get("filters") or {}
+        cts = flt.get("content_types")
+        if cts and "text" not in cts:
+            continue
+        f = flt.get("func")
+        try:
+            if f is not None and not f(target):
+                continue
+        except Exception:
+            continue
+        fn(target)
+        return True
+    return False
+
+
 def _pv_ai_process(msg, limited: bool = True, quota_taken: bool = False, gated: bool = False):
     """همان خط‌لولهٔ هوش مصنوعی گروه: متن (یا کپشنِ عکس/فایل) با پیشوند «نخود » به handle_group_ai داده می‌شود
     (همان روش /read و ویس). محدودیت روزانه فقط وقتی limited=True بررسی/خرج می‌شود
@@ -50988,15 +51089,21 @@ def _pv_ai_process(msg, limited: bool = True, quota_taken: bool = False, gated: 
             if cap:
                 m2 = _copy.copy(msg)
                 m2.caption_entities = None      # کپشن عوض می‌شود؛ offsetهای قدیمی معتبر نیستند
-                m2.caption = "نخود " + cap
+                m2.caption = _pv_with_wake_word(cap)
             else:
                 m2 = msg                        # بدون کپشن: همان پیامِ عکس (handle_group_ai پرامپتِ پیش‌فرضِ تحلیل عکس را می‌گذارد)
         else:
             m2 = _copy.copy(msg)
             m2.entities = None                 # متن عوض می‌شود؛ offsetهای قدیمی معتبر نیستند
-            m2.text = "نخود " + (msg.text or "").strip()
+            m2.text = _pv_with_wake_word(msg.text or "")
         if gated:
             m2._pv_gated = True
+        try:
+            if _pv_try_group_shortcuts(msg, m2):
+                return
+        except Exception as _sce:
+            logger.warning(f"[PV-AI] shortcut failed: {_err_cause(_sce)}")
+            raise
         handle_group_ai(m2)
     except Exception as e:
         logger.error(f"[PV-AI] پردازش ناموفق: {_err_cause(e)}")
