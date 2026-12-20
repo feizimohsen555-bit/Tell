@@ -5995,11 +5995,20 @@ def _fam_is_listing_url(url: str) -> bool:
 
 
 def _fam_direct_mp3(url: str, out_dir: str, referer: str, max_bytes: int, deadline: float = 0.0,
-                    min_bytes: int = 0):
+                    min_bytes: int = 0, cancel=None):
     """دانلودِ مستقیمِ لینک .mp3 با Referer و User-Agent. فقط HTTP 200 + بالای ۳۰۰KB + غیر HTML (با '<' شروع نشود)
     ← (مسیر، حجم) وگرنه None. هیچ فیلتر اسم/تگی اینجا اعمال نمی‌شود.
-    min_bytes: کفِ حجمِ دلخواه (۰ = _FAM_DIRECT_MIN_BYTES). مسیرِ «مرورگر» با کفِ پایین‌تر کار می‌کند."""
+    min_bytes: کفِ حجمِ دلخواه (۰ = _FAM_DIRECT_MIN_BYTES). مسیرِ «مرورگر» با کفِ پایین‌تر کار می‌کند.
+    cancel: threading.Event یا callable — اگر ست شد (مثلاً یک منبعِ دیگر برنده شد) دانلود همان لحظه رها می‌شود."""
     import requests as _rq
+
+    def _stopped():
+        try:
+            return bool(cancel() if callable(cancel) else (cancel is not None and cancel.is_set()))
+        except Exception:
+            return False
+    if _stopped():
+        return None
     if not os.path.isdir(out_dir):
         os.makedirs(out_dir, exist_ok=True)
     # هدرِ Referer باید ASCII باشد (آدرسِ صفحه‌های فارسی مثل «…/دانلود-آهنگ-…/» کُدِگذاری می‌شود)
@@ -6048,7 +6057,7 @@ def _fam_direct_mp3(url: str, out_dir: str, referer: str, max_bytes: int, deadli
                             os.remove(path)
                             return None
                     size += len(chunk)
-                    if size > max_bytes or (deadline and time.monotonic() > deadline):
+                    if size > max_bytes or (deadline and time.monotonic() > deadline) or _stopped():
                         fh.close()
                         os.remove(path)
                         return None
@@ -6197,13 +6206,197 @@ def _fam_same_track(keys: list) -> bool:
     return bool(set(re.findall(r"\d{3,}", qa)) & set(re.findall(r"\d{3,}", qb)))
 
 
-def _fam_mp3_gate(mp3_url, titles, want_remix, page_sc, html_keys):
+# ============================================================
+# اعتبارسنجیِ سخت‌گیرانهٔ «خواننده» برای نامزدهای MP3 (جلوی کاور/بازخوانیِ خوانندهٔ دیگر):
+#   • نامِ فایل/URL که الگوی «خواننده - آهنگ» دارد باید خوانندهٔ خواسته‌شده را نشان دهد.
+#     نتیجه: "ok" (خواننده در نامِ فایل هست) | "other" (خوانندهٔ دیگری نوشته شده ⇒ رد) |
+#            "unknown" (هیچ نشانی از خواننده نیست ⇒ فقط fallback، نه برندهٔ فوری)
+#   • کلمه‌های کاور/بازخوانی/اجرای زنده/بی‌کلام/… مگر کاربر خودش خواسته باشد ⇒ رد
+# ============================================================
+def _fs_rx(p):
+    return re.compile(_fam_norm_txt(p, False), re.I)
+
+
+_FS_COVER_HARD_RE = _fs_rx(
+    r"بازخوانی|کاور|(?<![a-z])cover(?![a-z])|اجرای\s*زنده|(?<![a-z])live(?![a-z])"
+    r"|ریمیکس|(?<![a-z])remix(?![a-z])|بی\s*کلام|بیکلام|کارائوکه|(?<![a-z])karaoke(?![a-z])"
+    r"|(?<![a-z])instrumental(?![a-z])")
+# «با صدای X» / «توسط X» برای خوانندهٔ اصلی هم نوشته می‌شود ⇒ فقط وقتی نشانهٔ کاور است که نامِ خوانندهٔ خواسته‌شده کنارش نباشد
+_FS_COVER_SOFT_RE = _fs_rx(r"با\s*صدای|توسط")
+_FS_COVER_WINDOW = 4      # تعدادِ کلمه‌های بعد از «با صدای/توسط» که برای نامِ خواننده بررسی می‌شود
+_FS_OWNER_GENERIC = frozenset(_fam__GENERIC) | frozenset((
+    "www", "http", "https", "com", "ir", "net", "org", "dl", "mp3", "m4a", "kbps", "new", "version", "original",
+    "full", "hq", "lyrics", "audio", "official", "single", "feat", "ft", "featuring", "remastered", "remaster",
+    "متن", "بدون", "رسمی", "اصلی"))
+
+
+# نامِ سایت‌های رایج (بدونِ music/mp3 در اسمشان) صاحبِ فایل حساب نمی‌شود: «radiojavan - Soghati»
+_FS_OWNER_SITES = frozenset((
+    "radiojavan", "bia2", "ganja2", "tarafdari", "tinytunes", "aparat", "آپارات", "رادیوجوان"))
+# نام‌های کوچکِ بسیار رایج: برای این‌ها «توکنِ متمایز» حساب نمی‌شود (فقط نام‌های متمایز مثل Shadmehr/Chavoshi/Shajarian)
+_FS_COMMON_NAMES = frozenset((
+    "ali", "reza", "amir", "hadi", "sara", "mehr", "nima", "mohammad", "mohamad", "muhammad", "mohammed",
+    "hossein", "hosein", "hassan", "hasan", "ahmad", "ahmed", "mehdi", "majid", "saeed", "mohsen", "hamid",
+    "javad", "abbas", "masoud", "mostafa", "mahmoud", "sarah", "maryam", "zahra", "leila",
+    "علی", "رضا", "امیر", "هادی", "سارا", "مهر", "نیما", "محمد", "حسین", "حسن", "احمد", "مهدی", "مجید",
+    "سعید", "محسن", "حمید", "جواد", "عباس", "مسعود", "مصطفی", "محمود", "مریم", "زهرا", "لیلا"))
+
+
+def _fs_want_variant(*texts) -> bool:
+    """کاربر خودش کاور/ریمیکس/لایو/بی‌کلام خواسته؟"""
+    return bool(_FS_COVER_HARD_RE.search(_fam_norm_txt(" ".join(str(t or "") for t in texts), False)))
+
+
+def _fs_stem(u) -> str:
+    """URL/نامِ فایل ⇒ «Artist - Title» بدونِ پسوند، کیفیت (320/128) و %20/_."""
+    s = _fam_unq(str(u or ""))
+    s = re.split(r"[?#]", s, maxsplit=1)[0].rstrip("/").rsplit("/", 1)[-1]
+    s = re.sub(r"\.(?:mp3|m4a|aac|opus|ogg|flac|wav)$", "", s, flags=re.I)
+    s = re.sub(r"[_+]+", " ", s)
+    s = re.sub(r"(?<!\d)(?:64|96|128|192|256|320)(?:\s*k(?:b|bps)?)?(?!\d)", " ", s, flags=re.I)
+    return s.strip()
+
+
+def _fs_same_name(a: str, b: str) -> bool:
+    """دو نام یکی‌اند؟ (فازی روی شکلِ لاتینِ تقریبی؛ بینِ دو خطِ فارسی↔لاتین آستانهٔ نرم‌تر)"""
+    return _fam_name_match(a, [b]) >= (0.8 if _fam_same_script(a, b) else 0.62)
+
+
+def _fs_has_artist(toks, want) -> bool:
+    """توکن‌های نامِ فایل/تگ، یکی از نام‌های خوانندهٔ خواسته‌شده را دارند؟ (بدونِ فاصله/آندرلاین هم: soghati_hayedeh)
+
+    • زیررشتهٔ خام (a_flat in flat) فقط برای نام‌های بلند (≥ ۶ حرف)؛ «Mehr» داخلِ «Mehran» و «Sara» داخلِ «Sarab» نیست.
+    • نام‌های کوتاه (< ۶ حرف) فقط با تطابقِ توکنی/فازیِ سخت‌گیر (≥ 0.9 در هم‌خط) قبول می‌شوند."""
+    if not toks:
+        return False
+    flat = "".join(toks)
+    for a in want or []:
+        at = _fam_tokens(a)
+        if not at:
+            continue
+        a_flat = "".join(at)
+        if len(a_flat) >= 6 and a_flat in flat:
+            return True
+        short = len(a_flat) < 6
+        for k in {len(at), len(at) + 1}:
+            for i in range(0, len(toks) - k + 1):
+                cand = " ".join(toks[i:i + k])
+                if short and _fam_same_script(cand, a):
+                    if _fam_name_match(cand, [a]) >= 0.9:
+                        return True
+                elif _fs_same_name(cand, a):
+                    return True
+    return False
+
+
+def _fs_side_has_distinct_artist(side: str, want) -> bool:
+    """نامِ خوانندهٔ ۲کلمه‌ای+ (Shadmehr Aghili): یکی از توکن‌های متمایزش (≥ ۴ حرف، نه نامِ رایج مثل Mohammad/Reza)
+    در یک سمتِ «X - Title» هست؟ (فقط برای رد نکردنِ «Shadmehr - Taghdir»؛ برای نام‌های کوتاه/تکراری سخت‌گیر می‌ماند)"""
+    dts = []
+    for a in want or []:
+        at = _fam_tokens(a)
+        if len(at) < 2:
+            continue
+        for w in at:
+            if len(w) >= 4 and w not in _FS_COMMON_NAMES and w not in _fam__GENERIC and w not in dts:
+                dts.append(w)
+    if not dts:
+        return False
+    for w in _fam_tokens(side):
+        if len(w) < 4 or w in _FS_COMMON_NAMES:
+            continue
+        for d in dts:
+            if w == d or (len(d) >= 6 and _fs_same_name(w, d)):
+                return True
+    return False
+
+
+def _fs_owner_tokens(side: str) -> list:
+    # نامِ سایت («upmusics»، «rozmusic»، «موزیک‌دل») صاحبِ فایل حساب نمی‌شود
+    # اعدادِ خالص (01، 02، 1403) و نامِ سایت‌های رایج هم صاحبِ فایل نیستند
+    return [w for w in _fam_tokens(side)
+            if w not in _FS_OWNER_GENERIC and w not in _FS_OWNER_SITES and not w.isdigit()
+            and not re.search(r"music|mp3|موزیک", w)]
+
+
+def _fs_tok_is_title(w: str, ttoks: list) -> bool:
+    for t in ttoks:
+        if w == t:
+            return True
+        if len(w) >= 4 and len(t) >= 4 and (w.startswith(t) or t.startswith(w)):
+            return True
+        if _fam_name_match(w, [t]) >= 0.75:
+            return True
+    return False
+
+
+def _fs_artist_verdict(text, artists, titles=()) -> str:
+    """URL/نامِ فایل ← "ok" | "other" | "unknown" (توضیح بالا)."""
+    want = [a for a in (artists or []) if _fam_tokens(a)]
+    if not want:
+        return "unknown"
+    stem = _fs_stem(text)
+    if _fs_has_artist(_fam_tokens(stem), want):
+        return "ok"
+    # فقط خط‌تیرهٔ «دارای فاصله» جداکنندهٔ «خواننده - آهنگ» است؛ خط‌تیرهٔ چسبیده در اسلاگ (Gole-Yakh / Ey-Eshgh) نه
+    parts = re.split(r"\s+[-–—]\s+", stem, maxsplit=1)
+    if len(parts) == 2:
+        # «A - B»: هر طرفی که اسمِ آهنگ نیست «صاحبِ فایل» است؛ اگر صاحب نام‌دار است و خوانندهٔ ما نیست ⇒ خوانندهٔ دیگر
+        owners = [x for x in parts if _fs_owner_tokens(x) and not _fam_name_matches(x, list(titles or []))]
+        if owners and any(_fs_side_has_distinct_artist(x, want) for x in owners):
+            return "unknown"       # «Shadmehr - Taghdir»: توکنِ متمایزِ خواننده هست ⇒ رد نمی‌شود (فقط fallback، نه برندهٔ فوری)
+        return "other" if owners else "unknown"
+    ttoks = [t for x in (titles or []) for t in _fam_tokens(x)]
+    left = [w for w in _fs_owner_tokens(stem) if not _fs_tok_is_title(w, ttoks)]
+    return "other" if len(left) >= 2 else "unknown"      # «Mehran Modiri Soghati» (بدونِ خط‌تیره)
+
+
+def _fs_cover_hit(text, artists=None) -> str:
+    """نشانهٔ کاور/بازخوانی/اجرای غیراصلی در عنوانِ پست/اسلاگ/نامِ فایل؛ وگرنه ''."""
+    t = _fam_norm_txt(text)
+    m = _FS_COVER_HARD_RE.search(t)
+    if m:
+        return m.group(0)
+    # «با صدای X» / «توسط X»: فقط چند کلمهٔ بعد از عبارت بررسی می‌شود (نه کلِ متن)؛
+    # «سوغاتی هایده با صدای مهران مدیری» ⇒ کاور، ولی «سوغاتی با صدای هایده» ⇒ خودِ خواننده
+    want = [a for a in (artists or []) if _fam_tokens(a)]
+    for m in _FS_COVER_SOFT_RE.finditer(t):
+        if not _fs_has_artist(_fam_tokens(t[m.end():])[:_FS_COVER_WINDOW], want):
+            return m.group(0)
+    return ""
+
+
+def _fs_tag_artist_verdict(path: str, artists) -> str:
+    """خوانندهٔ تگِ ID3 ← "ok" | "other" | "unknown" (تگِ خالی یا تبلیغِ سایت ⇒ unknown)."""
+    want = [a for a in (artists or []) if _fam_tokens(a)]
+    if not want:
+        return "unknown"
+    try:
+        _t, a_tag = _fam_id3_tags(path)
+    except Exception:
+        return "unknown"
+    a_c = _fam_clean_tag(a_tag or "")
+    if not a_c or re.search(r"www\.|https?:|\.(?:com|ir|net|org|info)\b", a_c, re.I):
+        return "unknown"
+    toks = _fam_tokens(a_c)
+    if not toks:
+        return "unknown"
+    return "ok" if _fs_has_artist(toks, want) else "other"
+
+
+def _fam_mp3_gate(mp3_url, titles, want_remix, page_sc, html_keys, artists=None):
     """→ (ok, علت). نامِ فایل باید با عنوان بخواند؛ تنها استثنا: صفحهٔ page_sc ≥ 0.8 با حداکثر ۲ لینکِ هم‌شناسه."""
     fname = _fam_fname_of(mp3_url)
     if not fname:
         return False, "no_fname"
     if (not want_remix) and any(t in _fam_norm_txt(fname, False) for t in _FAM_REMIX_NORM):
         return False, "remix_file"
+    if artists:
+        # خوانندهٔ دیگر (یا کاور/بازخوانی) در نامِ فایل ⇒ حتی اگر اسمِ آهنگ بخواند رد
+        if (not want_remix) and _fs_cover_hit(fname, artists):
+            return False, "cover_file"
+        if _fs_artist_verdict(mp3_url, artists, titles) == "other":
+            return False, "artist_other"
     if _fam_name_matches(fname, titles):
         return True, "name"
     if (page_sc >= 0.8 and html_keys is not None and len(html_keys) <= 2
@@ -6216,7 +6409,7 @@ def _fam_mp3_gate(mp3_url, titles, want_remix, page_sc, html_keys):
 def _fam_find_and_download(title: str, artist: str = "", out_dir: str = "", max_bytes: int = 50 * 1024 * 1024,
                            deadline: float = 0.0, sites: list = None, allow_variant: bool = False,
                            extra_queries: list = None, min_score: float = 0.55,
-                           extra_titles: list = None, extra_artists: list = None):
+                           extra_titles: list = None, extra_artists: list = None, cancel=None):
     """پیدا کردن و دانلود آهنگ ← dict(path, title, artist, source, page_url, quality) یا None.
 
     title/artist : اسم آهنگ/خواننده (فارسی یا لاتین)
@@ -6224,6 +6417,7 @@ def _fam_find_and_download(title: str, artist: str = "", out_dir: str = "", max_
     max_bytes    : سقف حجم دانلود
     deadline     : time.monotonic() deadline
     allow_variant: اگر True، ریمیکس/لایو/کاور هم قبول می‌شود
+    cancel       : threading.Event — وقتی منبعِ دیگری برنده شد ست می‌شود ⇒ جستجو/دانلودِ بعدی شروع نمی‌شود
     """
     from concurrent.futures import ThreadPoolExecutor
     if not title and not extra_titles:
@@ -6263,6 +6457,8 @@ def _fam_find_and_download(title: str, artist: str = "", out_dir: str = "", max_
     _fam_log(f"مرحلهٔ جستجو: {time.monotonic() - _t0:.1f}s، {len(all_cands)} کاندیدا")
     _tried_pages = set()
     for _wave in (1, 2):
+        if cancel is not None and cancel.is_set():
+            return None
         if _wave == 2:
             # ── موج دوم: جستجوی موتور با قید site: (musicdel / roz-music / upmusics / …)
             #    فقط وقتی موج اول (جستجوهای عمومی) هیچ فایل معتبری دانلود نکرد
@@ -6337,7 +6533,7 @@ def _fam_find_and_download(title: str, artist: str = "", out_dir: str = "", max_
         # ── مرحلهٔ 4: انتخاب لینکِ صوتیِ درست (با نسبت‌دادن به پستِ خودش)
         accepted = []
         for c in picked:
-            if time.monotonic() > deadline - 12:
+            if time.monotonic() > deadline - 12 or (cancel is not None and cancel.is_set()):
                 break
             st, html = pages.get(c["page_url"], (0, ""))
             _h = re.sub(r"^https?://([^/]+).*$", r"\1", str(c["page_url"]))
@@ -6380,7 +6576,7 @@ def _fam_find_and_download(title: str, artist: str = "", out_dir: str = "", max_
                           if (st == 200 and html) else None)
             _kept, _why_last = [], ""
             for m in medias:
-                _ok, _why = _fam_mp3_gate(m.get("url"), titles, _want_remix, page_sc, _html_keys)
+                _ok, _why = _fam_mp3_gate(m.get("url"), titles, _want_remix, page_sc, _html_keys, artists)
                 if _ok:
                     _kept.append(m)
                 else:
@@ -6455,14 +6651,14 @@ def _fam_find_and_download(title: str, artist: str = "", out_dir: str = "", max_
         _fam_log(f"مرحلهٔ انتخاب فایل: {time.monotonic() - _t2:.1f}s")
         # ── مرحلهٔ 5: دانلود (و راستی‌آزمایی با تگ‌های ID3) — چند فایل امتحان می‌شود
         for cand in accepted[:8]:
-            if time.monotonic() > deadline - 6:
+            if time.monotonic() > deadline - 6 or (cancel is not None and cancel.is_set()):
                 break
             media = cand["media"]
             if not os.path.isdir(out_dir):
                 os.makedirs(out_dir, exist_ok=True)
             _fam_log(f"دانلود: {media[:120]}")
             if cand.get("direct"):
-                got = _fam_direct_mp3(media, out_dir, cand["page_url"], max_bytes, deadline)
+                got = _fam_direct_mp3(media, out_dir, cand["page_url"], max_bytes, deadline, cancel=cancel)
             else:
                 got = _fam_download(media, out_dir, max_bytes, referer=cand["page_url"], deadline=deadline)
             if not got:
@@ -6527,9 +6723,15 @@ def _fam_find_and_download(title: str, artist: str = "", out_dir: str = "", max_
                 a = artist or a
             _fam_log(f"✔ {cand['label']}: {a!r} / {t!r} — {size // 1024}KB (امتیاز {cand['score']:.2f}) "
                      f"url={media} page={cand['page_url']}")
+            # خواننده نه در نامِ فایل («Soghati.mp3» ⇒ unknown) و نه در تگِ ID3 تأیید شده ⇒ "weak":
+            # فقط fallback است و مثل DIRECT-SITE/WEB برندهٔ فوری نمی‌شود (جلوی _cancel.set() زودهنگام)
+            _conf = "confirmed"
+            if artists and _fs_artist_verdict(media, artists, titles) != "ok" \
+                    and _fs_tag_artist_verdict(path, artists) != "ok":
+                _conf = "weak"
             return {"path": path, "title": t, "artist": a, "source": cand["label"], "site": cand["site"],
                     "page_url": cand["page_url"], "quality": _fam_quality(media), "size": size,
-                    "score": cand["score"], "url": media}
+                    "score": cand["score"], "url": media, "conf": _conf}
     _fam_summary()
     _fam_dbg()
     return None
@@ -11775,62 +11977,62 @@ TEXT_SETTING_META = {
     "wait_pin": {
         "label": "پیام انتظار — جستجوی عکس در پینترست",
         "vars": "بدون متغیر — خالی = متن پیش‌فرض", "empty": "default",
-        "default": "دارم تو پینترست سرچ می‌کنم…",
+        "default": "دارم تو پینترست دنبال عکسِ مناسب می‌گردم و بهترین نتیجه رو انتخاب می‌کنم…",
     },
     "wait_pin_more": {
         "label": "پیام انتظار — پیدا کردن یکی دیگه در پینترست",
         "vars": "بدون متغیر — خالی = متن پیش‌فرض", "empty": "default",
-        "default": "دارم یکی دیگه تو پینترست پیدا می‌کنم…",
+        "default": "دارم یه عکس دیگه، متفاوت از قبلی، تو پینترست پیدا می‌کنم…",
     },
     "wait_pin_bw": {
         "label": "پیام انتظار — سیاه‌وسفید کردن عکس",
         "vars": "بدون متغیر — خالی = متن پیش‌فرض", "empty": "default",
-        "default": "دارم عکس رو سیاه‌وسفید می‌کنم…",
+        "default": "دارم عکس رو پردازش و سیاه‌وسفید می‌کنم…",
     },
     "wait_pin_link": {
         "label": "پیام انتظار — دانلود از لینک پینترست",
         "vars": "بدون متغیر — خالی = متن پیش‌فرض", "empty": "default",
-        "default": "دارم از پینترست دانلودش می‌کنم…",
+        "default": "دارم لینک پینترست رو باز می‌کنم و فایلش رو دانلود می‌کنم…",
     },
     "wait_web": {
         "label": "پیام انتظار — جستجوی وب",
         "vars": "بدون متغیر — خالی = متن پیش‌فرض", "empty": "default",
-        "default": "دارم سرچ می‌کنم…",
+        "default": "دارم تو وب سرچ می‌کنم و نتیجه‌ها رو بررسی می‌کنم…",
     },
     "wait_look": {
         "label": "پیام انتظار — نگاه کردن به عکس",
         "vars": "بدون متغیر — خالی = متن پیش‌فرض", "empty": "default",
-        "default": "دارم عکس رو نگاه می‌کنم…",
+        "default": "دارم عکس رو با دقت بررسی می‌کنم تا بفهمم چی توشه…",
     },
     "wait_ocr": {
         "label": "پیام انتظار — خواندن متن عکس (OCR)",
         "vars": "بدون متغیر — خالی = متن پیش‌فرض", "empty": "default",
-        "default": "دارم متن عکس رو می‌خونم…",
+        "default": "دارم متنِ داخل عکس رو تشخیص می‌دم و بیرون می‌کشم…",
     },
     "wait_market": {
         "label": "پیام انتظار — بررسی قیمت‌ها",
         "vars": "بدون متغیر — خالی = متن پیش‌فرض", "empty": "default",
-        "default": "دارم قیمت رو چک می‌کنم…",
+        "default": "دارم آخرین قیمت‌ها رو از منبع‌های بازار می‌گیرم…",
     },
     "wait_weather": {
         "label": "پیام انتظار — بررسی آب‌وهوا",
         "vars": "بدون متغیر — خالی = متن پیش‌فرض", "empty": "default",
-        "default": "دارم آب‌وهوا رو چک می‌کنم…",
+        "default": "دارم وضعیت فعلی و پیش‌بینی آب‌وهوا رو می‌گیرم…",
     },
     "wait_code": {
         "label": "پیام انتظار — نوشتن کد",
         "vars": "بدون متغیر — خالی = متن پیش‌فرض", "empty": "default",
-        "default": "دارم کدش رو می‌نویسم…",
+        "default": "دارم کدِ درخواستی رو می‌نویسم…",
     },
     "wait_translate": {
         "label": "پیام انتظار — ترجمه",
         "vars": "بدون متغیر — خالی = متن پیش‌فرض", "empty": "default",
-        "default": "دارم ترجمه می‌کنم…",
+        "default": "دارم متن رو به زبان مقصد ترجمه می‌کنم…",
     },
     "wait_link": {
         "label": "پیام انتظار — خواندن لینک",
         "vars": "بدون متغیر — خالی = متن پیش‌فرض", "empty": "default",
-        "default": "دارم لینک رو می‌خونم…",
+        "default": "دارم لینک رو باز می‌کنم و محتوای صفحه رو می‌خونم…",
     },
     # ---- عکس پینترست (کپشن، دکمه‌ها و پیام‌ها) ----
     "pin_caption": {
@@ -12018,15 +12220,15 @@ TEXT_SETTING_META = {
     },
     "wait_pdf_summary": {
         "label": "پیام انتظار — خواندن و خلاصهٔ PDF", "vars": "بدون متغیر — خالی = پیش‌فرض", "empty": "default",
-        "default": "دارم PDF رو می‌خونم و خلاصه‌ش می‌کنم…",
+        "default": "دارم متنِ PDF رو بیرون می‌کشم و خلاصه‌ش می‌کنم…",
     },
     "wait_voice_to_text": {
         "label": "پیام انتظار — تبدیل ویس به متن (/متن)", "vars": "بدون متغیر — خالی = پیش‌فرض", "empty": "default",
-        "default": "دارم ویس رو به متن تبدیل می‌کنم…",
+        "default": "دارم ویس رو گوش می‌دم و به متن تبدیل می‌کنم…",
     },
     "wait_voice_summary": {
         "label": "پیام انتظار — خلاصهٔ ویس (/خلاصه)", "vars": "بدون متغیر — خالی = پیش‌فرض", "empty": "default",
-        "default": "دارم ویس رو گوش می‌دم و خلاصه‌ش می‌کنم…",
+        "default": "دارم ویس رو کامل گوش می‌دم و خلاصه‌ش می‌کنم…",
     },
     "vx_long_translation_cap": {
         "label": "ویس/ترجمه — کپشنِ فایل وقتی ترجمه طولانی است", "vars": "بدون متغیر — خالی = پیش‌فرض", "empty": "default",
@@ -12055,11 +12257,11 @@ TEXT_SETTING_META = {
     },
     "wait_agent_voice": {
         "label": "پیام انتظار — گوش دادن به ویس (عامل هوشمند)", "vars": "بدون متغیر — خالی = پیش‌فرض", "empty": "default",
-        "default": "دارم ویس رو گوش می‌دم…",
+        "default": "دارم ویس رو گوش می‌دم تا بفهمم چی گفته…",
     },
     "wait_agent_video_audio": {
         "label": "پیام انتظار — گوش دادن به صدای ویدیو", "vars": "بدون متغیر — خالی = پیش‌فرض", "empty": "default",
-        "default": "دارم به صدای ویدیو گوش می‌دم…",
+        "default": "دارم به صدای ویدیو گوش می‌دم تا بفهمم چی گفته…",
     },
     "wait_music_choose": {
         "label": "پیام انتظار — انتخاب آهنگ", "vars": "بدون متغیر — خالی = پیش‌فرض", "empty": "default",
@@ -12067,15 +12269,15 @@ TEXT_SETTING_META = {
     },
     "wait_music_send": {
         "label": "پیام انتظار — فرستادن آهنگ (1)", "vars": "بدون متغیر — خالی = پیش‌فرض", "empty": "default",
-        "default": "دارم آهنگش رو پیدا می‌کنم…",
+        "default": "دارم نسخهٔ درستِ آهنگ رو تو سایت‌ها و وب پیدا می‌کنم…",
     },
     "wait_music_find_full": {
         "label": "پیام انتظار — پیدا کردن نسخهٔ کامل آهنگ", "vars": "بدون متغیر — خالی = پیش‌فرض", "empty": "default",
-        "default": "دارم نسخهٔ کامل آهنگ رو پیدا می‌کنم…",
+        "default": "دارم نسخهٔ کامل آهنگ رو پیدا می‌کنم و خواننده و مدتش رو با نسخهٔ اصلی تطبیق می‌دم…",
     },
     "wait_music_send_song": {
         "label": "پیام انتظار — فرستادن آهنگ (2)", "vars": "بدون متغیر — خالی = پیش‌فرض", "empty": "default",
-        "default": "دارم آهنگ رو می‌فرستم…",
+        "default": "دارم فایل آهنگ رو آماده می‌کنم و برات می‌فرستم…",
     },
     "wait_file_edit": {
         "label": "پیام انتظار — بررسی و اصلاح فایل", "vars": "بدون متغیر — خالی = پیش‌فرض", "empty": "default",
@@ -12083,15 +12285,15 @@ TEXT_SETTING_META = {
     },
     "wait_ppt_to_pdf": {
         "label": "پیام انتظار — تبدیل پاورپوینت به PDF", "vars": "بدون متغیر — خالی = پیش‌فرض", "empty": "default",
-        "default": "دارم پاورپوینت رو به PDF تبدیل می‌کنم…",
+        "default": "دارم پاورپوینت رو باز می‌کنم و اسلایدها رو به PDF تبدیل می‌کنم…",
     },
     "wait_file_write": {
         "label": "پیام انتظار — نوشتن فایل", "vars": "بدون متغیر — خالی = پیش‌فرض", "empty": "default",
-        "default": "دارم فایل رو می‌نویسم…",
+        "default": "دارم محتوای فایل رو می‌نویسم و فایل خروجی رو می‌سازم…",
     },
     "wait_sticker_pack": {
         "label": "پیام انتظار — ساخت پک استیکر", "vars": "بدون متغیر — خالی = پیش‌فرض", "empty": "default",
-        "default": "◐ دارم پک استیکر رو می‌سازم…",
+        "default": "◐ دارم تصویرها رو آماده می‌کنم و پک استیکر رو می‌سازم…",
     },
     # ---- خوشامد / احراز هویت عضو جدید (گروه) ----
     "welcome_default_text": {
@@ -12140,7 +12342,7 @@ TEXT_SETTING_META = {
     # ---- دانلود از اینستاگرام ----
     "wait_instagram": {
         "label": "پیام انتظار — دانلود از اینستاگرام", "vars": "بدون متغیر — خالی = پیش‌فرض", "empty": "default",
-        "default": "دارم از اینستاگرام دانلودش می‌کنم…",
+        "default": "دارم لینک اینستاگرام رو باز می‌کنم و مدیاش رو دانلود می‌کنم…",
     },
     "ig_album_caption_suffix": {
         "label": "اینستاگرام — پسوند کپشن آلبوم (چندفایلی)",
@@ -25096,35 +25298,35 @@ _TRACE_RAW_EDIT = bot.edit_message_text
 _TRACE_RAW_DELETE = bot.delete_message
 
 _TRACE_TOOLS = {
-    "read_link": ("↗", "خواندن لینک"),
-    "web_search": ("◎", "جستجو در وب"),
-    "find_pictures": ("▣", "جستجو در پینترست"),
-    "make_image": ("◈", "ساخت عکس"),
-    "edit_image": ("✎", "ادیت عکس"),
-    "sports": ("◍", "نتایج ورزشی"),
-    "find_place": ("⊙", "پیدا کردن مکان"),
-    "mention_user": ("@", "منشن کردن"),
-    "transcribe_replied": ("≋", "تبدیل ویس به متن"),
-    "look_at_image": ("◉", "بررسی عکس"),
-    "hear_song": ("♫", "گوش دادن به آهنگ"),
-    "identify_song": ("♪", "تشخیص آهنگ"),
-    "send_song": ("↓", "پیدا کردن آهنگ"),
+    "read_link": ("↗", "باز کردن لینک و خواندن محتوای صفحه"),
+    "web_search": ("◎", "جستجو در وب و بررسی نتیجه‌ها"),
+    "find_pictures": ("▣", "جستجوی عکس مناسب در پینترست"),
+    "make_image": ("◈", "ساخت تصویر با هوش مصنوعی"),
+    "edit_image": ("✎", "ویرایش تصویر طبق درخواست"),
+    "sports": ("◍", "دریافت نتیجه‌ها و جدول‌های ورزشی"),
+    "find_place": ("⊙", "پیدا کردن مکان روی نقشه"),
+    "mention_user": ("@", "منشن کردن کاربر در گروه"),
+    "transcribe_replied": ("≋", "گوش دادن به ویس و تبدیل آن به متن"),
+    "look_at_image": ("◉", "بررسی دقیق تصویر و محتوای آن"),
+    "hear_song": ("♫", "گوش دادن به آهنگ و تحلیل صدا"),
+    "identify_song": ("♪", "تشخیص نام آهنگ و خواننده از روی صدا"),
+    "send_song": ("↓", "پیدا کردن نسخهٔ کامل آهنگ و راستی‌آزمایی آن"),
     "get_lyrics": ("♬", "پیدا کردن متن آهنگ"),
-    "fix_code": ("⟨⟩", "اصلاح کد"),
-    "code_workspace": ("▤", "فضای کار کد"),
-    "run_code": ("▷", "اجرای کد"),
-    "edit_code": ("✎", "ویرایش کد"),
-    "analyze_data": ("▥", "تحلیل داده"),
-    "audit_code": ("◇", "ممیزی امنیتی"),
-    "pptx_to_pdf": ("⇄", "تبدیل به PDF"),
-    "read_file": ("▦", "خواندن فایل"),
-    "make_file": ("▧", "ساخت فایل"),
-    "react": ("♡", "ری‌اکشن"),
-    "send_gif": ("◧", "ارسال گیف"),
-    "group_admin": ("❖", "مدیریت گروه"),
-    "edit_message": ("✎", "ویرایش پیام خودم"),
-    "answer": ("✦", "نوشتن جواب"),
-    "finish": ("✦", "نوشتن جواب"),
+    "fix_code": ("⟨⟩", "بررسی و اصلاح خطاهای کد"),
+    "code_workspace": ("▤", "آماده‌سازی فضای کار برای کد"),
+    "run_code": ("▷", "اجرای ایمن کد و گرفتن خروجی"),
+    "edit_code": ("✎", "ویرایش کد در فایل‌های پروژه"),
+    "analyze_data": ("▥", "تحلیل داده‌ها و محاسبهٔ نتیجه"),
+    "audit_code": ("◇", "ممیزی امنیتی کد و وابستگی‌ها"),
+    "pptx_to_pdf": ("⇄", "تبدیل پاورپوینت به PDF"),
+    "read_file": ("▦", "خواندن محتوای فایل"),
+    "make_file": ("▧", "نوشتن و ساخت فایل خروجی"),
+    "react": ("♡", "گذاشتن ری‌اکشن روی پیام"),
+    "send_gif": ("◧", "پیدا کردن و ارسال گیف"),
+    "group_admin": ("❖", "انجام کار مدیریتی در گروه"),
+    "edit_message": ("✎", "ویرایش پیام قبلی ربات"),
+    "answer": ("✦", "نوشتن و ارسال جواب نهایی"),
+    "finish": ("✦", "نوشتن و ارسال جواب نهایی"),
 }
 _TRACE_KEEP_RUNNING = ("answer", "finish")      # این مرحله تا لحظهٔ ارسالِ جواب «در حال انجام» می‌ماند
 
@@ -25143,6 +25345,13 @@ def _trace_secs(v: float) -> str:
         s = ("%.1f" % v).replace(".", "٫")
     else:
         s = "%d:%02d" % (int(v) // 60, int(v) % 60)
+    return _fa_num(s) + " ث"
+
+
+def _trace_clock(v: float) -> str:
+    """زمانِ کلِ کارت برای کنارِ عنوان: ثانیهٔ صحیح؛ از یک دقیقه به بالا m:ss (مثل «۱۲ ث» / «۱:۰۵ ث»)."""
+    v = max(0, int(float(v)))
+    s = ("%d" % v) if v < 60 else ("%d:%02d" % (v // 60, v % 60))
     return _fa_num(s) + " ث"
 
 
@@ -25198,6 +25407,7 @@ class _Trace:
         self.cancellable = bool(cancellable)
         self.managed = False            # True: عامل مرحله‌ها را کنترل می‌کند و _wait_set فقط زیرمتن می‌شود
         self.t0 = time.time()
+        self.t_end = 0.0                # لحظهٔ بسته‌شدنِ کارت (برای فریزِ ثانیهٔ کل)
         self.ttl = _TRACE_TTL
         self.steps = []
         self.phase = ""
@@ -25307,14 +25517,19 @@ class _Trace:
         except Exception:
             return None
 
-    def _step_line(self, s, now, spin="◐") -> str:
+    def _step_line(self, s, now, spin="◐", with_dur: bool = False) -> str:
+        """with_dur=False: کارتِ زنده — جلوی هر مرحله ثانیه نمی‌آید (یک ثانیهٔ ثابت بالای کارت است).
+        with_dur=True: فقط خلاصهٔ جمع‌شدهٔ بالای جوابِ نهایی که مدتِ هر مرحله را نشان می‌دهد."""
         lab, det = html.escape(s["label"]), html.escape(s["detail"])
+        dur = ""
         if s["state"] == "run":
             ic = _trace_ce("run", spin)
-            dur = _trace_secs(now - s["t0"])
+            if with_dur:
+                dur = _trace_secs(now - s["t0"])
         else:
             ic = _trace_ce("fail", "✗") if s["state"] == "fail" else _trace_ce("ok", "✓")
-            dur = _trace_secs((s["t1"] or now) - s["t0"])
+            if with_dur:
+                dur = _trace_secs((s["t1"] or now) - s["t0"])
         glyph = "" if s.get("key") == "status" else html.escape(str(s.get("emoji") or ""))
         line = f"{_RLM}{ic}  {glyph + ' ' if glyph else ''}<b>{lab}</b>"
         if det:
@@ -25332,7 +25547,7 @@ class _Trace:
         head = f"{_RLM}◆ <b>{_fa_num(len(real))} مرحله</b> · {_iso(_trace_secs(end - self.t0))}"
         rows = []
         for s in real[:_TRACE_MAX_VISIBLE + 3]:
-            rows.append(self._step_line({**s, "state": ("fail" if s["state"] == "fail" else "done")}, end))
+            rows.append(self._step_line({**s, "state": ("fail" if s["state"] == "fail" else "done")}, end, with_dur=True))
         return "<blockquote expandable>" + head + "\n" + "\n".join(rows) + "</blockquote>\n"
 
     def render(self) -> str:
@@ -25345,10 +25560,11 @@ class _Trace:
             return _DOTS_FRAMES[-1]
         spin = _TRACE_SPIN[self.frame % len(_TRACE_SPIN)]
         title = _iso(html.escape(_TRACE_TITLE))
+        clock = _iso(_trace_clock((self.t_end or now) - self.t0))      # ثانیهٔ ثابتِ کل؛ بعد از بسته‌شدنِ کارت فریز می‌شود
         if self.cancel_ev.is_set():
-            head = f"{_RLM}{_trace_ce('x', '⊘')} <b>لغو شد</b> · <b>{title}</b>"
+            head = f"{_RLM}{_trace_ce('x', '⊘')} <b>لغو شد</b> · <b>{title}</b> · {clock}"
         else:
-            head = f"{_RLM}◆ <b>{title}</b>"
+            head = f"{_RLM}◆ <b>{title}</b> · {clock}"
             if n:
                 head += f" · <i>مرحلهٔ {_fa_num(n)}</i>"
         out = head
@@ -25379,7 +25595,7 @@ class _Trace:
         if lines:
             out += "\n<blockquote>" + "\n".join(lines) + "</blockquote>"
         if self.closed and not self.cancel_ev.is_set() and self.steps:
-            out += f"\n{_RLM}<i>✓ پایان · {_iso(_trace_secs(now - self.t0))}</i>"
+            out += f"\n{_RLM}<i>✓ پایان</i>"          # ثانیهٔ کل بالای کارت (کنار عنوان) فریز شده است
         return out
 
     # ---------------------------------------------------------- ارسال به تلگرام
@@ -25457,6 +25673,7 @@ class _Trace:
                 self._end_running(True)
                 self.phase = ""
                 self.closed = True
+                self.t_end = time.time()
                 with _TRACES_LOCK:
                     _TRACES.pop(self.key, None)
                     _TRACE_DONE[self.key] = 1
@@ -25477,6 +25694,7 @@ class _Trace:
                 self._end_running(False)
                 self.phase = ""
                 self.closed = True
+                self.t_end = time.time()
                 with _TRACES_LOCK:
                     _TRACES.pop(self.key, None)
                     _TRACE_DONE[self.key] = 1
@@ -60213,15 +60431,17 @@ def _fullsong_normalize_file(path: str, tmpd: str):
     return None
 
 
-def _fullsong_fa(titles, artists, tmpd, deadline):
+def _fullsong_fa(titles, artists, tmpd, deadline, cancel=None):
     """سایت‌های موزیک فارسی (موزیکدل / رز موزیک / آپ موزیک / آپارات موزیک / نیک موزیک …).
 
     ماژول fa_music.py خودش این کار را می‌کند: جستجوی نام آهنگ در خودِ سایت ← صفحهٔ آهنگ
     ← لینک مستقیم mp3/m4a ← دانلود. تطبیق سخت‌گیرانه است (اسم + خواننده) تا آهنگِ هم‌نامِ
     خوانندهٔ دیگر فرستاده نشود.
 
-    → (مسیر فایل، اسم آهنگ، خواننده، نام سایت) | None"""
+    → (مسیر فایل، اسم آهنگ، خواننده، نام سایت) | (…، "weak") وقتی خواننده در نامِ فایل/تگ تأیید نشد | None"""
     if not (_HAS_FAMUSIC and _FAMUSIC_ON):
+        return None
+    if cancel is not None and cancel.is_set():
         return None
     want_t = [str(t).strip() for t in (titles or []) if str(t or "").strip()]
     want_a = [str(a).strip() for a in (artists or []) if str(a or "").strip()]
@@ -60246,7 +60466,7 @@ def _fullsong_fa(titles, artists, tmpd, deadline):
             max_bytes=min(_FULLSONG_DL_MAX_BYTES, _FULLSONG_MAX_BYTES),
             deadline=fa_dl, sites=sites,
             extra_queries=extra, min_score=_FAMUSIC_MIN_SCORE,
-            extra_titles=want_t[1:], extra_artists=want_a[1:])
+            extra_titles=want_t[1:], extra_artists=want_a[1:], cancel=cancel)
     except Exception as e:
         logger.info(f"[FULLSONG] fa-music خطا :: {_err_cause(e)}")
         return None
@@ -60255,8 +60475,11 @@ def _fullsong_fa(titles, artists, tmpd, deadline):
         return None
     logger.info(f"[FULLSONG] fa-music ✔ {r.get('source')} {r.get('artist')!r}/{r.get('title')!r} "
                 f"{int(r.get('size') or 0) // 1024}KB کیفیت={r.get('quality')}")
-    return (r["path"], r.get("title") or want_t[0], r.get("artist") or (want_a[0] if want_a else ""),
+    _ret = (r["path"], r.get("title") or want_t[0], r.get("artist") or (want_a[0] if want_a else ""),
             r.get("source") or "سایت موزیک فارسی")
+    if r.get("conf") == "weak":
+        return _ret + ("weak",)        # _fullsong_fetch آن را «تأییدنشده» حساب می‌کند: برندهٔ فوری نیست و _cancel.set() نمی‌زند
+    return _ret
 
 
 def _fullsong_yt(titles, artists, tmpd, deadline):
@@ -60438,13 +60661,67 @@ _FULLSONG_MIN_FULL_SEC = 55
 # سطحِ نرم: نتیجهٔ اپل/دیزر/شزم را «عیناً» برده‌ایم و صفحه همان آهنگ را نشان می‌دهد؛
 # فایلِ کوچک‌تر از حدِ «کامل» هم پذیرفته می‌شود (باز بهتر از «هیچ فایلی نفرست»).
 _FULLSONG_MIN_SOFT_BYTES = 600_000
+# مدتِ فایل باید با مدتِ رسمیِ آهنگ (iTunes: trackTimeMillis) در این تلرانس بخواند؛ وگرنه کاور/نسخهٔ دیگر است ⇒ رد.
+_FS_DUR_TOL_SEC = _env_int_simple("FULL_SONG_DUR_TOL_SEC", 20, 3, 120)
+
+
+def _fs_ref_duration(hit) -> float:
+    """ردیفِ iTunes/دیزر ← مدتِ رسمی (ثانیه) یا 0 (نامشخص)."""
+    try:
+        if not isinstance(hit, dict):
+            return 0.0
+        ms = float(hit.get("trackTimeMillis") or hit.get("durationMs") or 0)
+        if ms > 0:
+            return ms / 1000.0
+        d = float(hit.get("duration") or 0)          # دیزر: ثانیه
+        return d if d > 0 else 0.0
+    except Exception:
+        return 0.0
+
+
+def _fs_dur_mismatch(dur, ref) -> bool:
+    """هر دو معلوم‌اند و اختلاف از تلرانس بیشتر است؟ (مرجعِ کوتاه‌تر از ۳۰ثانیه معتبر نیست)"""
+    try:
+        return bool(dur and ref and float(ref) >= 30 and abs(float(dur) - float(ref)) > _FS_DUR_TOL_SEC)
+    except Exception:
+        return False
+
+
+def _fs_post_download_gate(path: str, artists, verdict: str, ref_dur: float = 0.0, dur=None):
+    """فایلِ دانلودشده ← (ok, conf, علتِ رد, مدت).
+    • تگِ ID3 خوانندهٔ دیگری را نشان بدهد و نامِ فایل هم خواننده را تأیید نکرده باشد ⇒ رد
+    • مدت با مدتِ رسمی نخواند ⇒ رد
+    • conf = "confirmed" (خواننده در نامِ فایل یا تگ تأیید شد) | "weak" (هیچ نشانی نبود ⇒ فقط fallback)"""
+    tv = _fs_tag_artist_verdict(path, artists)
+    if tv == "other" and verdict != "ok":
+        return False, "", "تگِ ID3 خوانندهٔ دیگری را نشان می‌دهد", 0.0
+    if dur is None:
+        try:
+            dur = float((_song_probe(path) or (0.0, False))[0] or 0.0)
+        except Exception:
+            dur = 0.0
+    if _fs_dur_mismatch(dur, ref_dur):
+        return False, "", f"مدت {dur:.0f}s با مدتِ رسمی {ref_dur:.0f}s نمی‌خواند", dur
+    return True, ("confirmed" if (verdict == "ok" or tv == "ok") else "weak"), "", dur
+
 _FULLSONG_BAD_FILE_RE = re.compile(
     r"(?:^|[^a-z])(?:preview|sample|demo|snippet|teaser|intro|ringtone|short|remix|mix|live|cover|karaoke|instrumental|edit)(?:[^a-z]|$)"
     r"|تیزر|نمونه|پیش.?نمایش|ریمیکس|میکس|کاور|لایو|زنده|بی.?کلام|تکه.?اوت|کوتاه|موزیک.?ویدیو|سینت|تست|audition",
     re.I)
+# همان فهرست بدونِ کلمه‌های «نسخهٔ دیگر» (cover/live/remix/karaoke/…): وقتی کاربر خودش کاور/لایو/ریمیکس خواسته
+# فقط کلمه‌های بی‌ربط (preview/sample/demo/teaser/ringtone/…) رد می‌شوند
+_FULLSONG_BAD_FILE_NOVARIANT_RE = re.compile(
+    r"(?:^|[^a-z])(?:preview|sample|demo|snippet|teaser|intro|ringtone|short|edit)(?:[^a-z]|$)"
+    r"|تیزر|نمونه|پیش.?نمایش|تکه.?اوت|کوتاه|موزیک.?ویدیو|سینت|تست|audition",
+    re.I)
 
 
-def _fullsong_web_full(titles, artists, tmpd, deadline):
+def _fullsong_bad_file(s, want_variant: bool = False) -> bool:
+    """نامِ فایل/URL نشانهٔ نمونه/ریمیکس/لایو/… دارد؟ با want_variant=True فقط کلمه‌های بی‌ربط رد می‌شوند."""
+    return bool((_FULLSONG_BAD_FILE_NOVARIANT_RE if want_variant else _FULLSONG_BAD_FILE_RE).search(str(s or "")))
+
+
+def _fullsong_web_full(titles, artists, tmpd, deadline, ref_dur: float = 0.0, cancel=None):
     """«نتیجهٔ اپل/شناسایی را ببر سرچ کن» ← فایلِ کاملِ آهنگ از وب.
 
     تضمینِ «نسخهٔ کامل بودن»:
@@ -60467,6 +60744,7 @@ def _fullsong_web_full(titles, artists, tmpd, deadline):
             a_all.append(a)
     if not t_all:
         return None
+    _want_variant_w = _fs_want_variant(*t_all)        # کاربر خودش کاور/لایو/… خواسته؟
     queries = []
 
     def _add(q):
@@ -60511,7 +60789,7 @@ def _fullsong_web_full(titles, artists, tmpd, deadline):
 
     urls = []
     for q in queries[:2]:
-        if time.monotonic() > deadline - 14:
+        if time.monotonic() > deadline - 14 or (cancel is not None and cancel.is_set()):
             break
         try:
             rows = _fam_web_search_music(q, 10)
@@ -60544,7 +60822,7 @@ def _fullsong_web_full(titles, artists, tmpd, deadline):
 
     _clean_norm = [n for n in (_wn(c) for c in q_titles) if len(n) >= 4]
     for u, txt in urls[:12]:
-        if time.monotonic() > deadline - 12:
+        if time.monotonic() > deadline - 12 or (cancel is not None and cancel.is_set()):
             break
         try:
             if _FAM__DIRECT_AUDIO_RE.match(u):
@@ -60600,8 +60878,9 @@ def _fullsong_web_full(titles, artists, tmpd, deadline):
         if len(_dbg) < 3:
             _dbg.append(f"{str(label or '')[:45]!r}: {why}")
 
+    _weak = None            # نامزدِ «خواننده تأییدنشده»: فقط اگر تا آخر نسخهٔ تأییدشده‌ای نیامد
     for mu, page_u, hay, src in cands:
-        if time.monotonic() > deadline - 8:
+        if time.monotonic() > deadline - 8 or (cancel is not None and cancel.is_set()):
             break
         if mu in seen_u:
             continue
@@ -60614,8 +60893,17 @@ def _fullsong_web_full(titles, artists, tmpd, deadline):
         if not fname:
             _rej(mu.rsplit("/", 1)[-1], "بدونِ نامِ فایل")
             continue
-        if _FULLSONG_BAD_FILE_RE.search(fname) or _FULLSONG_BAD_FILE_RE.search(low):
+        if _fullsong_bad_file(fname, _want_variant_w) or _fullsong_bad_file(low, _want_variant_w):
             _rej(fname, "ریمیکس/بی‌ربط (نامِ فایل)")
+            continue
+        if not _want_variant_w and _fs_cover_hit(fname, a_all):
+            logger.info(f"[FULLSONG-WEB] ✘ کاور/بازخوانی/اجرای دیگر: {fname[:60]!r}")
+            _rej(fname, "cover/live/karaoke (name)")
+            continue
+        _v = _fs_artist_verdict(mu, a_all, t_all)      # "ok" | "other" | "unknown"
+        if _v == "other":
+            logger.info(f"[FULLSONG-WEB] ✘ نامِ خوانندهٔ دیگر در نامِ فایل: {fname[:60]!r}")
+            _rej(fname, "artist_other")
             continue
         if _fam_archive_hit(hay, False):
             # فقط متن/عنوانِ صفحه بررسی می‌شود: مسیرِ خودِ فایل روی CDNها («/Music/…») گلچین نیست
@@ -60638,7 +60926,7 @@ def _fullsong_web_full(titles, artists, tmpd, deadline):
         try:
             dl = _fam_direct_mp3(mu, tmpd, page_u or src,
                                  min(_FULLSONG_DL_MAX_BYTES, _FULLSONG_MAX_BYTES), deadline,
-                                 min_bytes=500_000)
+                                 min_bytes=500_000, cancel=cancel)
         except BaseException as e:
             logger.info(f"[FULLSONG-WEB] دانلود خطا :: {_err_cause(e)}")
             dl = None
@@ -60667,10 +60955,28 @@ def _fullsong_web_full(titles, artists, tmpd, deadline):
             except OSError:
                 pass
             continue
+        _ok_g, _conf, _why_g, _ = _fs_post_download_gate(path, a_all, _v, ref_dur, dur=dur)
+        if not _ok_g:
+            logger.info(f"[FULLSONG-WEB] ✘ {fname[:50]!r}: {_why_g}")
+            _rej(fname, _why_g)
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+            continue
         host = _fam_host(mu)
+        if _conf == "weak":
+            # خواننده در نامِ فایل/تگ تأیید نشد ⇒ برندهٔ فوری نیست؛ تا پایان دنبالِ نسخهٔ تأییدشده می‌گردیم
+            logger.info(f"[FULLSONG-WEB] ≈ {host} · {size // 1024}KB · {dur:.0f}s · {fname[:50]!r} (خواننده تأییدنشده ⇒ فقط fallback)")
+            if _weak is None:
+                _weak = (path, t_all[0], (a_all[0] if a_all else ""), f"وب ({host})", "weak")
+            continue
         logger.info(f"[FULLSONG-WEB] ✔ {host} · {size // 1024}KB · {dur:.0f}s · {fname[:50]!r}"
                     f"{'' if hard_name else (' (صفحهٔ دانلود)' if _is_strong_c else ' (نرم)')}")
-        return (path, t_all[0], (a_all[0] if a_all else ""), f"وب ({host})")
+        return (path, t_all[0], (a_all[0] if a_all else ""), f"وب ({host})", "confirmed")
+    if _weak is not None:
+        logger.info("[FULLSONG-WEB] نسخهٔ تأییدشده نبود ⇒ بهترین نامزدِ تأییدنشده (fallback)")
+        return _weak
     logger.info("[FULLSONG-WEB] فایلِ کامل پیدا نشد")
     logger.info("[FULLSONG-WEB-DBG] " + (" | ".join(_dbg) if _dbg else
                 f"هیچ لینکِ صوتیِ قابل‌بررسی نبود ({len(cands)} نامزد از {len(urls[:12])} صفحه)"))
@@ -60687,7 +60993,7 @@ _FS_DIRECT_FEAT_RE = re.compile(r"(?:feat\.?|ft\.?|featuring)\s+([^)\]\[]+)", re
 _FS_DIRECT_BUDGET_SEC = 22
 
 
-def _direct_fa_sites_fetch(artists, titles, clean_title, tmpd, deadline):
+def _direct_fa_sites_fetch(artists, titles, clean_title, tmpd, deadline, ref_dur: float = 0.0, cancel=None):
     """سرچِ مستقیم روی سرچِ داخلیِ سایت‌های موزیکِ ایرانیِ وردپرسی (مستقل از Yahoo/Bing/DDG ⇒ بدونِ خطای 500).
 
     هر سایت موازی: GET https://<domain>/?s=<query> (timeout=6s) ← پست‌هایی که «کلِ عبارتِ clean_title»
@@ -60730,6 +61036,11 @@ def _direct_fa_sites_fetch(artists, titles, clean_title, tmpd, deadline):
             if len(w) >= 3:
                 _atoks.add(w)
     want_remix = bool(_FS_DIRECT_REMIX_RE.search(" ".join(titles) + " " + clean_title))
+    want_variant = want_remix or _fs_want_variant(" ".join(titles), clean_title)     # کاربر خودش کاور/لایو/… خواسته؟
+    _stop_ev = threading.Event()          # با برگشتنِ این تابع ست می‌شود ⇒ تردهای باقی‌ماندهٔ سایت‌ها متوقف می‌شوند
+
+    def _stop():
+        return _stop_ev.is_set() or (cancel is not None and cancel.is_set())
     fa_title = next((t for t in titles if _fa_rx.search(t)), "")
     fa_artist = next((a for a in artists if _fa_rx.search(a)), "")
     if fa_title:
@@ -60778,7 +61089,7 @@ def _direct_fa_sites_fetch(artists, titles, clean_title, tmpd, deadline):
         d = os.path.join(tmpd, "ds_" + dom.split(".")[0])
         posts = []
         for q in queries:
-            if time.monotonic() > deadline - 8:
+            if time.monotonic() > deadline - 8 or _stop():
                 return None
             st, page = _fam_get(f"https://{dom}/?s={_upx.quote_plus(q)}", timeout=6, referer=base,
                                 deadline=min(deadline, time.monotonic() + 6))
@@ -60791,7 +61102,7 @@ def _direct_fa_sites_fetch(artists, titles, clean_title, tmpd, deadline):
             logger.info(f"[DIRECT-SITE] {dom}: پستِ مرتبطی نبود")
             return None
         for purl, _pt in posts[:2]:
-            if time.monotonic() > deadline - 8:
+            if time.monotonic() > deadline - 8 or _stop():
                 return None
             st, ph = _fam_get(purl, timeout=6, referer=base, deadline=min(deadline, time.monotonic() + 6))
             if st != 200 or not ph:
@@ -60799,36 +61110,57 @@ def _direct_fa_sites_fetch(artists, titles, clean_title, tmpd, deadline):
             items = _fam_media_links(ph, purl) or []
             own = [m for m in items if isinstance(m, dict) and m.get("own")]
             urls = []
+            _verd = {}                  # لینک ← "ok" | "unknown" (خواننده در نامِ فایل تأیید شد یا نه)
             for m in (own or items):
                 mu = m.get("url") if isinstance(m, dict) else m
                 if not mu or not re.search(r"\.mp3(?:\?|#|$)", str(mu).lower()) or mu in urls:
                     continue
                 fn = _fam_fname_of(mu) or ""
-                if not want_remix and (_FS_DIRECT_REMIX_RE.search(_upx.unquote(mu)) or _FULLSONG_BAD_FILE_RE.search(fn)):
+                if not want_remix and _FS_DIRECT_REMIX_RE.search(_upx.unquote(mu)):
                     continue
+                if _fullsong_bad_file(fn, want_variant):      # کاربر کاور/لایو/ریمیکس خواسته ⇒ فقط preview/sample/demo/… رد می‌شود
+                    continue
+                if not want_variant and _fs_cover_hit(f"{_pt} {fn}", artists):
+                    logger.info(f"[DIRECT-SITE] {dom} ✘ کاور/بازخوانی/اجرای دیگر: {fn[:60]!r}")
+                    continue
+                _v = _fs_artist_verdict(mu, artists, titles)
+                if _v == "other":
+                    logger.info(f"[DIRECT-SITE] {dom} ✘ نامِ خوانندهٔ دیگر در نامِ فایل: {fn[:60]!r}")
+                    continue
+                _verd[mu] = _v
                 urls.append(mu)
 
             def _rank(mu):
                 n = _nz(_fam_fname_of(mu) or "") + _nz(mu)
                 return -((1 if re.search(r"(?<!\d)320(?!\d)", mu) else 0) + (1 if any(p in n for p in phrases) else 0))
-            urls.sort(key=_rank)
+            urls.sort(key=lambda _u: (0 if _verd.get(_u) == "ok" else 1, _rank(_u)))   # فایل‌های دارای نامِ خواننده اول
             for mu in urls[:3]:
-                if time.monotonic() > deadline - 6:
+                if time.monotonic() > deadline - 6 or _stop():
                     return None
                 try:
                     dl = _fam_direct_mp3(mu, d, purl, min(_FULLSONG_DL_MAX_BYTES, _FULLSONG_MAX_BYTES), deadline,
-                                         min_bytes=500_000)
+                                         min_bytes=500_000, cancel=_stop)
                 except BaseException as e:
                     logger.info(f"[DIRECT-SITE] {dom} دانلود خطا :: {_err_cause(e)}")
                     dl = None
                 if dl:
                     size = int(dl[1] or 0)
-                    logger.info(f"[DIRECT-SITE] ✔ {dom} {mu} {size // 1024}KB")
-                    return (dl[0], _t_out, _a_out, f"وب ({dom})")
+                    _ok_g, _conf, _why_g, _dur_g = _fs_post_download_gate(dl[0], artists, _verd.get(mu, "unknown"), ref_dur)
+                    if not _ok_g:
+                        logger.info(f"[DIRECT-SITE] {dom} ✘ {(_fam_fname_of(mu) or '')[:60]!r}: {_why_g}")
+                        try:
+                            os.remove(dl[0])
+                        except OSError:
+                            pass
+                        continue
+                    logger.info(f"[DIRECT-SITE] {'✔' if _conf == 'confirmed' else '≈'} {dom} {mu} {size // 1024}KB "
+                                f"{_dur_g:.0f}s ({_conf})")
+                    return (dl[0], _t_out, _a_out, f"وب ({dom})", _conf)
         logger.info(f"[DIRECT-SITE] {dom}: فایلِ قابل‌قبول نبود")
         return None
 
     _ex = _TPE(max_workers=len(_FS_DIRECT_SITES))
+    _weak = None                          # نتیجهٔ «خواننده تأییدنشده»: فقط اگر هیچ سایتی نسخهٔ تأییدشده نداد
     try:
         futs = {_ex.submit(_site, dom): dom for dom in _FS_DIRECT_SITES}
         _wait = max(6.0, min(_FS_DIRECT_BUDGET_SEC, deadline - time.monotonic() - 6))
@@ -60840,12 +61172,17 @@ def _direct_fa_sites_fetch(artists, titles, clean_title, tmpd, deadline):
                     logger.info(f"[DIRECT-SITE] {futs[f]} خطا :: {_err_cause(e)}")
                     continue
                 if res:
+                    if len(res) >= 5 and res[4] == "weak":
+                        if _weak is None:
+                            _weak = res
+                        continue          # برندهٔ فوری نیست؛ سایت‌های دیگر هنوز ممکن است فایلِ تأییدشده بدهند
                     return res
         except Exception as e:
             logger.info(f"[DIRECT-SITE] پایانِ بودجه: {_err_cause(e) or type(e).__name__}")
     finally:
+        _stop_ev.set()
         _ex.shutdown(wait=False)
-    return None
+    return _weak
 
 
 def _fullsong_browser_exact(titles, artists, tmpd, deadline):
@@ -61000,7 +61337,8 @@ def _fullsong_browser_exact(titles, artists, tmpd, deadline):
     return None
 
 
-def _fullsong_fetch(names, persian_hint: bool = False, deadline: float = 0.0, exact: bool = False):
+def _fullsong_fetch(names, persian_hint: bool = False, deadline: float = 0.0, exact: bool = False,
+                    ref_dur: float = 0.0):
     """names: [(title, artist), ...] ← dict(data, fname, source, title, performer) یا None (منبع پیدا نشد).
     persian_hint: بیت/درخواستِ اصلیِ کاربر فارسی بوده (حتی اگر اسم‌ها در مرحلهٔ شناسایی لاتین شده باشند).
     deadline: سقفِ زمانیِ این شکار (۰ = پیش‌فرض) — تا کارِ کلِ ربات معطلِ شکار نشود.
@@ -61135,6 +61473,10 @@ def _fullsong_fetch(names, persian_hint: bool = False, deadline: float = 0.0, ex
         _gate = {"done": 0, "hit": False}
         _gate_lock = _thr_fs.Lock()
         _gate_ev = _thr_fs.Event()
+        # cancel_event مشترکِ DIRECT-SITE / fa-music / FULLSONG-WEB: به‌محضِ انتخابِ فایلِ تأییدشده (یا پایانِ شکار) ست می‌شود
+        _cancel = _thr_fs.Event()
+        if ref_dur:
+            logger.info(f"[FULLSONG] مدتِ رسمیِ آهنگ ≈ {ref_dur:.0f}s (تلرانس ±{_FS_DUR_TOL_SEC}s)")
 
         def _gated(fn):
             def _run():
@@ -61145,23 +61487,24 @@ def _fullsong_fetch(names, persian_hint: bool = False, deadline: float = 0.0, ex
                 finally:
                     with _gate_lock:
                         _gate["done"] += 1
-                        if _res:
+                        _hit_ok = bool(_res) and not (len(_res) >= 5 and _res[4] == "weak")   # «تأییدنشده» برنده حساب نمی‌شود
+                        if _hit_ok:
                             _gate["hit"] = True
-                        if _res or _gate["done"] >= 2:
+                        if _hit_ok or _gate["done"] >= 2:
                             _gate_ev.set()
             return _run
 
         _clean_t = next((_fs_clean_title(t) for t in titles if not _fa_rx.search(t or "")), "") \
             or _fs_clean_title(titles[0]) or titles[0]
         _plan.append(("سایت‌های موزیک ایرانی (جستجوی مستقیم)",
-                      _gated(lambda d=_sub("ds"): _direct_fa_sites_fetch(artists, titles, _clean_t, d, deadline))))
+                      _gated(lambda d=_sub("ds"): _direct_fa_sites_fetch(artists, titles, _clean_t, d, deadline, ref_dur, _cancel))))
         _plan.append(("وب (سرچِ نامِ اپل)",
-                      _gated(lambda d=_sub("wf"): _fullsong_web_full(titles, artists, d, deadline))))
+                      _gated(lambda d=_sub("wf"): _fullsong_web_full(titles, artists, d, deadline, ref_dur, _cancel))))
         if _exact_pair:
             # fallback: همان رشتهٔ اپل/دیزر/شزم در مرورگر — فقط بعد از تمام‌شدنِ DIRECT-SITE و FULLSONG-WEB بی‌نتیجه
             def _browser_fallback(d=_sub("br")):
                 _gate_ev.wait(timeout=max(1.0, deadline - time.monotonic() - 12))
-                if _gate.get("stop") or _gate["hit"] or _gate["done"] < 2:
+                if _gate.get("stop") or _cancel.is_set() or _gate["hit"] or _gate["done"] < 2:
                     return None
                 logger.info("[BROWSER] DIRECT-SITE و FULLSONG-WEB فایلی ندادند ⇒ fallback")
                 return _fullsong_browser_exact(_exact_titles, _exact_artists, d, deadline)
@@ -61169,7 +61512,7 @@ def _fullsong_fetch(names, persian_hint: bool = False, deadline: float = 0.0, ex
         # YouTube و SoundCloud عمداً حذف شدند (خواستِ کاربر): هیچ درخواستی به آن‌ها نمی‌رود و بودجه فقط صرفِ سرچِ وب می‌شود.
         # fa-music (سایت‌های ایرانی) فقط وقتی اسم/خواننده حرفِ فارسی دارد؛ برای آهنگِ کاملاً لاتین همهٔ تمرکز روی وب + مرورگر است.
         if any(_fa_rx.search(x or "") for x in (titles + artists)):
-            _plan.append((fa_label, lambda d=_sub("fa"): _fullsong_fa(titles, artists, d, deadline)))
+            _plan.append((fa_label, lambda d=_sub("fa"): _fullsong_fa(titles, artists, d, deadline, _cancel)))
         else:
             logger.info("[FULLSONG] نامِ کاملاً لاتین ⇒ fa-music اجرا نمی‌شود؛ تمرکز روی وب/مرورگر")
         _plan.append(("Internet Archive (مجوزِ آزاد)", lambda d=_sub("ia"): _fullsong_ia(titles, artists, d, deadline)))
@@ -61186,6 +61529,43 @@ def _fullsong_fetch(names, persian_hint: bool = False, deadline: float = 0.0, ex
                 except Exception as e:
                     logger.info(f"[FULLSONG] {_lbl} شروع نشد :: {_err_cause(e)}")
             _t_start = time.monotonic()
+            _weak = None                       # (res, label) نامزدِ «خواننده تأییدنشده»؛ فقط اگر تا پایان نسخهٔ تأییدشده نیامد
+
+            def _accept(res, _lbl):
+                """نتیجهٔ یک منبع ← dict قابل‌ارسال یا None (مدتِ نامطابق / حجمِ نامعتبر)."""
+                if len(res) >= 4:
+                    path, got_title, got_artist, src_label = res[0], res[1], res[2], res[3]
+                else:
+                    path, got_title, got_artist = res[0], res[1], res[2]
+                    src_label = _lbl
+                # منابعی که خودشان مدت/تگ را نسنجیده‌اند (fa-music / آرشیو / مرورگر؛ fa-music با conf=weak هم)
+                _unchecked = len(res) < 5 or _lbl == fa_label
+                if _unchecked and artists:
+                    # تگِ ID3 خوانندهٔ دیگری را نشان بدهد و نامِ فایل هم خواننده را تأیید نکرده باشد ⇒ رد
+                    if (_fs_tag_artist_verdict(path, artists) == "other"
+                            and _fs_artist_verdict(path, artists, titles) != "ok"):
+                        logger.info(f"[FULLSONG] ✘ {src_label}: تگِ ID3 خوانندهٔ دیگری را نشان می‌دهد")
+                        return None
+                if _unchecked and ref_dur:
+                    try:
+                        _d = float((_song_probe(path) or (0.0, False))[0] or 0.0)
+                    except Exception:
+                        _d = 0.0
+                    if _fs_dur_mismatch(_d, ref_dur):
+                        logger.info(f"[FULLSONG] ✘ {src_label}: مدت {_d:.0f}s با مدتِ رسمی {ref_dur:.0f}s نمی‌خواند")
+                        return None
+                path = _fullsong_normalize_file(path, tmpd)
+                if not path:
+                    return None
+                with open(path, "rb") as fh:
+                    data = fh.read()
+                if not (10_000 < len(data) <= _FULLSONG_MAX_BYTES):
+                    return None
+                ext = path.rsplit(".", 1)[-1].lower()
+                logger.info(f"[FULLSONG] ✔ {src_label} {got_artist!r}/{got_title!r} {len(data) // 1024}KB")
+                return {"data": data, "fname": _mkf_safe_name(f"{got_artist} - {got_title}", ext),
+                        "source": src_label, "title": got_title, "performer": got_artist}
+
             try:
                 for _f in _as_completed(_futures, timeout=_hunt_left):
                     _lbl = _futures[_f]
@@ -61196,26 +61576,25 @@ def _fullsong_fetch(names, persian_hint: bool = False, deadline: float = 0.0, ex
                         continue
                     if not res:
                         continue
-                    if len(res) >= 4:
-                        path, got_title, got_artist, src_label = res[0], res[1], res[2], res[3]
-                    else:
-                        path, got_title, got_artist = res[0], res[1], res[2]
-                        src_label = _lbl
-                    path = _fullsong_normalize_file(path, tmpd)
-                    if not path:
+                    if len(res) >= 5 and res[4] == "weak":
+                        if _weak is None:
+                            _weak = (res, _lbl)
+                        logger.info(f"[FULLSONG] ≈ {res[3]}: خواننده در نامِ فایل/تگ تأیید نشد ⇒ فقط fallback؛ منتظرِ نسخهٔ تأییدشده")
                         continue
-                    with open(path, "rb") as fh:
-                        data = fh.read()
-                    if not (10_000 < len(data) <= _FULLSONG_MAX_BYTES):
-                        continue
-                    ext = path.rsplit(".", 1)[-1].lower()
-                    logger.info(f"[FULLSONG] ✔ {src_label} {got_artist!r}/{got_title!r} {len(data) // 1024}KB")
-                    return {"data": data, "fname": _mkf_safe_name(f"{got_artist} - {got_title}", ext),
-                            "source": src_label, "title": got_title, "performer": got_artist}
+                    _out = _accept(res, _lbl)
+                    if _out:
+                        _cancel.set()          # بقیهٔ تردها (DIRECT-SITE / fa-music / FULLSONG-WEB) همین حالا متوقف شوند
+                        return _out
             except Exception as e:
                 logger.info(f"[FULLSONG] پایانِ بودجه: {_err_cause(e) or type(e).__name__}")
+            if _weak is not None:
+                _out = _accept(*_weak)
+                if _out:
+                    logger.info("[FULLSONG] نسخهٔ تأییدشده‌ای پیدا نشد ⇒ fallback (بدونِ نامِ خوانندهٔ متضاد)")
+                    return _out
             logger.info(f"[FULLSONG] شکار تمام شد ({time.monotonic() - _t_start:.0f}s از بودجهٔ {_hunt_left:.0f}s)")
         finally:
+            _cancel.set()                      # شکار تمام شد ⇒ ترد‌های پس‌زمینه دیگر دانلود/سرچِ تازه شروع نکنند
             _gate["stop"] = True               # fallbackِ مرورگر بعد از پایانِ شکار دیگر شروع نشود
             _gate_ev.set()
             _hex.shutdown(wait=False)          # بقیهٔ آینده‌ها کشته نمی‌شوند ولی منتظرشان نمی‌مانیم
@@ -61401,7 +61780,7 @@ def _agent_t_send_song(st: "_AgentState", args: dict) -> str:
             except Exception:
                 pass
             if _dl > time.monotonic() + 8:
-                f_full = _ex.submit(_fullsong_fetch, _names, _fa_req, _dl, _use_browser) if _FULLSONG_ON else None
+                f_full = _ex.submit(_fullsong_fetch, _names, _fa_req, _dl, _use_browser, _fs_ref_duration(_hit)) if _FULLSONG_ON else None
             else:
                 logger.info("[SONG-SEND] وقتِ کار کم است ⇒ شکارِ نسخهٔ کامل رد شد")
                 f_full = None
