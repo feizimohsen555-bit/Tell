@@ -29952,6 +29952,8 @@ _SONG_BI_PROMPT = (
     "know it; otherwise the common Finglish transliteration).\n"
     "- title_fa / artist_fa: the same title and singer in the original PERSIAN script, ONLY if the song/singer is "
     "Persian (Iranian / Afghan / Tajik) and you are confident of the spelling; otherwise empty strings.\n"
+    "title_fa / artist_fa must be the STANDARD, correctly spelled Persian form of the real song/singer (fix typos and \n"
+    "dialect spellings, e.g. 'Ghoribe Ashena' -> 'غریب آشنا', 'Googoosh' -> 'گوگوش').\n"
     "Use ONLY the given text, never invent a singer. "
     "Example: TITLE=\"متن آهنگ تیمار امیر تتلو\" -> {{\"title\": \"Timar\", \"artist\": \"Amir Tataloo\", "
     "\"title_fa\": \"تیمار\", \"artist_fa\": \"امیر تتلو\"}}.\n"
@@ -31454,6 +31456,29 @@ _SONG_AUDIO_TOO_BIG = ("فایلش از 20 مگابایت بیشتره و تلگ
                        "یه برش کوتاه (10 تا 20 ثانیه) از جایی که آهنگ پخش می‌شه بفرست.")
 
 
+_IG_TRACK_PARAMS = ("gwpx", "igsh", "igshid", "ig_rid", "ig_mid", "fbclid", "utm_")
+_IG_POST_PATH_RE = re.compile(r"^/(?:(?!share/)[\w.]+/)?(reels?|p|tv)/([\w-]+)/?$", re.I)
+
+
+def _ig_clean_post_url(u: str) -> str:
+    """پارامترهای رهگیری اینستاگرام (?gwpx=… ?igsh=… ?utm_…) را پاک می‌کند. لینک ریل/پست/tv دقیقاً به شکل
+    https://www.instagram.com/reel/<code>/ برمی‌گردد؛ لینک‌های دیگر (استوری، هایلایت، share) فقط از رهگیرها پاک می‌شوند."""
+    try:
+        p = urllib.parse.urlsplit(u)
+        host = (p.hostname or "").lower()
+        if not (host == "instagram.com" or host.endswith(".instagram.com") or host == "instagr.am"):
+            return u
+        m = _IG_POST_PATH_RE.match(p.path or "")
+        if m:
+            seg = "reel" if m.group(1).lower().startswith("reel") else m.group(1).lower()
+            return f"https://www.instagram.com/{seg}/{m.group(2)}/"
+        q = [(k, v) for k, v in urllib.parse.parse_qsl(p.query, keep_blank_values=True)
+             if not k.lower().startswith(_IG_TRACK_PARAMS)]
+        return urllib.parse.urlunsplit((p.scheme, p.netloc, p.path, urllib.parse.urlencode(q), ""))
+    except Exception:
+        return u
+
+
 def _song_media_link(text: str) -> str:
     """اولین لینک ویدیوی شبکهٔ اجتماعی در متن (اینستاگرام/تیک‌تاک/یوتیوب؛ نه یوتیوب‌موزیک) یا ''."""
     for m in _SONG_URL_RE.finditer(text or ""):
@@ -31467,7 +31492,7 @@ def _song_media_link(text: str) -> str:
         if host.startswith("music.") or not host:
             continue
         if any(host == h or host.endswith("." + h) for h in _SONG_VIDEO_HOSTS):
-            return u
+            return _ig_clean_post_url(u)
     return ""
 
 
@@ -31577,6 +31602,7 @@ except ValueError:
     _SONG_AUDIO_MAX_BYTES = 15 * 1024 * 1024
 _SONG_AUDIO_SEM = threading.Semaphore(2)               # حداکثر 2 تشخیص هم‌زمان (دانلود/ffmpeg سنگین‌اند)
 _SONG_AUDIO_CACHE = TTLCache(maxsize=200, ttl=6 * 3600)  # کلید → (آهنگ, خواننده)؛ «پیدا نشد» کش نمی‌شود
+_SONG_CAPTION_HINT = TTLCache(maxsize=200, ttl=900)      # لینک اینستا → کپشنِ خوانده‌شده در _ig_resolve (سرنخِ بعد از miss)
 _SONG_MEDIA_HINT = TTLCache(maxsize=500, ttl=90)         # user_id → فایل ویدیو/ویس/آهنگی که روی آن سؤال شده
 _SONG_TG_MAX = 20 * 1024 * 1024                          # سقف دانلود فایل برای ربات‌های تلگرام
 
@@ -31606,11 +31632,13 @@ def _song_ffmpeg_bin() -> str:
         return ""
 
 
-def _song_ffmpeg_cut(src: str, dst: str, start: int, dur: int, side: bool = False, ar: int = 44100) -> bool:
+def _song_ffmpeg_cut(src: str, dst: str, start: int, dur: int, side: bool = False, ar: int = 44100, tag: str = "") -> bool:
     """بازهٔ [start, start+dur) ثانیه را به صدای تک‌کاناله تبدیل می‌کند (پسوند dst فرمت را تعیین می‌کند؛ صدای ویدیو هم جدا می‌شود).
-    side=True: «حذف کانال مرکز» (L−R)؛ صدای گوینده/ویس‌اُور که وسطِ میکس است کم می‌شود و موزیکِ استریو می‌ماند (فقط برای منبع استریو)."""
+    side=True: «حذف کانال مرکز» (L−R)؛ صدای گوینده/ویس‌اُور که وسطِ میکس است کم می‌شود و موزیکِ استریو می‌ماند (فقط برای منبع استریو).
+    شکست همیشه با دلیلش (rc / حجم خروجی / stderr ffmpeg) لاگ می‌شود؛ قبلاً بی‌صدا False برمی‌گشت."""
     ff = _song_ffmpeg_bin()
     if not ff:
+        logger.info(f"[SONG-AUDIO] برش{tag}: ffmpeg پیدا نشد")
         return False
     cmd = [ff, "-nostdin", "-y", "-loglevel", "error", "-ss", str(start), "-i", src, "-t", str(dur), "-vn"]
     if side:
@@ -31618,35 +31646,72 @@ def _song_ffmpeg_cut(src: str, dst: str, start: int, dur: int, side: bool = Fals
     else:
         cmd += ["-ac", "1"]
     cmd += ["-ar", str(ar), dst]
+    _t0 = time.monotonic()
     try:
         p = subprocess.run(cmd, capture_output=True, timeout=45)
     except Exception as e:
-        logger.info(f"[SONG-AUDIO] ffmpeg: {_err_cause(e)}")
+        logger.info(f"[SONG-AUDIO] برش{tag}: ffmpeg {_err_cause(e)}")
         return False
-    return p.returncode == 0 and os.path.isfile(dst) and os.path.getsize(dst) > 4000
+    sz = os.path.getsize(dst) if os.path.isfile(dst) else -1
+    ok = p.returncode == 0 and sz > 4000
+    if not ok:
+        err = (p.stderr or b"").decode("utf-8", "replace").strip().replace("\n", " | ")[-240:]
+        logger.info(f"[SONG-AUDIO] برش{tag} شکست: rc={p.returncode} خروجی={sz}B ({time.monotonic() - _t0:.2f}s) ← {err or 'بدون stderr'}")
+    return ok
 
 
-def _song_probe(path: str):
-    """(مدت ثانیه یا 0، استریو؟) از خروجی «ffmpeg -i» (ffprobe لازم نیست)."""
+def _song_probe_info(path: str):
+    """(مدت ثانیه یا 0، استریو؟، ترکِ صوتی دارد؟) از خروجی «ffmpeg -i» (ffprobe لازم نیست). اگر ffmpeg نبود: (0, False, None)."""
     ff = _song_ffmpeg_bin()
     if not ff:
-        return 0.0, False
+        return 0.0, False, None
     try:
         p = subprocess.run([ff, "-nostdin", "-hide_banner", "-i", path], capture_output=True, text=True, timeout=20)
         info = (p.stderr or "") + (p.stdout or "")
     except Exception:
-        return 0.0, False
+        return 0.0, False, None
     dur = 0.0
     m = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", info)
     if m:
         dur = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))
     stereo = bool(re.search(r"Audio:.*?Hz,\s*(?:stereo|2 channels|5\.1|7\.1)", info))
-    return dur, stereo
+    has_audio = bool(re.search(r"Stream #\S+.*?:\s*Audio:", info))
+    return dur, stereo, has_audio
+
+
+def _song_probe(path: str):
+    """(مدت ثانیه یا 0، استریو؟) — همان رابطِ قبلی (چند جای دیگر از آن استفاده می‌کنند)."""
+    d, s, _a = _song_probe_info(path)
+    return d, s
+
+
+def _song_wav_level(path: str):
+    """(RMS به dBFS، اوج 0..1) برای یک wav ‌16bit؛ (None, None) اگر خوانده نشد. فقط برای لاگ/رد کردنِ بازهٔ سکوت."""
+    try:
+        import wave
+        import array
+        import math
+        with wave.open(path, "rb") as w:
+            if w.getsampwidth() != 2:
+                return None, None
+            raw = w.readframes(min(w.getnframes(), w.getframerate() * 30))
+        a = array.array("h")
+        a.frombytes(raw[: len(raw) // 2 * 2])
+        if not a:
+            return None, None
+        s = a[:: max(1, len(a) // 60000)]
+        pk = max(abs(x) for x in s) / 32768.0
+        rms = math.sqrt(sum(x * x for x in s) / len(s)) / 32768.0
+        return (20 * math.log10(rms) if rms > 0 else -120.0), pk
+    except Exception:
+        return None, None
 
 
 def _song_audd(path: str):
     with open(path, "rb") as _fh:
         r = requests.post("https://api.audd.io/", data={"api_token": _AUDD_TOKEN}, files={"file": _fh}, timeout=45)
+    if r.status_code != 200:
+        logger.info(f"[SONG-AUDIO] AudD HTTP {r.status_code}: {(r.text or '')[:120]!r}")
     d = r.json() if r.content else {}
     if not isinstance(d, dict):
         return None
@@ -31662,7 +31727,8 @@ def _song_audd(path: str):
 def _song_shazam(path: str):
     try:
         from shazamio import Shazam
-    except Exception:
+    except Exception as e:
+        logger.warning(f"[SONG-AUDIO] import shazamio شکست خورد: {_err_cause(e)}")
         return None
     import asyncio as _aio
     try:
@@ -31696,13 +31762,17 @@ _SONG_LYR_FALLBACK = os.environ.get("SONG_LYRICS_FALLBACK", "1").strip().lower()
 
 
 def _song_fingerprint(path: str):
-    """یک فایل صوتی کوتاه → (آهنگ, خواننده) با AudD (اگر توکن هست) و بعد shazamio؛ یا None."""
+    """یک فایل صوتی کوتاه → (آهنگ, خواننده) با AudD (اگر توکن هست) و بعد shazamio؛ یا None.
+    نتیجهٔ واقعیِ هر موتور (match / nomatch / استثنا + زمان) لاگ می‌شود."""
     for fn in (_song_shazam,) + ((_song_audd,) if _AUDD_TOKEN else ()):      # اولویت اول: شزم؛ AudD فقط فالبک
+        _t1 = time.monotonic()
         try:
             r = fn(path)
         except Exception as e:
-            logger.info(f"[SONG-AUDIO] {fn.__name__}: {_err_cause(e)}")
+            logger.info(f"[SONG-AUDIO] {fn.__name__} استثنا ({time.monotonic() - _t1:.1f}s): {_err_cause(e)}")
             r = None
+        else:
+            logger.info(f"[SONG-AUDIO] {fn.__name__} → {'match' if r else 'nomatch'} ({time.monotonic() - _t1:.1f}s)")
         if r:
             return r
     return None
@@ -31734,23 +31804,28 @@ def _song_plan_windows(dur: float, stereo: bool) -> list:
 
 def _song_lyrics_route(path: str, tmpd: str, dur: float):
     """وقتی اثرانگشت جواب نداد: جمینی فقط «خوانده‌شده/خوانده‌شدهٔ آواز» را می‌نویسد و همان خط‌لولهٔ تأییدشدهٔ بیت‌یاب
-    (اپل‌موزیک ← متن آهنگ ← وب) آن را راستی‌آزمایی می‌کند. فقط جواب مطمئن برمی‌گردد؛ هیچ حدسی نیست."""
+    (اپل‌موزیک ← متن آهنگ ← وب) آن را راستی‌آزمایی می‌کند. فقط جواب مطمئن برمی‌گردد؛ هیچ حدسی نیست.
+    هر خروجِ None دلیلش را لاگ می‌کند (قبلاً بی‌صدا بود و در لاگ «0.1s فاصله» می‌ماند)."""
     if not _SONG_LYR_FALLBACK or not _SONG_LOOKUP_ON:
+        logger.info(f"[SONG-AUDIO] متن‌خوانی غیرفعال است (SONG_LYRICS_FALLBACK={_SONG_LYR_FALLBACK} SONG_LOOKUP={_SONG_LOOKUP_ON})")
         return None
+    _t0 = time.monotonic()
     start = 0
     if dur and dur > 70:
         start = int(max(0, dur * 0.25))
     clip = os.path.join(tmpd, "lyr.wav")
-    if not _song_ffmpeg_cut(path, clip, start, 50, ar=16000):
+    if not _song_ffmpeg_cut(path, clip, start, 50, ar=16000, tag="[lyrics]"):
+        logger.info("[SONG-AUDIO] متن‌خوانی: برش صدا ممکن نشد (دلیل در خط قبلی)")
         return None
     try:
         with open(clip, "rb") as fh:
             raw = fh.read()
         txt = _vx_clean(_voice_gemini(raw, "audio/wav", "lyrics"), "text")
     except Exception as e:
-        logger.info(f"[SONG-AUDIO] متن‌خوانی جمینی: {_err_cause(e)}")
+        logger.info(f"[SONG-AUDIO] متن‌خوانی جمینی: {_err_cause(e)} ({time.monotonic() - _t0:.1f}s)")
         return None
     if not txt or "[NONE]" in txt[:40].upper() or _VOICE_NO_SPEECH in txt[:80]:
+        logger.info(f"[SONG-AUDIO] متن‌خوانی جمینی: کلامی تشخیص داده نشد ({time.monotonic() - _t0:.1f}s) {str(txt)[:40]!r}")
         return None
     lines = [re.sub(r"\s+", " ", ln).strip(" \t-–—•*«»\"'") for ln in txt.split("\n")]
     lines = [ln for ln in lines if 3 <= len(ln.split()) <= 14]
@@ -31764,6 +31839,7 @@ def _song_lyrics_route(path: str, tmpd: str, dur: float):
                 cands.append(two)
         if len(cands) >= 3:
             break
+    logger.info(f"[SONG-AUDIO] متن‌خوانی جمینی: {len(lines)} خطِ مناسب، {len(cands)} بیتِ کاندید ({time.monotonic() - _t0:.1f}s)")
     for ph in cands[:3]:
         try:
             ans = _song_identify_phrase(ph, ph)
@@ -31776,31 +31852,48 @@ def _song_lyrics_route(path: str, tmpd: str, dur: float):
         if t and a:
             logger.info(f"[SONG-AUDIO] از روی متنِ خوانده‌شده پیدا شد: {a!r} / {t!r} (بیت {ph[:40]!r})")
             return t, a, "lyrics"
+    logger.info(f"[SONG-AUDIO] متن‌خوانی: هیچ بیتی تأیید نشد ({time.monotonic() - _t0:.1f}s)")
     return None
 
 
 def _song_identify_audio_file(path: str):
     """فایل صوتی/تصویری → (آهنگ, خواننده[, روش]) یا None.
     1) چند بازهٔ کوتاه پخش‌شده روی کل ویدیو (و بازه‌های «حذف کانال مرکز» برای ویدیوی گوینده‌دار) با AudD/shazamio؛
-    2) اگر نشد: متنِ خوانده‌شده را جمینی می‌نویسد و با بیت‌یابِ تأییدشده راستی‌آزمایی می‌شود."""
+    2) اگر نشد: متنِ خوانده‌شده را جمینی می‌نویسد و با بیت‌یابِ تأییدشده راستی‌آزمایی می‌شود.
+    «N بازه» در لاگ حالا شفاف است: برش‌موفق / برش‌ناموفق / بی‌صدا (و فقط برش‌موفق‌ها به موتور رفته‌اند)."""
     import tempfile as _tf
     import shutil as _sh
     tmpd = _tf.mkdtemp(prefix="songid_")
     t0 = time.monotonic()
     try:
         raw_ok = os.path.getsize(path) <= 9_500_000
-        dur, stereo = _song_probe(path)
+        dur, stereo, has_audio = _song_probe_info(path)
         wins = _song_plan_windows(dur, stereo)
-        logger.info(f"[SONG-AUDIO] مدت={dur:.0f}s استریو={stereo} بازه‌ها={len(wins)}")
-        tried = 0
+        logger.info(f"[SONG-AUDIO] مدت={dur:.0f}s استریو={stereo} ترکِ‌صوتی={has_audio} بازه‌ها={len(wins)} "
+                    f"فایل={os.path.basename(path)} ({os.path.getsize(path) // 1024}KB)")
+        if has_audio is False:
+            logger.warning("[SONG-AUDIO] فایل هیچ ترکِ صوتی ندارد (ویدیوی فقط‌تصویر)؛ شنیدن ممکن نیست")
+            return None
+        tried = cut_fail = silent = 0
         for ss, ln, mode in wins:
             if time.monotonic() - t0 > _SONG_ID_BUDGET:
+                logger.info("[SONG-AUDIO] سقفِ زمانِ اثرانگشت‌گیری تمام شد")
                 break
             cand = os.path.join(tmpd, f"w{ss}_{mode}.wav")
-            if not _song_ffmpeg_cut(path, cand, ss, ln, side=(mode == "side")):
+            _tag = f"[{ss}s/{mode}]"
+            if not _song_ffmpeg_cut(path, cand, ss, ln, side=(mode == "side"), tag=_tag):
+                cut_fail += 1
                 if ss == 0 and mode == "mono" and raw_ok and not _song_ffmpeg_bin():
                     cand = path                         # ffmpeg نیست: خودِ فایل (AudD فایل خام را هم می‌پذیرد)
                 else:
+                    continue
+            if cand != path:
+                lvl, pk = _song_wav_level(cand)
+                logger.info(f"[SONG-AUDIO] بازه {_tag}: {os.path.getsize(cand) // 1024}KB "
+                            f"سطح={'?' if lvl is None else f'{lvl:.1f}dBFS'} اوج={'?' if pk is None else f'{pk:.2f}'}")
+                if lvl is not None and lvl < -65:
+                    silent += 1
+                    logger.info(f"[SONG-AUDIO] بازه {_tag}: عملاً سکوت؛ به موتور فرستاده نشد")
                     continue
             tried += 1
             r = _song_fingerprint(cand)
@@ -31809,7 +31902,8 @@ def _song_identify_audio_file(path: str):
                 return r
             if cand == path:
                 break
-        logger.info(f"[SONG-AUDIO] اثرانگشت جواب نداد ({tried} بازه، {time.monotonic() - t0:.0f}s)")
+        logger.info(f"[SONG-AUDIO] اثرانگشت جواب نداد (بازه‌ها={len(wins)} | به‌موتور‌رفته={tried} | برش‌ناموفق={cut_fail} | "
+                    f"بی‌صدا={silent} | {time.monotonic() - t0:.2f}s)")
         return _song_lyrics_route(path, tmpd, dur)
     finally:
         _sh.rmtree(tmpd, ignore_errors=True)
@@ -31818,13 +31912,20 @@ def _song_identify_audio_file(path: str):
 def _song_ig_fetch_video(url: str, outdir: str) -> str:
     """ریل/پست اینستاگرام → فایل ویدیو با همان استخراج‌گرِ دانلودرِ ربات (embed / HTML / yt-dlp)؛ بدون نیاز به کوکی.
     قبلاً آهنگ‌یاب فقط yt-dlp را مستقیم روی لینک اینستا اجرا می‌کرد که بدون کوکی تقریباً همیشه «login required» می‌داد."""
+    _t_ig = time.monotonic()
     try:
         items, _cap, aud = _ig_resolve(url)
     except Exception as e:
         logger.info(f"[SONG-AUDIO] _ig_resolve: {_err_cause(e)}")
         return ""
+    try:
+        if _cap:
+            _SONG_CAPTION_HINT[url] = _cap
+    except Exception:
+        pass
     vids = [it for it in (items or []) if it.get("type") == "video" and it.get("url") and not it.get("cover")]
     if not vids:
+        logger.info(f"[SONG-AUDIO] _ig_resolve فایل ویدیو نداد (کاور/خالی) بعد از {time.monotonic() - _t_ig:.1f}s")
         return ""
     deadline = time.monotonic() + 60
     path = os.path.join(outdir, "a.mp4")
@@ -31842,19 +31943,20 @@ def _song_ig_fetch_video(url: str, outdir: str) -> str:
     return path
 
 
-def _song_download_audio(url: str, outdir: str):
+def _song_has_audio(path: str) -> bool:
+    """فایل ترکِ صوتی دارد؟ اگر ffmpeg نبود (نامعلوم) True فرض می‌شود."""
+    try:
+        a = _song_probe_info(path)[2]
+    except Exception:
+        a = None
+    return True if a is None else bool(a)
+
+
+def _song_ytdlp_fetch(url: str, outdir: str):
     """صدای لینک را با yt-dlp می‌گیرد (فقط صدا؛ حجم کم). مسیر فایل یا None."""
     import glob as _glob
     import importlib.util as _iu
     import shutil as _sh
-    try:
-        _h0 = (urllib.parse.urlparse(url).hostname or "").lower()
-    except Exception:
-        _h0 = ""
-    if _h0 in ("instagram.com", "instagr.am") or _h0.endswith(".instagram.com"):
-        _p0 = _song_ig_fetch_video(url, outdir)
-        if _p0:
-            return _p0
     if _iu.find_spec("yt_dlp") is not None:
         base = [sys.executable, "-m", "yt_dlp"]
     elif _sh.which("yt-dlp"):
@@ -31862,12 +31964,14 @@ def _song_download_audio(url: str, outdir: str):
     else:
         logger.warning("[SONG-AUDIO] yt-dlp نصب نیست (pip install yt-dlp)")
         return None
+    # bestaudio* = بهترین فرمتی که «صدا» دارد (حتی ویدیوی ترکیبی)؛ بدون آن گاهی فقط ویدیوی بی‌صدا می‌آمد
     cmd = base + ["--no-playlist", "--no-warnings", "--quiet", "--no-progress", "--socket-timeout", "15", "--retries", "1",
-                  "--max-filesize", str(_SONG_AUDIO_MAX_BYTES), "-f", "bestaudio/best", "--write-info-json",
+                  "--max-filesize", str(_SONG_AUDIO_MAX_BYTES), "-f", "bestaudio/bestaudio*/best", "--write-info-json",
                   "-o", os.path.join(outdir, "a.%(ext)s")]
     if _YTDLP_COOKIES and os.path.isfile(_YTDLP_COOKIES):
         cmd += ["--cookies", _YTDLP_COOKIES]
     cmd += ["--", url]
+    _t0 = time.monotonic()
     try:
         p = subprocess.run(cmd, capture_output=True, text=True, timeout=80)
     except Exception as e:
@@ -31877,11 +31981,56 @@ def _song_download_audio(url: str, outdir: str):
                    key=os.path.getsize, reverse=True)
     if not files:
         err = (p.stderr or "")[-300:].replace("\n", " ")
-        logger.info(f"[SONG-AUDIO] دانلود نشد: {err}")
+        logger.info(f"[SONG-AUDIO] دانلود نشد ({time.monotonic() - _t0:.1f}s): {err}")
         if re.search(r"login|cookies|rate-limit|empty media", err, re.I) and not _YTDLP_COOKIES:
             logger.warning("[SONG-AUDIO] اینستاگرام لاگین می‌خواهد؛ YTDLP_COOKIES را در .env بگذار")
         return None
-    return files[0]
+    with_audio = [f for f in files if _song_has_audio(f)]
+    pick = (with_audio or files)[0]
+    logger.info(f"[SONG-AUDIO] yt-dlp {time.monotonic() - _t0:.1f}s ← {os.path.basename(pick)} "
+                f"({os.path.getsize(pick) // 1024}KB، ترکِ‌صوتی={'دارد' if with_audio else 'ندارد'})")
+    return pick
+
+
+def _song_download_audio(url: str, outdir: str):
+    """صدای لینک → مسیر فایل یا None. اینستاگرام: استخراج‌گرِ دانلودر و yt-dlp «هم‌زمان» اجرا می‌شوند و اولین فایلِ
+    دارای صدا برنده است (قبلاً اول استخراج‌گر 5 تا 6 ثانیه معطل می‌شد و بعد yt-dlp شروع می‌کرد)."""
+    try:
+        _h0 = (urllib.parse.urlparse(url).hostname or "").lower()
+    except Exception:
+        _h0 = ""
+    if not (_h0 in ("instagram.com", "instagr.am") or _h0.endswith(".instagram.com")):
+        return _song_ytdlp_fetch(url, outdir)
+    import concurrent.futures as _cf
+    igdir = os.path.join(outdir, "ig")
+    os.makedirs(igdir, exist_ok=True)
+    t0 = time.monotonic()
+    ex = _cf.ThreadPoolExecutor(max_workers=2)
+    futs = {ex.submit(_song_ig_fetch_video, url, igdir): "extractor", ex.submit(_song_ytdlp_fetch, url, outdir): "yt-dlp"}
+    fallback = None
+    try:
+        pending = set(futs)
+        while pending:
+            done, pending = _cf.wait(pending, return_when=_cf.FIRST_COMPLETED, timeout=100)
+            if not done:
+                break
+            for f in done:
+                try:
+                    p = f.result()
+                except Exception as e:
+                    logger.info(f"[SONG-AUDIO] دانلود/{futs[f]}: {_err_cause(e)}")
+                    p = None
+                if not p:
+                    logger.info(f"[SONG-AUDIO] دانلود/{futs[f]}: فایلی نداد ({time.monotonic() - t0:.1f}s)")
+                    continue
+                if _song_has_audio(p):
+                    logger.info(f"[SONG-AUDIO] دانلود/{futs[f]} برنده شد ({time.monotonic() - t0:.1f}s)")
+                    return p
+                logger.info(f"[SONG-AUDIO] دانلود/{futs[f]}: فایلِ بی‌صدا داد؛ منتظرِ دیگری ({time.monotonic() - t0:.1f}s)")
+                fallback = fallback or p
+    finally:
+        ex.shutdown(wait=False)
+    return fallback
 
 
 def _song_audio_from_url(url: str):
@@ -32112,16 +32261,49 @@ def _song_link_meta_answer(url: str) -> str:
                 for ua in (_LR_UA_BROWSER, _LR_UA_SOCIAL):
                     if time.monotonic() > deadline:
                         break
+                    _tf = time.monotonic()
                     _f, ct, data, err = _lr_get(cu, deadline, _LR_MAX_HTML, ua=ua)
                     if err or not data:
+                        logger.info(f"[SONG] متادیتا: {cu[-48:]} ({'browser' if ua == _LR_UA_BROWSER else 'social'}) "
+                                    f"خطا={str(err)[:60]!r} ({time.monotonic() - _tf:.1f}s)")
                         continue
-                    t, a = _song_link_music(_lr_decode(data, ct), (mc.group(2) if mc else ""), host)
+                    _htm = _lr_decode(data, ct)
+                    t, a = _song_link_music(_htm, (mc.group(2) if mc else ""), host)
                     if t:
                         logger.info(f"[SONG] لینک {host} ← {a!r} / {t!r}")
                         return _song_head(t, a) + "\n(اسم آهنگی که خودِ سازندهٔ ویدیو ثبت کرده)"
+                    _nd = _song_node_from_html(_htm)
+                    logger.info(f"[SONG] متادیتا: {cu[-48:]} ({len(data) // 1024}KB) آهنگِ ثبت‌شده‌ای ندارد "
+                                f"(گرهٔ پست={'بله' if _nd else 'خیر'}) ({time.monotonic() - _tf:.1f}s)")
+                    if isinstance(_nd, dict) and mc and str(_nd.get("shortcode") or _nd.get("code") or "") == mc.group(2):
+                        deadline = 0.0       # گرهٔ خودِ همین پست خوانده شد و آهنگ ندارد؛ بقیهٔ embedها همین را می‌گویند
     except Exception as e:
         logger.info(f"[SONG] خواندن لینک ناموفق: {_err_cause(e)}")
     return ""
+
+
+_SONG_CAP_MARK_RE = re.compile(
+    r"^[\s\W_]*(?:[\U0001F3B5\U0001F3B6\U0001F3A7\U0001F3BC\u266B\u266A]|"
+    r"(?:آهنگ|اهنگ|موزیک|ترانه|music|song|sound|track|audio)\s*[:：\-–])\s*(.{3,120})$", re.I | re.M)
+
+
+def _song_caption_clue(url: str) -> str:
+    """بعد از miss: اگر کپشن خطی با نشانهٔ صریحِ آهنگ دارد («🎵 اسم - خواننده» / «آهنگ: …»)، همان را «ادعای کپشن»
+    نشان می‌دهد. تأییدشده نیست، پس عبارتِ «مطمئن نیستم» دارد تا هیچ‌وقت خودکار فایلش فرستاده نشود."""
+    try:
+        cap = _SONG_CAPTION_HINT.get(url) or ""
+        m = _SONG_CAP_MARK_RE.search(cap) if cap else None
+        if not m:
+            logger.info(f"[SONG] کپشن سرنخِ آهنگ نداشت ({len(cap)} حرف)")
+            return ""
+        clue = re.sub(r"\s+", " ", m.group(1)).strip(" \t-–—•*«»\"'")
+        if len(clue) < 3 or clue.lower().startswith(("original audio", "original sound", "صدای اصلی")):
+            return ""
+        logger.info(f"[SONG] سرنخِ کپشن: {clue!r}")
+        return (f"با گوش‌دادن نتونستم شناسایی‌اش کنم، ولی تو کپشن نوشته «{clue}». "
+                "این فقط ادعای کپشنه و از روی صدا تأیید نشد؛ مطمئن نیستم همین باشه.")
+    except Exception:
+        return ""
 
 
 def _song_from_link(url: str) -> str:
@@ -32137,9 +32319,14 @@ def _song_from_link(url: str) -> str:
     logger.info(f"[SONG-AUDIO] لینک → {_st}" + (f" {_dt}" if _dt else ""))
     if _st == "ok" and _dt:
         return _song_audio_reply(_st, _dt)
+    _tm = time.monotonic()
     meta = _song_link_meta_answer(url)
+    logger.info(f"[SONG] متادیتای صفحه: {'پیدا شد' if meta else 'چیزی ثبت نشده'} ({time.monotonic() - _tm:.1f}s)")
     if meta:
         return meta
+    clue = _song_caption_clue(url)
+    if clue:
+        return clue
     return _song_audio_reply(_st, _dt)
 
 
@@ -33167,6 +33354,10 @@ def _mlink_format(links: dict, meta: dict, want, sq: str) -> str:
             lines.append(f"{e} {n}: {esc(links[p])}")
         else:
             miss.append(f"{e} {n}: {_MLINK_SEARCH_URL[p].format(q=qs)}")
+    for p in links:                            # پلتفرمِ پیداشده ولی خارج از want (مثلاً دیزر از song.link) هم نشان داده شود
+        if p not in want and p in names and links.get(p):
+            e, n = names[p]
+            lines.append(f"{e} {n}: {esc(links[p])}")
     if miss:
         lines.append(("\n" if links else "") + ("لینک دقیق این‌ها رو پیدا نکردم و لینک اشتباه هم نمی‌دم؛ اینجا جستجو کن:"
                                                   if links else
@@ -49374,7 +49565,7 @@ def _ig_resolve(url: str) -> tuple:
     def _left() -> int:
         return int(t_end - time.monotonic())
 
-    work_url = url
+    work_url = _ig_clean_post_url(url)      # رهگیرها (?gwpx= / ?igsh=) به yt-dlp و دانلودر نرسد؛ کلیدِ کش همان url اصلی می‌ماند
     info = _ig_parse(url)
     if info.get("kind") == "share":
         ex = _ig_expand_share(url)
@@ -57719,7 +57910,7 @@ def _ai_light_json(system_prompt: str, user_block: str, timeout: float, max_toke
                     content = _ai_strip_think(content or "")
                     d = _light_json_extract(content)
                     if d is not None:
-                        if _agent_gem and "lite" in model.lower() and (_why or not _ai_agent_decoupled()):
+                        if _agent_gem and "lite" in model.lower() and (_why or not (_ai_agent_decoupled() or (os.environ.get("AGENT_GEMINI_MODELS", "") or "").strip())):
                             logger.warning(f"[AGENT-LITE] تصمیمِ عامل روی {model} (آخرین فالبک) گرفته شد؛ مدل‌های کامل چرا کنار رفتند: "
                                            f"{' | '.join(_why) or 'در لیست مدلِ کامل نبود'}")
                         return d
@@ -61508,6 +61699,48 @@ _FULLSONG_MIN_SOFT_BYTES = 600_000
 _FS_DUR_TOL_SEC = _env_int_simple("FULL_SONG_DUR_TOL_SEC", 35, 3, 120)
 # سقفِ زمانیِ «هر دانلودِ» _fam_direct_mp3 در FULLSONG-WEB: یک سایتِ کند (مثل rokna.net) کلِ بودجهٔ باقی‌مانده را نبلعد
 _FS_WEB_DL_CAP_SEC = _env_int_simple("FULL_SONG_WEB_DL_CAP_SEC", 8, 3, 60)
+# سقفِ تعدادِ دانلود در FULLSONG-WEB (قبلاً 11 فایلِ هش‌شدهٔ aparat پشت‌سرهم ~19s می‌سوزاند)
+_FS_WEB_MAX_DL = _env_int_simple("FULL_SONG_WEB_MAX_DL", 6, 2, 15)
+# سقفِ زمانِ مرحلهٔ خواندنِ صفحه‌ها (موازی)؛ قبلاً ~13.5s پشت‌سرهم
+_FS_WEB_PAGES_SEC = _env_int_simple("FULL_SONG_WEB_PAGES_SEC", 7, 3, 20)
+# اگر در یک صفحه بیش از این‌قدر لینکِ هش‌شده بود (سایدبار/پیشنهادی‌ها)، فقط own/ابتدایی‌ها نگه داشته می‌شوند
+_FS_WEB_HASHED_PAGE_LIMIT = 10
+_FS_WEB_HASHED_KEEP = 3
+
+
+def _fs_hashed_name(fname: str) -> bool:
+    """نامِ فایلِ هش‌شدهٔ CDN (مثل «am-3f9a…c1.mp3»): نه نامِ خواننده دارد نه آهنگ."""
+    try:
+        stem = urllib.parse.unquote(str(fname or "")).strip()
+    except Exception:
+        stem = str(fname or "").strip()
+    stem = re.sub(r"\.[A-Za-z0-9]{2,4}$", "", stem)
+    if not stem or re.search(r"[\u0600-\u06FF\s]", stem):
+        return False
+    toks = [t for t in re.split(r"[-_.]", stem) if t]
+    longest = max((len(t) for t in toks), default=0)
+    words = [t for t in toks if t.isalpha() and len(t) >= 3]
+    if longest < 16 or len(words) > 1:
+        return False
+    return any(len(t) >= 16 and re.search(r"\d", t) and re.search(r"[A-Za-z]", t) for t in toks)
+
+
+def _fs_limit_hashed(items, page_url=""):
+    """خروجیِ _fam_media_links ← اگر صفحه بیش از _FS_WEB_HASHED_PAGE_LIMIT لینکِ هش‌شده داشت (سایدبار/پیشنهادی‌ها)،
+    فقط چند لینکِ own (یا ابتدایی) از هش‌شده‌ها نگه داشته می‌شود؛ لینک‌های نام‌دار دست‌نخورده می‌مانند."""
+    items = list(items or [])
+
+    def _u(m):
+        return str((m.get("url") if isinstance(m, dict) else m) or "")
+    hs = [m for m in items if _fs_hashed_name(_fam_fname_of(_u(m)) or "")]
+    if len(hs) <= _FS_WEB_HASHED_PAGE_LIMIT:
+        return items
+    keep = [m for m in hs if isinstance(m, dict) and m.get("own")][:_FS_WEB_HASHED_KEEP] or hs[:_FS_WEB_HASHED_KEEP]
+    keep_ids = {id(m) for m in keep}
+    hs_ids = {id(m) for m in hs}
+    out = [m for m in items if id(m) not in hs_ids or id(m) in keep_ids]
+    logger.info(f"[FULLSONG-WEB] {_fam_host(page_url)}: {len(hs)} لینکِ هش‌شده ⇒ فقط {len(keep)} تا نگه داشته شد (سایدبار/پیشنهادی‌ها حذف)")
+    return out
 
 
 def _fs_ref_duration(hit) -> float:
@@ -61576,7 +61809,8 @@ def _fullsong_bad_file(s, want_variant: bool = False) -> bool:
     return bool((_FULLSONG_BAD_FILE_NOVARIANT_RE if want_variant else _FULLSONG_BAD_FILE_RE).search(str(s or "")))
 
 
-def _fullsong_web_full(titles, artists, tmpd, deadline, ref_dur: float = 0.0, cancel=None, ref_soft: bool = False):
+def _fullsong_web_full(titles, artists, tmpd, deadline, ref_dur: float = 0.0, cancel=None, ref_soft: bool = False,
+                       weak_sink=None):
     """«نتیجهٔ اپل/شناسایی را ببر سرچ کن» ← فایلِ کاملِ آهنگ از وب.
 
     تضمینِ «نسخهٔ کامل بودن»:
@@ -61676,6 +61910,24 @@ def _fullsong_web_full(titles, artists, tmpd, deadline, ref_dur: float = 0.0, ca
         return re.sub(_FAM_SEP_RE, " ", _fam_norm_txt(s)).strip()
 
     _clean_norm = [n for n in (_wn(c) for c in q_titles) if len(n) >= 4]
+    # خواندنِ صفحه‌ها موازی و با سقفِ زمانی (قبلاً ۱۲ صفحه پشت‌سرهم ≈ 13.5s)؛ پردازش بعد از آن به ترتیبِ اولویت
+    _pg_dead = min(deadline - 12, time.monotonic() + _FS_WEB_PAGES_SEC)
+    _pre_pages = {}
+    _need_pg = [_pu for _pu, _pt in urls[:12] if not _FAM__DIRECT_AUDIO_RE.match(_pu)]
+    if _need_pg and _pg_dead > time.monotonic():
+        from concurrent.futures import ThreadPoolExecutor as _TPE_pg, wait as _wait_pg
+        _pgx = _TPE_pg(max_workers=min(5, len(_need_pg)))
+        try:
+            _pf = {_pgx.submit(lambda _x=_pu: _fam_fetch_page(_x, "", min(deadline, _pg_dead))): _pu for _pu in _need_pg}
+            _pdone, _pnot = _wait_pg(list(_pf), timeout=max(0.5, _pg_dead - time.monotonic()))
+            for _pfut in _pdone:
+                try:
+                    _pre_pages[_pf[_pfut]] = _pfut.result()
+                except BaseException as e:
+                    logger.info(f"[FULLSONG-WEB] صفحه خطا :: {_err_cause(e)}")
+        finally:
+            _pgx.shutdown(wait=False)
+        logger.info(f"[FULLSONG-WEB] صفحه‌ها موازی: {len(_pre_pages)}/{len(_need_pg)} در سقفِ {_FS_WEB_PAGES_SEC}s")
     for u, txt in urls[:12]:
         if time.monotonic() > deadline - 12 or (cancel is not None and cancel.is_set()):
             break
@@ -61683,7 +61935,7 @@ def _fullsong_web_full(titles, artists, tmpd, deadline, ref_dur: float = 0.0, ca
             if _FAM__DIRECT_AUDIO_RE.match(u):
                 cands.append((u, "", txt, u))
                 continue
-            st, html = _fam_fetch_page(u, "", deadline)
+            st, html = _pre_pages.get(u) or (0, "")
             if not (st == 200 and html):
                 continue
             meta = _fam_parse_page_meta(html)
@@ -61694,7 +61946,7 @@ def _fullsong_web_full(titles, artists, tmpd, deadline, ref_dur: float = 0.0, ca
             _is_strong = ("دانلود آهنگ" in _pt) and any((" " + n + " ") in (_pt + _pu) for n in _clean_norm)
             if _is_strong:
                 logger.info(f"[FULLSONG-WEB] صفحهٔ دانلودِ همین آهنگ: {_fam_host(u)}")
-            for m in (_fam_media_links(html, u) or []):
+            for m in _fs_limit_hashed(_fam_media_links(html, u) or [], u):
                 mu = m.get("url") if isinstance(m, dict) else m
                 if not mu:
                     continue
@@ -61712,16 +61964,18 @@ def _fullsong_web_full(titles, artists, tmpd, deadline, ref_dur: float = 0.0, ca
     _re320 = re.compile(r"(?<!\d)320(?!\d)")
 
     def _ckey(c):
+        # لینک‌های نام‌دار (نامِ فایل واقعی) همیشه قبل از هش‌های CDN (am-…mp3)؛ درونِ هر گروه ترتیبِ قبلی
         try:
             _mu = c[0]
             _q = -_fam_quality(_mu)
+            _h = 1 if _fs_hashed_name(_fam_fname_of(_mu) or "") else 0
             if _mu in _strong:
                 _fn = _fam_fname_of(_mu) or ""
                 _rank = 0 if _fam_name_matches(_fn, t_match) else (1 if _re320.search(str(_mu).lower()) else 2)
-                return (0, _rank, _q)
-            return (1, 0, _q)
+                return (_h, 0, _rank, _q)
+            return (_h, 1, 0, _q)
         except Exception:
-            return (2, 0, 0)
+            return (2, 2, 0, 0)
 
     cands.sort(key=_ckey)
     # ── فیلترِ «کامل بودن» + «همین آهنگ بودن»
@@ -61734,6 +61988,8 @@ def _fullsong_web_full(titles, artists, tmpd, deadline, ref_dur: float = 0.0, ca
             _dbg.append(f"{str(label or '')[:45]!r}: {why}")
 
     _weak = None            # نامزدِ «خواننده تأییدنشده»: فقط اگر تا آخر نسخهٔ تأییدشده‌ای نیامد
+    _dl_n = 0               # تعدادِ دانلودهای شروع‌شده (سقف: _FS_WEB_MAX_DL)
+    _weak_near = 0          # weakهایی که مدتشان ±10s به مدتِ رسمی نزدیک است
     for mu, page_u, hay, src in cands:
         if time.monotonic() > deadline - 8 or (cancel is not None and cancel.is_set()):
             break
@@ -61779,6 +62035,10 @@ def _fullsong_web_full(titles, artists, tmpd, deadline, ref_dur: float = 0.0, ca
         # Referer=آدرسِ صفحه + User-Agent داخلِ _fam_direct_mp3 فرستاده می‌شود.
         # HTTP 200 + بالای ۵۰۰KB + غیر HTML ⇒ مستقیم قبول؛ زیرِ ۵۰۰KB (مثلاً تلفظِ دیکشنری) همیشه رد.
         # سقفِ اختصاصیِ هر دانلود: یک سایتِ کند (rokna.net) نباید کلِ بودجهٔ باقی‌مانده را بنبلعد؛ شکست/تایم‌اوت لاگ می‌شود
+        if _dl_n >= _FS_WEB_MAX_DL:
+            logger.info(f"[FULLSONG-WEB] سقفِ {_FS_WEB_MAX_DL} دانلود پر شد ⇒ توقف (بودجه روی هش‌های CDN نسوزد)")
+            break
+        _dl_n += 1
         _dl_dead = min(deadline, time.monotonic() + _FS_WEB_DL_CAP_SEC)
         _t_dl0 = time.monotonic()
         try:
@@ -61832,8 +62092,19 @@ def _fullsong_web_full(titles, artists, tmpd, deadline, ref_dur: float = 0.0, ca
             # ⇒ برندهٔ فوری نیست؛ تا پایان دنبالِ نسخهٔ بهتر می‌گردیم (بهترین رتبه نگه داشته می‌شود)
             logger.info(f"[FULLSONG-WEB] ≈ {host} · {size // 1024}KB · {dur:.0f}s · {fname[:50]!r} "
                         f"({_why_g or 'خواننده تأییدنشده'} ⇒ فقط fallback:{_conf})")
+            _wres = (path, t_all[0], (a_all[0] if a_all else ""), f"وب ({host})", _conf)
+            if weak_sink is not None:          # حتی اگر این تابع با TimeoutError کشته شود، _fullsong_fetch weak را می‌بیند
+                try:
+                    weak_sink(_wres, f"وب ({host})")
+                except Exception:
+                    pass
             if _weak is None or _FS_CONF_RANK.get(_conf, 2) < _FS_CONF_RANK.get(_weak[4], 2):
-                _weak = (path, t_all[0], (a_all[0] if a_all else ""), f"وب ({host})", _conf)
+                _weak = _wres
+            if ref_dur and dur and abs(dur - ref_dur) <= 10:
+                _weak_near += 1
+                if _weak_near >= 2:
+                    logger.info(f"[FULLSONG-WEB] ۲ نامزدِ weak با مدتِ نزدیکِ مرجع (±10s) ⇒ توقفِ دانلودها")
+                    break
             continue
         logger.info(f"[FULLSONG-WEB] ✔ {host} · {size // 1024}KB · {dur:.0f}s · {fname[:50]!r}"
                     f"{'' if hard_name else (' (صفحهٔ دانلود)' if _is_strong_c else ' (نرم)')}")
@@ -61858,7 +62129,7 @@ _FS_DIRECT_BUDGET_SEC = 22
 
 
 def _direct_fa_sites_fetch(artists, titles, clean_title, tmpd, deadline, ref_dur: float = 0.0, cancel=None,
-                           ref_soft: bool = False):
+                           ref_soft: bool = False, weak_sink=None):
     """سرچِ مستقیم روی سرچِ داخلیِ سایت‌های موزیکِ ایرانیِ وردپرسی (مستقل از Yahoo/Bing/DDG ⇒ بدونِ خطای 500).
 
     هر سایت موازی: GET https://<domain>/?s=<query> (timeout=6s) ← پست‌هایی که «کلِ عبارتِ clean_title»
@@ -62020,7 +62291,13 @@ def _direct_fa_sites_fetch(artists, titles, clean_title, tmpd, deadline, ref_dur
                         continue
                     logger.info(f"[DIRECT-SITE] {'✔' if _conf == 'confirmed' else '≈'} {dom} {mu} {size // 1024}KB "
                                 f"{_dur_g:.0f}s ({_conf})")
-                    return (dl[0], _t_out, _a_out, f"وب ({dom})", _conf)
+                    _dres = (dl[0], _t_out, _a_out, f"وب ({dom})", _conf)
+                    if weak_sink is not None and _conf in _FS_FALLBACK_CONFS:
+                        try:
+                            weak_sink(_dres, f"وب ({dom})")
+                        except Exception:
+                            pass
+                    return _dres
         logger.info(f"[DIRECT-SITE] {dom}: فایلِ قابل‌قبول نبود")
         return None
 
@@ -62293,7 +62570,10 @@ def _fullsong_fetch(names, persian_hint: bool = False, deadline: float = 0.0, ex
     # لاتین‌سازی نمی‌شود (_song_bilingual روی ورودیِ فارسی _song_latinize را صدا می‌زند ⇒ اسمِ توهمی لاتین می‌شد).
     _has_latin_t = any(_re_fs.search(r"[A-Za-z]", x or "") for x in titles)
     _has_latin_a = (not artists) or any(_re_fs.search(r"[A-Za-z]", x or "") for x in artists)
-    _skip_bi = bool(_has_latin_t and _has_latin_a and _fa_rx.search(titles[0] or ""))
+    _skip_bi = bool(_has_latin_t and _has_latin_a and (
+        _fa_rx.search(titles[0] or "")
+        or (any(_fa_rx.search(x or "") for x in titles)                       # نامِ فارسیِ استاندارد از AGENT/کش آمده
+            and (not artists or any(_fa_rx.search(x or "") for x in artists)))))
     try:                                                  # لاتین کنار اصلی (SoundCloud/IA/YouTube بیشتر لاتین‌اند) + فارسی کنار لاتین
         if _skip_bi:
             raise StopIteration
@@ -62310,6 +62590,10 @@ def _fullsong_fetch(names, persian_hint: bool = False, deadline: float = 0.0, ex
             artists.insert(0, bi["artist_fa"])
     except Exception:
         pass
+    if persian_hint:
+        # درخواستِ فارسی: نامِ فارسیِ استاندارد اول (سرچِ DIRECT-SITE / FULLSONG-WEB با titles[0] و اولین عنصرِ فارسی)؛ لاتین بعدش می‌ماند
+        titles.sort(key=lambda x: 0 if _fa_rx.search(x or "") else 1)         # sort پایدار
+        artists.sort(key=lambda x: 0 if _fa_rx.search(x or "") else 1)
     if not _FULLSONG_SEM.acquire(timeout=3):
         logger.info("[FULLSONG] مشغول است (دو دانلود هم‌زمان)")
         return None
@@ -62336,6 +62620,18 @@ def _fullsong_fetch(names, persian_hint: bool = False, deadline: float = 0.0, ex
         # اولویتِ اول (هم‌زمان): سرچِ مستقیمِ سایت‌های موزیکِ ایرانی (بدونِ Yahoo) + FULLSONG-WEB.
         # «مرورگر» با این دو هم‌زمان اجرا نمی‌شود (سهمیهٔ Yahoo را می‌سوزاند)؛ فقط اگر هیچ‌کدام فایلی ندادند fallback است.
         import threading as _thr_fs
+        # کالکشنِ مشترکِ weak بین DIRECT-SITE و FULLSONG-WEB: اگر future موقعِ پایانِ _hunt_left هنوز تمام نشده باشد،
+        # نامزدهای weakِ دانلودشده و مدت‌تأییدشده گم نمی‌شوند (قبلاً _weak محلیِ _fullsong_web_full می‌سوخت).
+        _weak_sink_lock = _thr_fs.Lock()
+        _weak_sink_list = []
+
+        def _weak_sink(_res, _lbl="وب"):
+            try:
+                with _weak_sink_lock:
+                    if _res and not any(str(x[0][0]) == str(_res[0]) for x in _weak_sink_list):
+                        _weak_sink_list.append((_res, _lbl))
+            except Exception:
+                pass
         _gate = {"done": 0, "hit": False}
         _gate_lock = _thr_fs.Lock()
         _gate_ev = _thr_fs.Event()
@@ -62364,9 +62660,9 @@ def _fullsong_fetch(names, persian_hint: bool = False, deadline: float = 0.0, ex
         _clean_t = next((_fs_clean_title(t) for t in titles if not _fa_rx.search(t or "")), "") \
             or _fs_clean_title(titles[0]) or titles[0]
         _plan.append(("سایت‌های موزیک ایرانی (جستجوی مستقیم)",
-                      _gated(lambda d=_sub("ds"): _direct_fa_sites_fetch(artists, titles, _clean_t, d, deadline, ref_dur, _cancel, ref_soft))))
+                      _gated(lambda d=_sub("ds"): _direct_fa_sites_fetch(artists, titles, _clean_t, d, deadline, ref_dur, _cancel, ref_soft, _weak_sink))))
         _plan.append(("وب (سرچِ نامِ اپل)",
-                      _gated(lambda d=_sub("wf"): _fullsong_web_full(titles, artists, d, deadline, ref_dur, _cancel, ref_soft))))
+                      _gated(lambda d=_sub("wf"): _fullsong_web_full(titles, artists, d, deadline, ref_dur, _cancel, ref_soft, _weak_sink))))
         if _exact_pair:
             # fallback: همان رشتهٔ اپل/دیزر/شزم در مرورگر — فقط بعد از تمام‌شدنِ DIRECT-SITE و FULLSONG-WEB بی‌نتیجه
             def _browser_fallback(d=_sub("br")):
@@ -62378,7 +62674,7 @@ def _fullsong_fetch(names, persian_hint: bool = False, deadline: float = 0.0, ex
             _plan.append(("مرورگر (fallback: عینِ نتیجهٔ اپل/دیزر/شزم)", _browser_fallback))
         # YouTube و SoundCloud عمداً حذف شدند (خواستِ کاربر): هیچ درخواستی به آن‌ها نمی‌رود و بودجه فقط صرفِ سرچِ وب می‌شود.
         # fa-music (سایت‌های ایرانی) فقط وقتی اسم/خواننده حرفِ فارسی دارد؛ برای آهنگِ کاملاً لاتین همهٔ تمرکز روی وب + مرورگر است.
-        if any(_fa_rx.search(x or "") for x in (titles + artists)):
+        if persian_hint or any(_fa_rx.search(x or "") for x in (titles + artists)):
             _plan.append((fa_label, lambda d=_sub("fa"): _fullsong_fa(titles, artists, d, deadline, _cancel)))
         else:
             logger.info("[FULLSONG] نامِ کاملاً لاتین ⇒ fa-music اجرا نمی‌شود؛ تمرکز روی وب/مرورگر")
@@ -62472,11 +62768,29 @@ def _fullsong_fetch(names, persian_hint: bool = False, deadline: float = 0.0, ex
                         return _out
             except Exception as e:
                 logger.info(f"[FULLSONG] پایانِ بودجه: {_err_cause(e) or type(e).__name__}")
+            # weakهایی که future‌شان قبل از پایانِ بودجه برنگشت ولی دانلود/تأییدِ مدت شده بودند (weak_sink)
+            try:
+                with _weak_sink_lock:
+                    _sink_now = list(_weak_sink_list)
+                _have_p = {str(x[2][0]) for x in _fb if x[2]}
+                for _sres, _slbl in _sink_now:
+                    if str(_sres[0]) in _have_p:
+                        continue
+                    _scf = _sres[4] if len(_sres) >= 5 else "weak"
+                    _fb.append((_FS_CONF_RANK.get(_scf, 2), len(_fb), _sres, _slbl))
+                    _have_p.add(str(_sres[0]))
+                    logger.info(f"[FULLSONG] ≈ {_slbl}: weak از weak_sink برداشته شد ({_scf})")
+            except Exception as _e_sink:
+                logger.info(f"[FULLSONG] weak_sink خطا :: {_err_cause(_e_sink) or type(_e_sink).__name__}")
             if _fb:
                 # نسخهٔ هم‌مدتِ تأییدشده‌ای نیامد ⇒ بهترین fallback (اول تأییدشده‌ها، بعد بقیه؛ اگر یکی رد شد بعدی)
                 _fb.sort(key=lambda x: (x[0], x[1]))
                 for _rk, _sq, _res, _l in _fb:
-                    _out = _accept(_res, _l)
+                    try:
+                        _out = _accept(_res, _l)
+                    except Exception as _e_acc:
+                        logger.info(f"[FULLSONG] fallback خوانده نشد :: {_err_cause(_e_acc) or type(_e_acc).__name__}")
+                        _out = None
                     if _out:
                         _cf_name = {0: "confirmed", 1: "dur_mismatch", 2: "weak"}.get(_rk, "weak")
                         logger.info(f"[FULLSONG] نسخهٔ تأییدشدهٔ هم‌مدت پیدا نشد ⇒ fallback ({_cf_name}) از {_out['source']}")
@@ -62575,10 +62889,22 @@ def _agent_t_send_song(st: "_AgentState", args: dict) -> str:
 
     title, artist, phrase = _c("title", 90), _c("artist", 80), (_c("lyric", 300) or _c("line", 300))
     mood = _c("mood", 240)
+    # نامِ فارسیِ استاندارد (املای اصلاح‌شده) کنار لاتین؛ فقط اگر واقعاً حرفِ فارسی دارد
+    title_fa, artist_fa = _c("title_fa", 90), _c("artist_fa", 80)
+    if title_fa and not _SONG_FA_RE.search(title_fa):
+        title_fa = ""
+    if artist_fa and not _SONG_FA_RE.search(artist_fa):
+        artist_fa = ""
+    if not title and title_fa:
+        title, artist, title_fa, artist_fa = title_fa, (artist or artist_fa), "", ""
     # «عیناً»: نام از اپل/دیزر/شزم آمده ⇒ بدونِ ترجمه/لاتین‌سازی، همان رشته به مرورگر می‌رود.
     # این پرچم فقط از داخلِ کد (hear_song / شناساییِ اپل) ست می‌شود، نه از argsِ مدل.
     exact = bool(args.pop("_exact", False))
-    _fa_req = bool(_SONG_FA_RE.search(f"{title} {artist} {phrase}"))   # اسم/خواننده/بیتی که کاربر گفته فارسی بوده؟
+    _fa_req = bool(_SONG_FA_RE.search(f"{title} {artist} {phrase} {title_fa} {artist_fa}"))   # اسم/خواننده/بیتی که کاربر گفته فارسی بوده؟
+    if not _fa_req:
+        # درخواستِ کاربر فارسی است ولی AGENT نام را لاتین داده («Ghoribe Ashena» / «Googoosh») ⇒ persian_hint=True
+        # تا نامِ فارسیِ استاندارد ساخته شود و fa-music / DIRECT-SITE / FULLSONG-WEB با کوئریِ فارسی هم بروند
+        _fa_req = bool(_SONG_FA_RE.search(str(getattr(st, "question", "") or "")))
     named = bool(title) or len(phrase.split()) >= 2
     pick = (not named) and (bool(args.get("pick")) or bool(mood))
     if not named and not pick:
@@ -62630,6 +62956,16 @@ def _agent_t_send_song(st: "_AgentState", args: dict) -> str:
         _wait_set(st.msg.chat.id, st.wait_msg, _wt("wait_music_find_full"))     # هنوز دنبال فایل می‌گردیم، نه در حال فرستادن
         # ── سرعت: پیدا کردنِ نسخهٔ کامل، پیش‌نمایشِ اپل و لینک‌ها هم‌زمان انجام می‌شن
         _names = [(title, artist)]
+        # نامِ فارسیِ استاندارد کنار لاتین: از خودِ AGENT (title_fa/artist_fa)، وگرنه از کشِ _song_bilingual که _song_head همین حالا پر کرد
+        try:
+            _tfa, _afa = title_fa, artist_fa
+            if _fa_req and not (_tfa or _afa):
+                _bi0 = _song_bilingual(title, artist, fa_hint=True)
+                _tfa, _afa = (_bi0.get("title_fa") or ""), (_bi0.get("artist_fa") or "")
+            if (_tfa or _afa) and (_tfa, _afa) != (title, artist):
+                _names.append((_tfa, _afa))
+        except Exception as _e_fa:
+            logger.info(f"[SONG-SEND] نام فارسی افزوده نشد :: {_err_cause(_e_fa)}")
         _full = None
         _hit = picked_hit
         _links = ""
@@ -65841,15 +66177,23 @@ _MS_SOLVER_PROMPT = r"""تو یک معلم و حل‌کنندهٔ بسیار د�
 3. در فیزیک و شیمی یکاها را همراه عددها بنویس و سازگاری یکاها را بررسی کن.
 4. راستی‌آزمایی اجباری است: قبل از نوشتن final_answer_latex، جواب را با جایگذاری در معادلهٔ اصلی (یا با یک روش مستقل دیگر، بررسی یکا و مرتبهٔ بزرگی) چک کن. اگر ناسازگار بود، حل را اصلاح کن و فقط جوابِ تأییدشده را بنویس. یک مرحلهٔ آخر با عنوان «راستی‌آزمایی» اضافه کن که نشان دهد جایگذاری درست درمی‌آید.
 5. اگر چند جواب دارد (مثلاً چند ریشه)، همه را بنویس و در final_answer_latex با `,\\ ` از هم جدا کن.
-6. اگر ورودی چند مسئلهٔ مستقل دارد (حداکثر ۵ مسئله)، همه را به ترتیب حل کن: صورت‌ها را در problem_text شماره‌دار بنویس، عنوان مرحله‌های هر مسئله با «مسئلهٔ ۱ —» (و ۲ و ...) شروع شود، و جواب‌ها را در final_answer_latex به همان روش بند ۵ و به ترتیب بنویس.
+6. اگر ورودی چند مسئلهٔ مستقل دارد و کاربر شمارهٔ مشخصی نخواسته است (حداکثر ۵ مسئله)، همه را به ترتیب حل کن: صورت‌ها را در problem_text شماره‌دار بنویس، عنوان مرحله‌های هر مسئله با «مسئلهٔ ۱ —» (و ۲ و ...) شروع شود، و جواب‌ها را در final_answer_latex به همان روش بند ۵ و به ترتیب بنویس.
 7. طول خروجی را کنترل کن: حداکثر حدود ۱۲ مرحله؛ محاسبات بدیهی را در یک مرحله ادغام کن. JSON کامل و بسته‌شده مهم‌تر از توضیح زیاد است و نباید وسط کار قطع شود.
 8. گرد کردن: در ریاضی جواب دقیق (کسر یا رادیکال) را ترجیح بده و در صورت نیاز مقدار تقریبی را هم کنارش بنویس؛ در فیزیک، شیمی و آمار عددها را (مگر صورت مسئله چیز دیگری بخواهد) تا سه رقم معنادار گرد کن و تقریب را با \\approx نشان بده.
 9. شیمی: واکنش‌ها را موازنه کن و فرمول‌ها را با \\mathrm بنویس (مثل \\mathrm{H_{2}O} و \\mathrm{CO_{2}}) و برای واکنش از \\rightarrow استفاده کن؛ مول، جرم مولی و غلظت را با یکای درست بنویس.
 10. اگر مسئله از نوع «ثابت کن» است، استدلال را مرحله‌به‌مرحله و منطقی بنویس و در final_answer_latex همان حکمِ اثبات‌شده را بگذار.
 11. اگر ورودی اصلاً مسئله نیست یا کاملاً ناخوانا است، فقط یک مرحله بنویس که مشکل را توضیح می‌دهد (و از کاربر می‌خواهد مسئله را واضح‌تر بفرستد) و final_answer_latex را «?» بگذار.
 
+12. انتخاب مسئله با شماره: اگر کاربر شمارهٔ مشخصی خواسته (مثل «شمارهٔ ۷»، «سؤال هفت»، «تمرین ۳»)، فقط و فقط همان مسئله را حل کن، حتی اگر عکس مسائل دیگری هم دارد و حتی اگر بند ۶ می‌گوید همه را حل کن. مسئلهٔ دیگری را جای آن حل نکن.
+   - شماره را از روی برچسبِ دایره‌ای یا چاپیِ کنارِ هر مسئله پیدا کن، نه از روی ترتیبِ قرارگیری یا شمارشِ خودت. برچسب‌ها پشت‌سرهم‌اند؛ برچسبِ مسئلهٔ قبل و بعد را هم بخوان و مطمئن شو با شمارهٔ خواسته‌شده جور است.
+   - ارقام دست‌نویسِ فارسی را با حروف یا ارقام لاتین اشتباه نخوان: ۷ شبیه V لاتین، ۸ شبیه Λ (V وارونه)، ۶ شبیه ۴ یا ۹ لاتین، ۹ شبیه Q یا ۹ لاتین، ۵ شبیه دایرهٔ کوچک (مثل ۰)، ۴ شبیه ε یا «ع»، و ۱۰ ترکیب ۱ و ۰ است. در دست‌خط فارسی توان ۲ معمولاً یک قلابِ کوچک کنارِ بالای متغیر است (مثل x با یک «ر» کوچک = x با توان ۲).
+   - در problem_text صورتِ همان مسئله را با برچسبش بنویس (مثلاً «مسئلهٔ ۷: ...»).
+   - کلید picked را دقیقاً با این قالب پر کن: label=<برچسبی که حل کردی، با رقم لاتین>; prev=<برچسب قبلی>; next=<برچسب بعدی>. اگر کاربر شمارهٔ مشخصی نخواسته، picked رشتهٔ خالی باشد.
+   - اگر قسمتی از همان مسئله بریده یا مبهم است ولی با زمینه (مثلاً مسائلِ هم‌نوعِ مجاور) می‌شود حدس منطقی زد، همان را حل کن و فرضت را در notes بنویس.
+   - فقط اگر خودِ شمارهٔ خواسته‌شده در عکس اصلاً دیده نمی‌شود، فقط یک مرحله بنویس که همین را توضیح دهد (و بگوید کدام شماره‌ها دیده می‌شوند)، final_answer_latex را «?» بگذار و picked را NOT_FOUND بگذار.
+
 قالب خروجی (دقیقاً همین کلیدها):
-{"title": "...", "subject": "ریاضی|فیزیک|شیمی|آمار", "problem_text": "...", "problem_latex": "...", "steps": [{"title": "...", "explanation": "...", "latex": ["..."]}], "final_answer_latex": "...", "final_answer_text": "...", "notes": "..."}
+{"picked": "...", "title": "...", "subject": "ریاضی|فیزیک|شیمی|آمار", "problem_text": "...", "problem_latex": "...", "steps": [{"title": "...", "explanation": "...", "latex": ["..."]}], "final_answer_latex": "...", "final_answer_text": "...", "notes": "..."}
 
 توضیح کلیدها:
 - title: عنوان کوتاه مسئله (حداکثر حدود ۶۰ کاراکتر).
@@ -66104,6 +66448,7 @@ def _ms_normalize_sol(d) -> "dict | None":
         "final_answer_latex": _ms_latex_field(d.get("final_answer_latex")),
         "final_answer_text": _ms_norm_str(d.get("final_answer_text")),
         "notes": _ms_norm_str(d.get("notes")),
+        "picked": _ms_norm_str(d.get("picked")),
     }
     if not out["title"]:
         out["title"] = (out["problem_text"][:60].strip() or "حل مسئله")
@@ -66316,6 +66661,132 @@ def _ms_img_part(x):
     return {"type": "image_url", "image_url": {"url": "data:%s;base64,%s" % (mime, b64)}}
 
 
+# ── انتخاب مسئله با شمارهٔ خواسته‌شده + برش حاشیهٔ تیرهٔ اسکرین‌شات‌ها ──────────────
+_MS_DIGIT_TR = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
+_MS_NUM_WORDS = {
+    "یک": 1, "اول": 1, "دو": 2, "دوم": 2, "سه": 3, "سوم": 3, "چهار": 4, "چهارم": 4,
+    "پنج": 5, "پنجم": 5, "شش": 6, "ششم": 6, "هفت": 7, "هفتم": 7, "هشت": 8, "هشتم": 8,
+    "نه": 9, "نهم": 9, "ده": 10, "دهم": 10, "یازده": 11, "یازدهم": 11, "دوازده": 12, "دوازدهم": 12,
+    "سیزده": 13, "سیزدهم": 13, "چهارده": 14, "چهاردهم": 14, "پانزده": 15, "پانزدهم": 15,
+    "شانزده": 16, "شانزدهم": 16, "هفده": 17, "هفدهم": 17, "هجده": 18, "هجدهم": 18,
+    "نوزده": 19, "نوزدهم": 19, "بیست": 20, "بیستم": 20,
+}
+_MS_WANT_RE = re.compile(
+    r"(?<!\w)(?:شماره|سوال|سؤال|سئوال|مسئله|مسأله|مساله|تمرین|مورد|بند|number|no|problem|question|exercise|q|#|№)"
+    r"[\s\u200c\u200fیٔء:：\-\.#]*"
+    r"(?P<n>[0-9۰-۹٠-٩]{1,2}|"
+    + "|".join(sorted((re.escape(w) for w in _MS_NUM_WORDS), key=len, reverse=True))
+    + r")(?:ین)?(?!\w)", re.I)
+_MS_WANT_MORE_RE = re.compile(r"\s*(?:و|،|,|تا|-|–|\band\b|\bto\b)\s*[0-9۰-۹٠-٩]", re.I)
+
+
+def _ms_wanted_number(text: str):
+    """اگر کاربر شمارهٔ یک مسئلهٔ مشخص را خواسته («شماره ۷»، «سوال هفتم»، «تمرین 3») همان عدد؛ وگرنه None.
+    چند شماره/بازه («۲ و ۳»، «۱ تا ۵») ⇒ None تا مدل همه را حل کند."""
+    try:
+        t = str(text or "")
+        found = set()
+        for m in _MS_WANT_RE.finditer(t):
+            raw = m.group("n")
+            n = _MS_NUM_WORDS.get(raw)
+            if n is None:
+                n = int(raw.translate(_MS_DIGIT_TR))
+            if _MS_WANT_MORE_RE.match(t, m.end()):
+                return None
+            found.add(n)
+        if len(found) == 1:
+            n = next(iter(found))
+            return n if 1 <= n <= 99 else None
+    except Exception:
+        pass
+    return None
+
+
+def _ms_picked_ok(picked, want):
+    """فیلد picked مدل («label=7; prev=6; next=8») را با شمارهٔ خواسته‌شده می‌سنجد → (ok, label).
+    ناموجود/نامفهوم ⇒ ok (نمی‌دانیم؛ حلقه نساز)."""
+    s = str(picked or "")
+    if not want or not s or "NOT_FOUND" in s.upper():
+        return True, None
+    m = re.search(r"label\s*[=:]\s*([0-9۰-۹٠-٩]{1,2})", s, re.I)
+    if not m:
+        return True, None
+    try:
+        lab = int(m.group(1).translate(_MS_DIGIT_TR))
+    except Exception:
+        return True, None
+    return lab == want, lab
+
+
+def _ms_autocrop_part(part):
+    """اسکرین‌شاتِ عکس‌ها معمولاً نوارهای سیاهِ بالا/پایین دارد و برگهٔ مسئله فقط یک نوار باریکِ سفید است؛
+    وقتی بیرونِ کاغذ تیره است، فقط خودِ کاغذ را می‌بُرد تا دست‌خط با وضوحِ بیشتری به مدل برسد.
+    در هر شکستی بخشِ اصلی را برمی‌گرداند."""
+    try:
+        import base64
+        import io
+        from PIL import Image
+        url = ((part or {}).get("image_url") or {}).get("url") or ""
+        if not url.startswith("data:image/") or ";base64," not in url:
+            return part
+        im = Image.open(io.BytesIO(base64.b64decode(url.split(";base64,", 1)[1])))
+        im.load()
+        W, H = im.size
+        if W < 300 or H < 300:
+            return part
+        tw = 240
+        th = max(1, int(H * tw / W))
+        px = list(im.convert("L").resize((tw, th)).getdata())
+        rows = [px[y * tw:(y + 1) * tw] for y in range(th)]
+        is_paper = [(sum(1 for v in r if v > 170) / tw) > 0.5 for r in rows]
+        best = (0, -1, -1)
+        y = 0
+        while y < th:
+            if not is_paper[y]:
+                y += 1
+                continue
+            s = e = y
+            gap = 0
+            k = y
+            while k < th:
+                if is_paper[k]:
+                    e, gap = k, 0
+                else:
+                    gap += 1
+                    if gap > 2:
+                        break
+                k += 1
+            if e - s + 1 > best[0]:
+                best = (e - s + 1, s, e)
+            y = e + 1
+        n, y0, y1 = best
+        if n < th * 0.12 or n > th * 0.8:
+            return part
+        outside = [sum(r) / tw for i, r in enumerate(rows) if i < y0 or i > y1]
+        if outside and (sum(outside) / len(outside)) > 90:
+            return part  # بیرونِ کاغذ روشن است (عکسِ معمولی) ⇒ دست نزن
+        band = rows[y0:y1 + 1]
+        xs = [x for x in range(tw) if (sum(1 for r in band if r[x] > 170) / len(band)) > 0.5]
+        x0, x1 = (xs[0], xs[-1]) if xs else (0, tw - 1)
+        sx, sy = W / tw, H / th
+        mx, my = int(W * 0.01), int(H * 0.006)
+        box = (max(0, int(x0 * sx) - mx), max(0, int(y0 * sy) - my),
+               min(W, int((x1 + 1) * sx) + mx), min(H, int((y1 + 1) * sy) + my))
+        if (box[2] - box[0]) * (box[3] - box[1]) > 0.85 * W * H:
+            return part
+        buf = io.BytesIO()
+        im.convert("RGB").crop(box).save(buf, "JPEG", quality=92)
+        _ms_log.info("[MATH] autocrop %sx%s → %sx%s", W, H, box[2] - box[0], box[3] - box[1])
+        return {"type": "image_url",
+                "image_url": {"url": "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode()}}
+    except Exception as e:
+        try:
+            _ms_log.debug("autocrop failed: %s", e)
+        except Exception:
+            pass
+        return part
+
+
 def _ms_vision_solve(user_txt: str, imgs: list) -> str:
     """حل مسئله از روی عکس با مدل‌های بینایی جمینی؛ متن خام JSON را برمی‌گرداند ('' در شکست)."""
     try:
@@ -66327,7 +66798,7 @@ def _ms_vision_solve(user_txt: str, imgs: list) -> str:
         for im in list(imgs or [])[:4]:
             p = _ms_img_part(im)
             if p:
-                parts.append(p)
+                parts.append(_ms_autocrop_part(p))
         if len(parts) < 2:
             return ""
         messages = [{"role": "system", "content": _MS_SOLVER_PROMPT},
@@ -66500,9 +66971,14 @@ def _agent_t_solve_math_sheet(st: "_AgentState", args: dict) -> str:
         use_vision = bool(imgs)
         if not use_vision and not body:
             return "ERROR: no problem text or image was provided."
+        want = _ms_wanted_number(str(getattr(st, "question", "") or "") + "\n" + problem) if use_vision else None
         if use_vision:
             prompt_txt = ("مسئلهٔ موجود در عکس را حل کن. عکس ملاکِ صورتِ مسئله است؛ اگر متنِ کاربر با عکس "
                           "فرق داشت، عکس را ملاک بگیر." + ("\nتوضیح کاربر:\n" + body if body else ""))
+            if want:
+                prompt_txt += ("\n\nمهم: کاربر فقط «مسئلهٔ شمارهٔ %d» را خواسته. طبق بند ۱۲ فقط همان را حل کن؛ "
+                               "شماره را از روی برچسبِ دایره‌ای کنارِ مسئله پیدا کن (نه از روی ترتیب)، و "
+                               "کلید picked را پر کن." % want)
         else:
             prompt_txt = "مسئلهٔ زیر را حل کن:\n" + body
 
@@ -66528,12 +67004,28 @@ def _agent_t_solve_math_sheet(st: "_AgentState", args: dict) -> str:
                     "Tell the user briefly that the worksheet could not be made right now and that they can send the same "
                     "request again in a minute; do NOT tell them to ask for a PDF explicitly (the PDF is the default).")
 
+        # ── کاربر شمارهٔ مشخصی خواسته ولی مدل مسئلهٔ دیگری برداشته ⇒ یک بار با تذکرِ صریح دوباره
+        if want:
+            _pk_ok, _pk_lab = _ms_picked_ok(sol.get("picked"), want)
+            if not _pk_ok:
+                _ms_log.warning("[MATH] مسئلهٔ اشتباه: خواسته=%s انتخاب‌شده=%s ⇒ تلاش مجدد", want, _pk_lab)
+                _sol2 = _ms_parse_json(run(
+                    "\n\nتوجه: در پاسخ قبلی برچسبِ مسئله‌ای که حل کردی %s بود، ولی کاربر مسئلهٔ شمارهٔ %d را خواسته. "
+                    "دوباره عکس را نگاه کن، دقیقاً مسئله‌ای را پیدا کن که برچسبش %d است (برچسبِ قبل و بعدش را هم بخوان) "
+                    "و فقط همان را حل کن. picked را درست پر کن." % (_pk_lab, want, want)))
+                if _sol2 is not None:
+                    sol = _sol2
+
         # ── اگر خودِ مدل گفت «ورودی ناخواناست» ⇒ برگهٔ بی‌محتوا نساز؛ صادقانه بگو عکس واضح نیست
         _sol_txt = " ".join(str(sol.get(k) or "") for k in ("title", "final_answer_text", "problem_text"))
-        _unreadable = (str(sol.get("final_answer_latex") or "").strip() == "?" or
-                       bool(re.search(r"ناخوانا|خوانا\s*نیست|نامشخص|قابل\s*تشخیص\s*نیست|unreadable|illegible|"
-                                      r"کیفیت\s*(?:عکس|تصویر)\s*(?:پایین|کم|بد)|clearer\s*(?:photo|image)",
-                                      _sol_txt, re.I)))
+        _fal = str(sol.get("final_answer_latex") or "").strip()
+        _not_found = "NOT_FOUND" in str(sol.get("picked") or "").upper()
+        # عبارتِ «ناخوانا/نامشخص» فقط وقتی معتبر است که حلی در کار نباشد (حلِ چندمرحله‌ای با این کلمه در عنوان، ناخوانا نیست)
+        _unreadable = (_fal in ("", "?") or _not_found or
+                       (len(sol.get("steps") or []) <= 2 and
+                        bool(re.search(r"ناخوانا|خوانا\s*نیست|نامشخص|قابل\s*تشخیص\s*نیست|unreadable|illegible|"
+                                       r"کیفیت\s*(?:عکس|تصویر)\s*(?:پایین|کم|بد)|clearer\s*(?:photo|image)",
+                                       _sol_txt, re.I))))
         if _unreadable:
             try:
                 _agent_drop_wait(st)
@@ -66542,11 +67034,15 @@ def _agent_t_solve_math_sheet(st: "_AgentState", args: dict) -> str:
             st.done, st.handled = True, True
             _ms_log.info("[MATH] ورودی ناخوانا ⇒ به‌جای برگه، درخواستِ عکسِ واضح‌تر")
             try:
-                bot.send_message(chat_id,
-                                 "📷 عکسِ مسئله واضح خونده نشد؛ برگه‌ای که ساختم بی‌محتوا بود و نفرستادم.\n"
-                                 "لطفاً یا از صفحه نزدیک‌تر و روشن‌تر (بدون سایه و کجی) عکس بگیر، یا خودِ صورتِ مسئله را "
-                                 "همین‌جا تایپ کن تا برگهٔ حلِ مرتب را برات بسازم.",
-                                 reply_to_message_id=msg_id)
+                if want and _not_found:
+                    _txt = ("🔎 مسئلهٔ شمارهٔ %s رو توی این عکس پیدا نکردم (احتمالاً بالا یا پایینِ عکس بریده شده).\n"
+                            "عکسی بفرست که برچسب و صورتِ همون مسئله کامل توش باشه، یا خودِ مسئله را همین‌جا تایپ کن "
+                            "تا برگهٔ حلِ مرتب را برات بسازم." % _ms_fa_num(want))
+                else:
+                    _txt = ("📷 عکسِ مسئله واضح خونده نشد؛ برگه‌ای که ساختم بی‌محتوا بود و نفرستادم.\n"
+                            "لطفاً یا از صفحه نزدیک‌تر و روشن‌تر (بدون سایه و کجی) عکس بگیر، یا خودِ صورتِ مسئله را "
+                            "همین‌جا تایپ کن تا برگهٔ حلِ مرتب را برات بسازم.")
+                bot.send_message(chat_id, _txt, reply_to_message_id=msg_id)
             except Exception as e:
                 _ms_log.debug("send unreadable-note failed: %s", e)
             return "done"
@@ -71421,6 +71917,8 @@ def _agent_tool_table(st=None) -> dict:
     if _SONGSEND_ON and _SONG_LOOKUP_ON:
         t["send_song"] = (_agent_t_send_song_guarded, True,
             '{"lyric": "<exact lyric line, only if the song name is not known>", "title": "<song title, only if known>", "artist": "<singer, only if known>", '
+            '"title_fa": "<STANDARD Persian spelling of the title (fix the user\'s typos), when the request is Persian or the singer is Iranian; else omit>", '
+            '"artist_fa": "<STANDARD Persian spelling of the singer, same rule>", '
             '"pick": false, "preview": false, "mood": "<only with pick=true: the mood / occasion in a few words, e.g. heartfelt comforting, user feels down>"}  '
             'SEND / DOWNLOAD a song for the user. Use it when the user asks to send, download, play or listen to a song, either by a lyric line '
             '("آهنگی که میگه <بیت> رو بفرست / دانلود کن / گوش بدیم") or by name ("آهنگ X از Y رو بفرست"). The tool runs the whole chain itself: '
@@ -72034,6 +72532,7 @@ User replies to a [موزیک] message: «نخود این آهنگ کیه؟» ->
 User replies to a .pptx file: «نخود اینو پی دی اف کن» -> {"thought":"powerpoint to pdf: real conversion, not make_file","action":"pptx_to_pdf","args":{}}
 User: «نخود اهنگی که میگه رنگ چشات عسل رو بفرست گوش بدیم» -> {"thought":"wants the song sent, only a lyric is known: send_song runs Apple Music lyric search, verifies, then sends","action":"send_song","args":{"lyric":"رنگ چشات عسل"}}
 User: «دانلود کن بفرست میگه رنگ چشات عسل» -> {"thought":"download a song by lyric = send_song, not make_file","action":"send_song","args":{"lyric":"رنگ چشات عسل"}}
+User: «نخود اهنگ قریب اشنا از گوگوش رو بفرست» -> {"thought":"named Persian song with a typo (قریب→غریب): pass Latin AND the standard Persian spelling","action":"send_song","args":{"title":"Gharibe Ashena","artist":"Googoosh","title_fa":"غریب آشنا","artist_fa":"گوگوش"}}
 User: «نخود یه آهنگ همینجوری دلی بفرست، حالم خوب نیست» -> {"thought":"no song named: I choose one that fits the sad mood and send it, no list of options","action":"send_song","args":{"pick":true,"mood":"heartfelt, comforting, user feels down"}}
 User: «نخود یه آهنگ خوب بده» -> {"thought":"no song named: pick and send","action":"send_song","args":{"pick":true,"mood":"a good song that fits the chat"}}
 The bot's last message listed 3 numbered songs; user: «گزینه 1 رو بفرستش» -> {"thought":"user picked option 1 from my list: send exactly that song","action":"send_song","args":{"title":"<title of option 1>","artist":"<artist of option 1>"}}
