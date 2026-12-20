@@ -8064,7 +8064,7 @@ AI_PROVIDERS["openrouter"] = {
     "short": "Pollinations",
     "env": "OPENROUTER_API_KEYS",
     "prefix": "sk_",
-    "prefixes": ("sk_", "sk-", "blaze-"),
+    "prefixes": ("sk_", "sk-"),
     "url": _OR_BASE + "/chat/completions",
     "ping_url": _OR_BASE + "/models",      # عمومی؛ فقط برای تست دسترسی شبکه
     "key_url": _OR_BASE + "/key",          # اگر واسطه نداشته باشد 404 می‌دهد و با یک درخواست آزمایشی ادامه می‌دهیم
@@ -8090,10 +8090,10 @@ AI_PROVIDERS["zai"] = {
     "example": "ID.SECRET,ID2.SECRET2",
 }
 
-# Cloudflare Workers AI — فقط «ساخت عکس» (FLUX / Leonardo)، نه چت. هر «کلید» = «ACCOUNT_ID:TOKEN» (شناسهٔ اکانت 32 کاراکتری + توکن cfut_...).
+# Cloudflare Workers AI — مدل چتِ ربات (Llama 3.3 70B، با چرخش کلید و خروج کلیدِ تمام‌شده تا ریست) + ساخت عکس (FLUX). هر «کلید» = «ACCOUNT_ID:TOKEN» (شناسهٔ اکانت 32 کاراکتری + توکن cfut_...).
 # آدرس هر کلید به اکانت خودش بستگی دارد؛ پس {account} موقع ارسال از خودِ کلید پر می‌شود. env: CLOUDFLARE_API_KEYS (با ویرگول)
 AI_PROVIDERS["cloudflare"] = {
-    "label": "کلودفلر (Workers AI — ساخت عکس)",
+    "label": "کلودفلر (Workers AI — چت)",
     "short": "کلودفلر",
     "env": "CLOUDFLARE_API_KEYS",
     "prefix": "@cf",     # عمداً با هیچ کلیدی شروع نمی‌شود؛ قالب کلید با key_re چک می‌شود
@@ -8149,6 +8149,7 @@ _AI_KEY_ENV_NAMES = {
     "zai": ["ZAI_API_KEYS", "ZAI_API_KEY", "ZAI_MODEL", "ZAI_MODEL_FALLBACKS"],
     "cloudflare": ["CLOUDFLARE_API_KEYS", "CLOUDFLARE_API_KEY",
                    "CLOUDFLARE_IMAGE_MODEL", "CLOUDFLARE_IMAGE_MODELS",
+                   "CLOUDFLARE_CHAT_MODEL", "CLOUDFLARE_CHAT_MODELS",
                    "CLOUDFLARE_MODEL", "CLOUDFLARE_MODEL_FALLBACKS"],
     "elevenlabs": ["ELEVENLABS_API_KEYS", "ELEVENLABS_API_KEY"],
 }
@@ -8356,10 +8357,21 @@ def _parse_cloudflare_models_env() -> list:
     )
 
 
+def _parse_cloudflare_chat_models_env() -> list:
+    """مدل‌های Workers AI برای «چت» (به ترتیب اولویت؛ مدلِ ردشده خودکار بعدی).
+    env: CLOUDFLARE_CHAT_MODEL (اصلی) / CLOUDFLARE_CHAT_MODELS (فالبک‌ها، با ویرگول). پیش‌فرض: Llama 3.3 70B fp8-fast."""
+    return _parse_model_list(
+        "CLOUDFLARE_CHAT_MODEL", "CLOUDFLARE_CHAT_MODELS",
+        "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+        ("gsk_", "AIza", "AQ.", "sk-", "sk_", "cfut_"),
+    )
+
+
 GROQ_API_KEYS: list = []
 GEMINI_API_KEYS: list = []
 CLOUDFLARE_API_KEYS: list = []
 CLOUDFLARE_MODELS: list = []
+CLOUDFLARE_CHAT_MODELS: list = []
 ZAI_API_KEYS: list = []
 ZAI_MODELS: list = []
 OPENROUTER_API_KEYS: list = []
@@ -8393,7 +8405,7 @@ def reload_ai_keys(force: bool = False) -> bool:
     global GEMINI_API_KEYS, GEMINI_MODELS
     global OPENROUTER_API_KEYS, OPENROUTER_MODELS, OPENROUTER_VISION_MODELS
     global ZAI_API_KEYS, ZAI_MODELS
-    global ELEVENLABS_API_KEYS, CLOUDFLARE_API_KEYS, CLOUDFLARE_MODELS
+    global ELEVENLABS_API_KEYS, CLOUDFLARE_API_KEYS, CLOUDFLARE_MODELS, CLOUDFLARE_CHAT_MODELS
     sig = _ai_env_signature()
     with _AI_KEYS_LOCK:
         if not force and sig == _ai_env_sig:
@@ -8412,6 +8424,7 @@ def reload_ai_keys(force: bool = False) -> bool:
         ELEVENLABS_API_KEYS = _extract_ai_keys("elevenlabs")
         CLOUDFLARE_API_KEYS = _extract_ai_keys("cloudflare")
         CLOUDFLARE_MODELS = _parse_cloudflare_models_env()
+        CLOUDFLARE_CHAT_MODELS = _parse_cloudflare_chat_models_env()
         _ai_env_sig = sig
         return True
 
@@ -8743,6 +8756,17 @@ def _ai_http_post(provider, key, model, messages, max_tokens, temperature, timeo
     _ln(f"[AI-CALL] {provider}/{model} status={r.status_code} wall={time.time() - _t0:.1f}s hdr={_hdr:.1f}s "
         f"cap={cap:.0f}s think={_think} in_msgs={len(messages)} max_tok={max_tokens}"
         + ("" if r.status_code == 200 else f" :: {_err_brief(r.text)}"))
+    if provider == "cloudflare" and r.status_code == 429:
+        try:
+            _c_code, _c_msg = _cf_err_parse(r.text)
+            if _cf_is_daily_quota(_c_code, _c_msg, r.text or ""):
+                _c_until = _cf_mark_key_out(key)
+                logger.warning(f"[CF-QUOTA] سهمیهٔ روزانهٔ کلید {_mask_key(key)} تمام شد ← تا ریست "
+                               f"({max(0, int(_c_until - time.time())) // 3600} ساعت و "
+                               f"{(max(0, int(_c_until - time.time())) % 3600) // 60} دقیقهٔ دیگر) از چرخه بیرون است "
+                               f"| کلیدهای بیرون: {_cf_out_count()}/{len(_ai_keys_of('cloudflare'))}")
+        except Exception as _cqe:
+            logger.warning(f"[CF-QUOTA] تشخیص سهمیه ناموفق: {type(_cqe).__name__}")
     return r
 
 
@@ -9090,6 +9114,52 @@ def _body_says_bad_key(text: str) -> bool:
     return any(m in t for m in _AI_BADKEY_MARKERS)
 
 
+# ----------------------------------------------------------------------------
+# کلودفلر (چت): چرخشِ کلیدها + خروجِ کلیدِ «سهمیه‌تمام‌شده» تا ریستِ روزانه
+#   • درخواست اول ← کلید اول، دوم ← کلید دوم، … بعد از آخری دوباره از اول (چرخشِ واقعی؛ در _next_ai_slot).
+#   • کلیدی که 429ِ «سهمیهٔ رایگان روزانه» (کد 4006) بگیرد تا ساعت 00:00 از چرخه بیرون می‌رود.
+#   • سهمیهٔ Workers AI «به‌ازای اکانت» است؛ پس همهٔ کلیدهایی که شناسهٔ اکانتشان یکی است با هم بیرون می‌روند.
+#   • اگر همهٔ کلیدها بیرون باشند، _next_ai_slot ‏None می‌دهد و چت خودکار به سرویس بعدیِ AI_CHAT_ORDER می‌رود.
+#   env: CLOUDFLARE_RESET_TZ (پیش‌فرض UTC) — ریستِ واقعیِ کلودفلر ساعت 00:00 UTC است.
+#        مثلاً America/New_York یا America/Los_Angeles اگر خواستی «نیمه‌شب به وقت آمریکا» باشد.
+# ----------------------------------------------------------------------------
+_CF_KEY_OUT_UNTIL: dict = {}      # key -> زمانِ (epoch) برگشت به چرخه
+
+
+def _cf_next_reset_epoch() -> float:
+    """زمانِ (epoch) ریستِ بعدیِ سهمیهٔ روزانه: 00:00 به وقتِ CLOUDFLARE_RESET_TZ (پیش‌فرض UTC)."""
+    tzname = (os.environ.get("CLOUDFLARE_RESET_TZ", "") or "UTC").strip() or "UTC"
+    try:
+        from zoneinfo import ZoneInfo
+        tz = ZoneInfo(tzname)
+    except Exception:
+        tz = timezone.utc
+    now = datetime.now(tz)
+    nxt = (now + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+    return max(nxt.timestamp(), time.time() + 60.0)
+
+
+def _cf_mark_key_out(key: str) -> float:
+    """کلید (و همهٔ کلیدهای هم‌اکانتش) را تا ریستِ روزانه از چرخه بیرون می‌برد. خروجی: زمانِ برگشت (epoch)."""
+    until = _cf_next_reset_epoch()
+    acct = (key or "").partition(":")[0]
+    with _AI_KEYS_LOCK:
+        for k in list(CLOUDFLARE_API_KEYS):
+            if k == key or (acct and k.partition(":")[0] == acct):
+                _CF_KEY_OUT_UNTIL[k] = until
+        _CF_KEY_OUT_UNTIL[key] = until
+    return until
+
+
+def _cf_key_is_out(key: str) -> bool:
+    return _CF_KEY_OUT_UNTIL.get(key, 0) > time.time()
+
+
+def _cf_out_count() -> int:
+    now = time.time()
+    return sum(1 for k in _ai_keys_of("cloudflare") if _CF_KEY_OUT_UNTIL.get(k, 0) > now)
+
+
 def _next_ai_slot(provider: str | None = None):
     """نوبت بعدی چرخه: (provider, key).
     اگر provider داده شود فقط بین کلیدهای همان سرویس می‌چرخد (مسیریابی گروک/جمینی)؛
@@ -9101,6 +9171,15 @@ def _next_ai_slot(provider: str | None = None):
             if not keys:
                 return None
             i = _ai_slot_index_by_provider.get(provider, 0)
+            if provider == "cloudflare":
+                # چرخشِ واقعی؛ کلیدهای «سهمیه‌تمام‌شده» رد می‌شوند. همه بیرون ⇒ None ⇒ سرویس بعدی.
+                _now = time.time()
+                for _step in range(len(keys)):
+                    _idx = (i + _step) % len(keys)
+                    if _CF_KEY_OUT_UNTIL.get(keys[_idx], 0) <= _now:
+                        _ai_slot_index_by_provider[provider] = (_idx + 1) % len(keys)
+                        return (provider, keys[_idx])
+                return None
             key = keys[i % len(keys)]
             _ai_slot_index_by_provider[provider] = (i + 1) % len(keys)
             return (provider, key)
@@ -25880,7 +25959,7 @@ def _ai_leak_guard(content: str, relaxed: bool = False) -> str:
 # اگر کاربر با /مدل یک سرویس انتخاب کرده باشد، در هر دو مسیر همان اول امتحان می‌شود و بقیه فالبک‌اند.
 # ترتیب پیش‌فرض حالت «خودکار» برای market: گروک ← بقیه (با AI_MARKET_ORDER=gemini,groq,openrouter قابل‌تغییر).
 # ------------------------------------------------------------
-_AI_NON_CHAT_PROVIDERS = ("cloudflare",)     # کلید دارند ولی توی چت/بازار/وب شرکت نمی‌کنند (فقط ساخت عکس)
+_AI_NON_CHAT_PROVIDERS = ()     # (قبلاً کلودفلر اینجا بود و فقط عکس می‌ساخت؛ حالا مدل چت دارد و در AI_CHAT_ORDER می‌آید)
 
 
 def _ai_force_provider() -> str:
@@ -25930,6 +26009,8 @@ def _ai_loop_models(provider: str) -> list:
         return list(GEMINI_MODELS)
     if provider == "zai":
         return list(ZAI_MODELS)
+    if provider == "cloudflare":
+        return list(CLOUDFLARE_CHAT_MODELS)
     return list(GROQ_MODEL_FALLBACKS or [GROQ_MODEL])
 
 
@@ -26610,7 +26691,7 @@ def _ai_models_for(provider: str, route: str, web: bool) -> list:
     if provider == "openrouter":
         return list(OPENROUTER_MODELS)
     if provider == "cloudflare":
-        return []          # کلودفلر مدل چت ندارد؛ CLOUDFLARE_MODELS مدل‌های عکس‌اند
+        return list(CLOUDFLARE_CHAT_MODELS)      # مدل‌های چت؛ CLOUDFLARE_MODELS مدل‌های عکس‌اند
     base = list(GROQ_MODEL_FALLBACKS or [GROQ_MODEL])
     if route == "market" and web:
         # اول مدل‌های دارای جستجوی وب؛ اگر رد شدند (404/400) همان مدل‌های معمولی + داده زنده
@@ -33198,6 +33279,7 @@ _AI_MODEL_NAMES = {
     "kimi-k3": "Kimi K3", "kimi-k2.6": "Kimi K2.6", "claude-sonnet-5": "Claude Sonnet 5", "claude-opus-5": "Claude Opus 5",
     "qwen3.7-plus": "Qwen 3.7 Plus", "qwen3.8-27b": "Qwen 3.8 27B", "qwen3.8-max": "Qwen 3.8 Max",
     "grok-4.7": "Grok 4.7", "grok-4.3": "Grok 4.3", "grok-4.20": "Grok 4.20", "glm-5.3": "GLM 5.3",
+    "llama-3.3-70b-instruct-fp8-fast": "Llama 3.3 70B",
 }
 
 
@@ -34238,7 +34320,7 @@ def _test_cf_key(key: str, res: dict) -> dict:
             res.update(detail=_err_cause(e, 140))
             return res
         if st_ == 200 and data:
-            for d_ in (_CF_IMG_KEY_COOLDOWN, _AI_DEAD_KEYS):
+            for d_ in (_CF_IMG_KEY_COOLDOWN, _AI_DEAD_KEYS, _CF_KEY_OUT_UNTIL):
                 d_.pop(key, None)
             for k_ in [k_ for k_ in list(_CF_IMG_COOLDOWN) if k_[1] == key]:
                 _CF_IMG_COOLDOWN.pop(k_, None)
@@ -34256,6 +34338,7 @@ def _test_cf_key(key: str, res: dict) -> dict:
         res.update(status="dead" if not verified else "error", detail=f"{st_} {raw}")
     elif st_ == 429 and _cf_is_daily_quota(code, msg, err):
         _CF_IMG_KEY_COOLDOWN[key] = time.time() + _cf_seconds_to_utc_reset()
+        _cf_mark_key_out(key)
         res.update(status="limit", detail=f"سهمیهٔ روزانه تمام شد — {_cf_reset_label()} | {raw}")
     elif st_ == 429:
         res.update(status="limit", detail=f"429 محدودیت نرخ (دو بار امتحان شد) | {raw}")
@@ -34410,7 +34493,9 @@ def _svc_info_lines(p: str) -> list:
         return [f"مدل: <code>{', '.join(ZAI_MODELS)}</code>",
                 f"اجباری: <code>{_ai_force_provider() or 'خاموش'}</code>"]
     if p == "cloudflare":
-        return [f"مدل عکس: <code>{', '.join(CLOUDFLARE_MODELS)}</code>", "فقط ساخت عکس (در چت استفاده نمی‌شود)"]
+        return [f"مدل چت: <code>{', '.join(CLOUDFLARE_CHAT_MODELS)}</code>",
+                f"مدل عکس: <code>{', '.join(CLOUDFLARE_MODELS)}</code>",
+                f"چرخش: {len(_ai_keys_of('cloudflare')) - _cf_out_count()} کلید در چرخه | {_cf_out_count()} کلید بیرون (سهمیه تمام شده؛ برمی‌گردد در ریست)"]
     if p == "elevenlabs":
         model, _voices, _fmt = _eleven_cfg()
         state = "روشن" if ELEVEN_ENABLED else "خاموش (ELEVENLABS_TTS=0)"
