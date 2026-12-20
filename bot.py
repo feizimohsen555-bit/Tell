@@ -6457,6 +6457,29 @@ def _fs_want_variant(*texts) -> bool:
     return bool(_FS_COVER_HARD_RE.search(_fam_norm_txt(" ".join(str(t or "") for t in texts), False)))
 
 
+# عنوانِ «کلیِ» نسخه/سبک: کاربر آهنگِ مشخصی نخواسته، «یه ریمیکس/میکس/پادکست از فلانی» خواسته
+_FS_GENERIC_VARIANT_WORDS = frozenset(_fam_norm_txt(w, False) for w in (
+    "remix", "remixes", "ریمیکس", "ریمیکس‌ها", "mix", "mixes", "میکس", "میکس‌ها", "podcast", "podcasts", "پادکست",
+    "playlist", "playlists", "پلی‌لیست", "collection", "collections", "مجموعه", "ها", "های"))
+
+
+def _fs_generic_variant_title(titles, artists=()) -> bool:
+    """title صرفاً یک کلمهٔ عمومیِ نسخه/سبک است (remix / ریمیکس / mix / میکس / podcast / پادکست / playlist / collection / مجموعه)؟
+    نامِ خواننده اگر در عنوان تکرار شده باشد («Googoosh remix») نادیده گرفته می‌شود."""
+    try:
+        a_toks = set()
+        for a in (artists or []):
+            a_toks.update(w for w in re.split(_FAM_SEP_RE, _fam_norm_txt(a)) if w)
+        for t in (titles or []):
+            toks = [w for w in re.split(_FAM_SEP_RE, _fam_norm_txt(t)) if w]
+            toks = [w for w in toks if w not in a_toks]
+            if toks and all(w in _FS_GENERIC_VARIANT_WORDS for w in toks):
+                return True
+    except Exception:
+        pass
+    return False
+
+
 # ── نسخهٔ فرعی در «عنوانِ مرجع» (اپل/iTunes): «Soghati (Live)» / «Song [Live at X]» / «Song - Live» /
 #    «(Acoustic)» / «(Remastered 2011)» / «(Radio Edit)».
 #    hard = اجرای واقعاً متفاوت (لایو/آکوستیک/ریمیکس/…) ⇒ مدتش هم متفاوت است؛ soft = همان اجرای استودیویی با برچسبِ فنی.
@@ -6499,6 +6522,24 @@ def _fs_strip_title_variant(t) -> str:
     return s_ or str(t or "").strip()
 
 
+_FS_SPACED_LETTERS_RE = re.compile(r"(?<![^\W\d_])(?:[^\W\d_][ \t]+){3,}[^\W\d_](?![^\W\d_])")
+
+
+def _fs_join_spaced_letters(s: str) -> str:
+    """«g o g o o s h» ← «gogoosh» (دنبالهٔ ≥ ۴ حرفِ تکیِ فاصله‌دار در نامِ فایل به هم چسبانده می‌شود).
+    _fam_tokens توکن‌های تک‌حرفی را دور می‌ریزد؛ بدونِ این کار نامِ خواننده کلاً از نامِ فایل محو می‌شد."""
+    try:
+        return _FS_SPACED_LETTERS_RE.sub(lambda m: re.sub(r"[ \t]+", "", m.group(0)), s or "")
+    except Exception:
+        return s or ""
+
+
+def _fs_squeeze_name(w: str) -> str:
+    """شکلِ فشردهٔ آوایی برای مقایسهٔ املاهای رایج: googoosh≈gogoosh، hayedeh≈haydeh (oo→o, aa→a, ee→e, y→i)."""
+    w = re.sub(r"[^a-z0-9]", "", str(w or "").lower().replace("y", "i"))
+    return re.sub(r"(.)\1+", r"\1", w)
+
+
 def _fs_stem(u) -> str:
     """URL/نامِ فایل ⇒ «Artist - Title» بدونِ پسوند، کیفیت (320/128) و %20/_."""
     s = _fam_unq(str(u or ""))
@@ -6506,6 +6547,7 @@ def _fs_stem(u) -> str:
     s = re.sub(r"\.(?:mp3|m4a|aac|opus|ogg|flac|wav)$", "", s, flags=re.I)
     s = re.sub(r"[_+]+", " ", s)
     s = re.sub(r"(?<!\d)(?:64|96|128|192|256|320)(?:\s*k(?:b|bps)?)?(?!\d)", " ", s, flags=re.I)
+    s = _fs_join_spaced_letters(s)
     return s.strip()
 
 
@@ -6529,6 +6571,17 @@ def _fs_has_artist(toks, want) -> bool:
         a_flat = "".join(at)
         if len(a_flat) >= 6 and a_flat in flat:
             return True
+        # املای دیگرِ لاتین (gogoosh/googoosh، haydeh/hayedeh): شکلِ فشرده، فقط برای نام‌های ≥ ۵ حرف و لاتین
+        # (Mehr→«mehr» ۴ حرف است و Mehran با آن یکی نمی‌شود)
+        if re.fullmatch(r"[a-z0-9]+", a_flat):
+            a_sq = _fs_squeeze_name(a_flat)
+            if len(a_sq) >= 5:
+                import difflib as _dl
+                for k in {len(at), len(at) + 1}:
+                    for i in range(0, len(toks) - k + 1):
+                        w_sq = _fs_squeeze_name("".join(toks[i:i + k]))
+                        if len(w_sq) >= 5 and (w_sq == a_sq or _dl.SequenceMatcher(None, a_sq, w_sq).ratio() >= 0.88):
+                            return True
         short = len(a_flat) < 6
         for k in {len(at), len(at) + 1}:
             for i in range(0, len(toks) - k + 1):
@@ -18518,6 +18571,14 @@ def _fs_safe_err(e) -> str:
     return s[:200]
 
 
+def _fs_file_url(fpath) -> str:
+    """آدرس دانلود فایل. ریشهٔ اصلیِ «دانلود ناموفق (AttributeError)»: وقتی سرور لوکال نیست، telebot.apihelper.FILE_URL
+    مقدار پیش‌فرضِ کتابخانه (None) است و None.format(...) خطا می‌داد؛ این خطا هم در گرفتنِ هدر (بی‌صدا) و هم در
+    دانلودِ کامل رخ می‌داد. حالا به آدرسِ رسمیِ تلگرام برمی‌گردد."""
+    tpl = getattr(telebot.apihelper, "FILE_URL", None) or "https://api.telegram.org/file/bot{0}/{1}"
+    return tpl.format(bot.token, fpath)
+
+
 def _fs_fetch_head(file_id: str) -> bytes:
     """فقط 16 بایت اول فایل را از تلگرام می‌گیرد (استریم + بستن اتصال؛ دانلود کامل انجام نمی‌شود).
     اگر سرور Range را نپذیرد، بدنهٔ کامل را نمی‌خوانیم و بعد از 16 بایت قطع می‌کنیم."""
@@ -18533,7 +18594,7 @@ def _fs_fetch_head(file_id: str) -> bytes:
         fpath = getattr(fi, "file_path", None)
         if not fpath:
             return b""
-    url = telebot.apihelper.FILE_URL.format(bot.token, fpath)
+    url = _fs_file_url(fpath)
     proxies = getattr(telebot.apihelper, "proxy", None)
     last_err = None
     for hdrs in ({"Range": f"bytes=0-{_FS_HEAD_LEN - 1}"}, {}):
@@ -18610,7 +18671,7 @@ def _fs_download_tmp(file_id: str, deadline_s: float = 90.0):
         fpath = getattr(fi, "file_path", None)
         if not fpath:
             raise RuntimeError("file_path خالی است")
-    url = telebot.apihelper.FILE_URL.format(bot.token, fpath)
+    url = _fs_file_url(fpath)
     proxies = getattr(telebot.apihelper, "proxy", None)
     tf = _fs_tempfile.TemporaryFile()
     try:
@@ -31805,6 +31866,8 @@ _SONG_AUDIO_DL_FAIL = ("نتونستم صدای این لینک رو بگیرم 
                        "یا اسم آهنگ رو بنویس.")
 _SONG_AUDIO_MISS = ("صدا رو گرفتم و گوش دادم ولی آهنگش رو شناسایی نکردم (شاید آهنگ ناشناخته‌ست یا صدای حرف روش زیاده). "
                     "اگه اسمش پایین ریل کنار ♫ نوشته شده بنویس، یا یه بیتش رو بفرست.")
+_SONG_AUDIO_NOAUDIO = ("نتونستم صدای این ریل رو استخراج کنم (ویدیویی که از لینک گرفتم بی‌صدا بود). "
+                       "همون ویدیو رو مستقیم همین‌جا بفرست و روش ریپلای کن، یا اسم آهنگ (کنار ♫ پایین ریل) رو بنویس.")
 _SONG_AUDIO_TOO_BIG = ("فایلش از 20 مگابایت بیشتره و تلگرام اجازه نمی‌ده ربات دانلودش کنه. "
                        "یه برش کوتاه (10 تا 20 ثانیه) از جایی که آهنگ پخش می‌شه بفرست.")
 
@@ -31954,6 +32017,8 @@ try:
 except ValueError:
     _SONG_AUDIO_MAX_BYTES = 15 * 1024 * 1024
 _SONG_AUDIO_SEM = threading.Semaphore(2)               # حداکثر 2 تشخیص هم‌زمان (دانلود/ffmpeg سنگین‌اند)
+# اولویت: فقط‌صدا (m4a/هر bestaudio) ← بهترین فرمتِ «دارای صدا» ← ویدیو+صدا (ادغام) ← هر چیز؛ تا ویدیوی حجیمِ بی‌صدا نیاید
+_SONG_YTDLP_FMT = os.environ.get("SONG_YTDLP_FORMAT", "bestaudio[ext=m4a]/bestaudio/ba*/best[acodec!=none]/bv*+ba/b")
 _SONG_AUDIO_CACHE = TTLCache(maxsize=200, ttl=6 * 3600)  # کلید → (آهنگ, خواننده)؛ «پیدا نشد» کش نمی‌شود
 _SONG_CAPTION_HINT = TTLCache(maxsize=200, ttl=900)      # لینک اینستا → کپشنِ خوانده‌شده در _ig_resolve (سرنخِ بعد از miss)
 _SONG_MEDIA_HINT = TTLCache(maxsize=500, ttl=90)         # user_id → فایل ویدیو/ویس/آهنگی که روی آن سؤال شده
@@ -32319,7 +32384,7 @@ def _song_ytdlp_fetch(url: str, outdir: str):
         return None
     # bestaudio* = بهترین فرمتی که «صدا» دارد (حتی ویدیوی ترکیبی)؛ بدون آن گاهی فقط ویدیوی بی‌صدا می‌آمد
     cmd = base + ["--no-playlist", "--no-warnings", "--quiet", "--no-progress", "--socket-timeout", "15", "--retries", "1",
-                  "--max-filesize", str(_SONG_AUDIO_MAX_BYTES), "-f", "bestaudio/bestaudio*/best", "--write-info-json",
+                  "--max-filesize", str(_SONG_AUDIO_MAX_BYTES), "-f", _SONG_YTDLP_FMT, "--write-info-json",
                   "-o", os.path.join(outdir, "a.%(ext)s")]
     if _YTDLP_COOKIES and os.path.isfile(_YTDLP_COOKIES):
         cmd += ["--cookies", _YTDLP_COOKIES]
@@ -32415,14 +32480,15 @@ def _song_audio_from_url(url: str):
                     r0 = (_tr[:120], _ar[:120])
         except Exception as e:
             logger.info(f"[SONG-AUDIO] خواندن info.json: {_err_cause(e)}")
-        r = _song_identify_audio_file(f)                 # اول گوش‌دادن (شزم)
+        _no_track = not _song_has_audio(f)               # فایل ترکِ صوتی ندارد ← «شناسایی نشد» نیست، «صدا نبود» است
+        r = None if _no_track else _song_identify_audio_file(f)   # اول گوش‌دادن (شزم)
         if r:
             _SONG_AUDIO_CACHE[url] = r
             return "ok", r
         if r0:                                           # فقط اگر صدا شناسایی نشد، آهنگِ ثبت‌شده در متادیتا
             _SONG_AUDIO_CACHE[url] = r0
             return "ok", r0
-        return "miss", None
+        return ("noaudio" if _no_track else "miss"), None
     finally:
         _SONG_AUDIO_SEM.release()
         _sh.rmtree(tmpd, ignore_errors=True)
@@ -32434,7 +32500,8 @@ def _song_audio_reply(status: str, data) -> str:
         _note = ("(از روی متنی که تو صدا خونده می‌شد پیدا شد)" if _via == "lyrics"
                  else "(با گوش‌دادن به صدای ویدیو شناسایی شد)")
         return _song_head(data[0], data[1]) + "\n" + _note
-    return {"miss": _SONG_AUDIO_MISS, "dlfail": _SONG_AUDIO_DL_FAIL}.get(status, _SONG_LINK_NO_AUDIO)
+    return {"miss": _SONG_AUDIO_MISS, "dlfail": _SONG_AUDIO_DL_FAIL,
+            "noaudio": _SONG_AUDIO_NOAUDIO}.get(status, _SONG_LINK_NO_AUDIO)
 
 
 def _song_media_hint(msg, text: str, uid: int):
@@ -32978,6 +33045,38 @@ def _spot_sim(a: str, b: str) -> float:
 
 _SPOT_SPLIT_RE = re.compile(r"\s+و\s+|[,،&]|\bfeat\.?\b|\bft\.?\b|\bx\b", re.I)
 
+# کلمه‌های «نامِ بند/گروه»: «Googoosh Dolls» خوانندهٔ «Googoosh» نیست؛ فقط نامش را شامل می‌شود
+_SPOT_BAND_WORDS = frozenset((
+    "dolls", "band", "group", "orchestra", "ensemble", "quartet", "trio", "quintet", "brothers", "sisters",
+    "project", "crew", "gang", "boys", "girls", "team", "sons", "stars", "kids",
+    "دالز", "دلز", "گروه", "بند", "ارکستر", "تریو", "کوارتت"))
+_SPOT_ARTIST_STOP = frozenset(("the", "and", "feat", "ft", "with", "و", "official", "music", "topic", "vevo"))
+
+
+def _spot_artist_extra_penalty(it: dict, keys) -> float:
+    """نتیجه‌ای که نامِ خواننده‌اش «نامِ خواسته‌شده + توکنِ اضافه» است جریمه می‌شود تا ۱.۰۰ نگیرد:
+      • توکنِ نامِ بند (Dolls/Band/Group/…): ۰.۵ ⇒ «Googoosh Dolls» برای «Googoosh» زیرِ آستانه می‌افتد
+      • هر توکنِ اضافیِ دیگر (Shadmehr ⇒ Shadmehr Aghili): فقط ۰.۰۴ (تساویِ ترتیب؛ ردش نمی‌کند، چون نامِ خانوادگی هم می‌تواند باشد)
+    اگر یکی از خواننده‌های نتیجه «دقیقاً» همان نام باشد (بدونِ توکنِ اضافه)، جریمه ۰ است (فیت: «Googoosh, Hayedeh»)."""
+    try:
+        keys = {k for k in (keys or ()) if k}
+        if not keys:
+            return 0.0
+        worst = None
+        for e in (it.get("artists") or []):
+            etoks = [w for w in _song_norm(e or "").split() if len(w) >= 2]
+            matched = {w for w in etoks if any(k == w or difflib.SequenceMatcher(None, k, w).ratio() >= 0.8 for k in keys)}
+            if not matched:
+                continue
+            extras = [w for w in etoks if w not in matched and w not in _SPOT_ARTIST_STOP]
+            if not extras:
+                return 0.0
+            pen = 0.5 if any(w in _SPOT_BAND_WORDS for w in extras) else min(0.08, 0.04 * len(extras))
+            worst = pen if worst is None else min(worst, pen)
+        return float(worst or 0.0)
+    except Exception:
+        return 0.0
+
 
 def _spot_artist_keys(artist: str) -> set:
     """کلیدهای تطبیق خواننده، هم فارسی و هم لاتین (شایع ↔ Shayea) با املاهایی که جمینی می‌دهد."""
@@ -33072,6 +33171,17 @@ def _spot_pick(items: list, title: str, artist: str, q: str, need=None, akeys=No
                 # خواننده تأیید شده و اسم هم به اسمِ مرجع (از اپل/دیزر) شبیه است؛ تطبیقِ دقیقِ توکن‌ها
                 # («Lanat» با «Laanat») نباید جلوی لینک درست را بگیرد
                 s = max(s, _spot_sim(_spot_deaccent(ref_title), _spot_deaccent(it["title"])))
+        if akeys or artist:                            # «Googoosh Dolls» ≠ «Googoosh»؛ نامِ بند/توکنِ اضافه ⇒ جریمه
+            _pk = set(akeys or ())
+            if not _pk:
+                _pk = {w for w in _song_norm(artist).split() if len(w) >= 2}
+                try:
+                    _pk |= {w for w in _song_norm(_song_latinize(artist, "")[1] or "").split() if len(w) >= 2}
+                except Exception:
+                    pass
+            _pen = _spot_artist_extra_penalty(it, _pk)
+            if _pen:
+                s -= _pen
         s += min(it.get("pop", 0), 100) / 1000.0       # بین دو نتیجهٔ هم‌امتیاز، محبوب‌تر
         if s > best_s:
             best, best_s = it, s
@@ -49659,7 +49769,8 @@ def _ig_video_of(node: dict) -> tuple:
             cands.append((u, vw or w, vh or h))
     if not cands:
         return "", w, h
-    best = max(cands, key=lambda c: (c[1] * c[2], len(c[0])))
+    # بیشترین مساحت؛ اگر ابعادِ همه نامعلوم (0) بود، اولین نسخه (اینستاگرام «بهترین» را اول می‌گذارد) نه «طولانی‌ترین URL»
+    best = max(cands, key=lambda c: (c[1] * c[2], len(c[0]) if (c[1] * c[2]) else 0))
     return best
 
 
@@ -50309,6 +50420,53 @@ def _ig_video_codecs(path: str) -> tuple:
         return "?", "?"
 
 
+def _ig_probe_video(path: str) -> dict:
+    """ابعادِ «واقعیِ نمایشی» ویدیو از روی خودِ فایل (نه متادیتای اینستاگرام که گاهی ابعادِ اصلیِ آپلود است).
+
+    → {w, h (ذخیره‌شده), dw, dh (نمایشی: بعد از چرخش و SAR), rot, sar, fix (چرخش/SAR غیرمربعی ⇒ تلگرام کشیده/کج نشان می‌دهد)}؛
+    بدونِ ffprobe یا با خطا ⇒ {}."""
+    fp = _ig_ffprobe_bin()
+    if not fp:
+        return {}
+    try:
+        import json as _js
+        p = subprocess.run([fp, "-v", "error", "-select_streams", "v:0", "-show_entries",
+                            "stream=width,height,sample_aspect_ratio:stream_tags=rotate:stream_side_data=rotation",
+                            "-of", "json", path], capture_output=True, timeout=30)
+        st = ((_js.loads((p.stdout or b"{}").decode("utf-8", "ignore") or "{}").get("streams")) or [{}])[0]
+        w, h = int(st.get("width") or 0), int(st.get("height") or 0)
+        if w <= 0 or h <= 0:
+            return {}
+        rot = 0
+        try:
+            rot = int(float((st.get("tags") or {}).get("rotate") or 0))
+        except (TypeError, ValueError):
+            rot = 0
+        for sd in (st.get("side_data_list") or []):
+            if isinstance(sd, dict) and sd.get("rotation") not in (None, ""):
+                try:
+                    rot = int(float(sd.get("rotation")))
+                except (TypeError, ValueError):
+                    pass
+        rot = rot % 360
+        sar = 1.0
+        try:
+            _a, _b = str(st.get("sample_aspect_ratio") or "1:1").split(":")
+            if float(_a) > 0 and float(_b) > 0:
+                sar = float(_a) / float(_b)
+        except (TypeError, ValueError):
+            sar = 1.0
+        dw, dh = w, h
+        if abs(sar - 1.0) > 0.01:
+            dw = int(round(w * sar))
+        if rot in (90, 270):
+            dw, dh = dh, dw
+        return {"w": w, "h": h, "dw": dw, "dh": dh, "rot": rot, "sar": sar,
+                "fix": bool(rot or abs(sar - 1.0) > 0.01)}
+    except Exception:
+        return {}
+
+
 def _ig_video_duration(path: str) -> float:
     """مدتِ ویدیو (ثانیه) — برای اینکه تلگرام با مدتِ اشتباه خطا ندهد."""
     fp = _ig_ffprobe_bin()
@@ -50322,13 +50480,15 @@ def _ig_video_duration(path: str) -> float:
     return 0.0
 
 
-def _ig_transcode(path: str, out_dir: str, nw: int, nh: int) -> str:
-    """تبدیلِ ویدیو به H.264 + AAC و کوچک‌کردنش تا زیرِ سقفِ تلگرام؛ مسیرِ خروجی یا ''."""
+def _ig_transcode(path: str, out_dir: str, nw: int, nh: int, fix_sar: bool = False) -> str:
+    """تبدیلِ ویدیو به H.264 + AAC و کوچک‌کردنش تا زیرِ سقفِ تلگرام؛ مسیرِ خروجی یا ''.
+    fix_sar: پیکسلِ غیرمربعی (SAR≠1) ⇒ اول به پیکسلِ مربعی تبدیل می‌شود (ffmpeg خودش چرخش را اعمال می‌کند)."""
     ff = _ig_ffmpeg_bin()
     if not ff:
         return ""
     vf = ("scale={0}:{1}:force_original_aspect_ratio=decrease,scale=trunc(iw/2)*2:trunc(ih/2)*2".format(nw, nh)
           if (nw and nh) else "scale=trunc(iw/2)*2:trunc(ih/2)*2")
+    vf = ("scale=trunc(iw*sar/2)*2:ih,setsar=1," + vf) if fix_sar else (vf + ",setsar=1")
     out = os.path.join(out_dir or ".", "ig_conv.mp4")
     tries = []
     for crf in (26, 30, 34):
@@ -50362,12 +50522,20 @@ def _ig_prepare_video_file(path: str, w: int, h: int, out_dir: str) -> tuple:
         size = os.path.getsize(path)
     except OSError:
         return "", w, h
+    # ابعادِ متادیتای اینستاگرام (w, h) گاهی «ابعادِ اصلیِ آپلود» است و با فایلِ دانلودی فرق دارد؛ مبنای کوچک‌کردن باید خودِ فایل باشد
+    _pr = _ig_probe_video(path)
+    if _pr.get("dw") and _pr.get("dh"):
+        if (w, h) != (_pr["dw"], _pr["dh"]):
+            logger.info(f"[INSTAGRAM] ابعاد: متادیتا {w}x{h} ≠ فایل {_pr['dw']}x{_pr['dh']} "
+                        f"(rot={_pr.get('rot')}, sar={_pr.get('sar', 1.0):.2f}) ⇒ مبنا = فایل")
+        w, h = _pr["dw"], _pr["dh"]
+    _need_fix = bool(_pr.get("fix"))                 # چرخش یا SAR غیرمربعی ⇒ بدونِ تبدیل در تلگرام کشیده/کج دیده می‌شود
     nw, nh = _ig_fit_dims(w, h)
     too_big = size > _IG_MAX_VIDEO_BYTES
     vcodec, acodec = _ig_video_codecs(path)
     # اینستاگرام گاهی HEVC/AV1 می‌دهد؛ تلگرام فقط H.264 را مطمئن پخش می‌کند ⇒ تبدیل لازم است.
     bad_codec = (vcodec not in ("h264", "") or acodec not in ("aac", "none", ""))
-    if not too_big and not bad_codec:
+    if not too_big and not bad_codec and not _need_fix:
         return path, w, h
     if not _ig_mem_ok(350):
         logger.warning("[INSTAGRAM] حافظهٔ آزاد برای تبدیلِ ویدیو کافی نیست")
@@ -50375,7 +50543,7 @@ def _ig_prepare_video_file(path: str, w: int, h: int, out_dir: str) -> tuple:
     ff = _ig_ffmpeg_bin()
     if not ff:
         return (path, w, h) if not too_big else ("", w, h)
-    out = _ig_transcode(path, out_dir, nw, nh)
+    out = _ig_transcode(path, out_dir, nw, nh, fix_sar=bool(_pr.get("sar") and abs(_pr["sar"] - 1.0) > 0.01))
     if out:
         return out, nw, nh
     # تبدیل نشد: اگر فقط مسئلهٔ حجم بود و کدک مشکلی نداشت، همان فایل را بفرست
@@ -50401,6 +50569,14 @@ def _ig_media_kw(it: dict) -> dict:
         dur = 0
     if dur > 0:
         kw["duration"] = dur
+    # فقط ابعادی که از روی خودِ فایلِ ارسالی (ffprobe) خوانده شده؛ ابعادِ متادیتای اینستاگرام هرگز فرستاده نمی‌شود
+    try:
+        if it.get("real_dims"):
+            _w, _h = int(it.get("width") or 0), int(it.get("height") or 0)
+            if _w > 0 and _h > 0:
+                kw["width"], kw["height"] = _w, _h
+    except (TypeError, ValueError):
+        pass
     return kw
 
 
@@ -50636,7 +50812,18 @@ def _ig_fetch_item(it: dict, audio_url: str, deadline: float) -> dict | None:
                 if not path:
                     _ig_rmtree(tmpdir)
                     return None
-                it.update(path=path, tmpdir=tmpdir, width=w, height=h,
+                # ابعادِ نهایی از روی خودِ فایلِ ارسالی (نه متادیتا)؛ همین‌ها به send_video هم داده می‌شود تا نسبتِ تصویر در تلگرام درست باشد
+                _pf = _ig_probe_video(path)
+                _real = bool(_pf.get("dw") and _pf.get("dh") and not _pf.get("fix"))
+                if _pf.get("dw") and _pf.get("dh"):
+                    w, h = _pf["dw"], _pf["dh"]
+                try:
+                    _sz_mb = os.path.getsize(path) / 1048576.0
+                except OSError:
+                    _sz_mb = 0.0
+                logger.info(f"[INSTAGRAM] ویدیوی نهایی {w}x{h} ({_sz_mb:.1f}MB) real_dims={_real} | "
+                            f"متادیتا {int(it.get('width') or 0)}x{int(it.get('height') or 0)}")
+                it.update(path=path, tmpdir=tmpdir, width=w, height=h, real_dims=_real,
                           real_duration=_ig_video_duration(path))
                 return it
             except Exception:
@@ -62098,6 +62285,38 @@ def _fs_limit_hashed(items, page_url=""):
     return out
 
 
+_FS_WEB_PAGE_LINK_CAP = _env_int_simple("FULL_SONG_WEB_PAGE_LINK_CAP", 50, 10, 200)   # سقفِ لینکِ صوتیِ استخراج‌شده از هر تک‌صفحه
+_FS_WEB_REJ_SAMPLES = 6                                                                   # حداکثر نمونهٔ ردشده در لاگِ هر اجرا
+
+
+def _fs_cap_page_links(items, artists, titles, cap: int = 0, want_remix: bool = False):
+    """صفحهٔ آرشیو صدها لینک می‌دهد (مثلاً 349)؛ فقط ≤ cap تای برتر نگه داشته می‌شود: اول لینک‌هایی که نامِ خواننده
+    (verdict=ok) و/یا نامِ آهنگ (و در حالتِ ریمیکسِ کلی «remix») در نامِ فایلشان هست؛ ترتیبِ اصلی درونِ هر گروه حفظ می‌شود."""
+    cap = cap or _FS_WEB_PAGE_LINK_CAP
+    items = list(items or [])
+    if len(items) <= cap:
+        return items
+
+    def _u(m):
+        return str((m.get("url") if isinstance(m, dict) else m) or "")
+
+    def _score(m):
+        try:
+            u = _u(m)
+            fn = _fam_fname_of(u) or ""
+            sc = 0
+            if artists and _fs_artist_verdict(u, artists, titles) == "ok":
+                sc += 2
+            if titles and _fam_name_matches(fn, list(titles)):
+                sc += 1
+            if want_remix and re.search(r"remix|ریمیکس|(?<![a-z])mix(?![a-z])|میکس", _fam_norm_txt(fn, False)):
+                sc += 1
+            return -sc
+        except Exception:
+            return 0
+    return sorted(items, key=_score)[:cap]     # sorted پایدار است
+
+
 def _fs_ref_duration(hit) -> float:
     """ردیفِ iTunes/دیزر ← مدتِ رسمی (ثانیه) یا 0 (نامشخص)."""
     try:
@@ -62189,6 +62408,11 @@ def _fullsong_web_full(titles, artists, tmpd, deadline, ref_dur: float = 0.0, ca
     if not t_all:
         return None
     _want_variant_w = _fs_want_variant(*t_all)        # کاربر خودش کاور/لایو/… خواسته؟
+    _generic_var_w = _fs_generic_variant_title(t_all, a_all)   # «یه ریمیکس/میکس/پادکست» (بدونِ آهنگِ مشخص)
+    _want_remix_w = _generic_var_w or any(
+        re.search(r"remix|ریمیکس|(?<![a-z])mix(?![a-z])|میکس", _fam_norm_txt(_t, False)) for _t in t_all)
+    if _generic_var_w:
+        logger.info(f"[FULLSONG-WEB] درخواستِ کلیِ {t_all[0]!r}: فیلترِ گلچین/آرشیوِ متنِ صفحه نرم، خواننده باید در نامِ فایل تأیید شود")
     queries = []
 
     def _add(q):
@@ -62325,6 +62549,7 @@ def _fullsong_web_full(titles, artists, tmpd, deadline, ref_dur: float = 0.0, ca
                 logger.info(f"[FULLSONG-WEB] صفحهٔ دانلودِ همین آهنگ: {_fam_host(u)}")
             _raw_links = _fam_media_links(html, u) or []
             _kept_links = _fs_limit_hashed(_raw_links, u)
+            _kept_links = _fs_cap_page_links(_kept_links, a_all, t_all, want_remix=_want_remix_w)
             _pg_dbg.append(f"{_fam_host(u)}:200/{len(html) // 1024}KB/{len(_raw_links)}→{len(_kept_links)}L")
             for m in _kept_links:
                 mu = m.get("url") if isinstance(m, dict) else m
@@ -62365,9 +62590,26 @@ def _fullsong_web_full(titles, artists, tmpd, deadline, ref_dur: float = 0.0, ca
     seen_u = set()
     _dbg = []                       # علتِ ردشدنِ ۳ لینکِ اولی که ردشدند (یک خطِ کوتاه در لاگ)
 
+    _rej_cnt = {}                   # علتِ ردشدن ← تعداد (به‌جای یک خطِ لاگ برای هر لینکِ ردشده)
+    _rej_log = {"n": 0}
+
     def _rej(label, why):
+        _k = str(why or "?").split(" ")[0][:32]
+        _rej_cnt[_k] = _rej_cnt.get(_k, 0) + 1
         if len(_dbg) < 3:
             _dbg.append(f"{str(label or '')[:45]!r}: {why}")
+
+    def _rej_sample(msg):
+        """فقط چند نمونهٔ اول لاگ می‌شود؛ بقیه فقط در شمارنده می‌آیند."""
+        if _rej_log["n"] < _FS_WEB_REJ_SAMPLES:
+            _rej_log["n"] += 1
+            logger.info(msg)
+
+    def _rej_flush():
+        if _rej_cnt:
+            _tot = sum(_rej_cnt.values())
+            logger.info(f"[FULLSONG-WEB] ردشده‌ها ({_tot} از {len(cands)} لینک): "
+                        + ", ".join(f"{k}={v}" for k, v in sorted(_rej_cnt.items(), key=lambda kv: -kv[1])[:8]))
 
     _weak = None            # نامزدِ «خواننده تأییدنشده»: فقط اگر تا آخر نسخهٔ تأییدشده‌ای نیامد
     _dl_n = 0               # تعدادِ دانلودهای شروع‌شده (سقف: _FS_WEB_MAX_DL)
@@ -62390,15 +62632,20 @@ def _fullsong_web_full(titles, artists, tmpd, deadline, ref_dur: float = 0.0, ca
             _rej(fname, "ریمیکس/بی‌ربط (نامِ فایل)")
             continue
         if not _want_variant_w and _fs_cover_hit(fname, a_all):
-            logger.info(f"[FULLSONG-WEB] ✘ کاور/بازخوانی/اجرای دیگر: {fname[:60]!r}")
+            _rej_sample(f"[FULLSONG-WEB] ✘ کاور/بازخوانی/اجرای دیگر: {fname[:60]!r}")
             _rej(fname, "cover/live/karaoke (name)")
             continue
         _v = _fs_artist_verdict(mu, a_all, t_all)      # "ok" | "other" | "unknown"
         if _v == "other":
-            logger.info(f"[FULLSONG-WEB] ✘ نامِ خوانندهٔ دیگر در نامِ فایل: {fname[:60]!r}")
+            _rej_sample(f"[FULLSONG-WEB] ✘ نامِ خوانندهٔ دیگر در نامِ فایل: {fname[:60]!r}")
             _rej(fname, "artist_other")
             continue
-        if _fam_archive_hit(hay, False):
+        if _generic_var_w and a_all and _v != "ok":
+            # ریمیکسِ کلی: بدونِ نامِ آهنگ، تنها ضامن نامِ خواننده در نامِ فایل است
+            _rej(fname, "generic_remix:artist_unconfirmed")
+            continue
+        # درخواستِ کلیِ ریمیکس: «gogoosh--5-remix(iran-music.com).mp3» نباید به‌خاطرِ کلمهٔ remix/آرشیو در متنِ صفحه رد شود
+        if (not _generic_var_w) and _fam_archive_hit(hay, _want_remix_w):
             # فقط متن/عنوانِ صفحه بررسی می‌شود: مسیرِ خودِ فایل روی CDNها («/Music/…») گلچین نیست
             _rej(fname, "گلچین/آرشیو (متنِ صفحه)")
             continue
@@ -62488,9 +62735,11 @@ def _fullsong_web_full(titles, artists, tmpd, deadline, ref_dur: float = 0.0, ca
                     logger.info(f"[FULLSONG-WEB] ۲ نامزدِ weak با مدتِ نزدیکِ مرجع (±10s) ⇒ توقفِ دانلودها")
                     break
             continue
+        _rej_flush()
         logger.info(f"[FULLSONG-WEB] ✔ {host} · {size // 1024}KB · {dur:.0f}s · {fname[:50]!r}"
                     f"{'' if hard_name else (' (صفحهٔ دانلود)' if _is_strong_c else ' (نرم)')}")
         return (path, t_all[0], (a_all[0] if a_all else ""), f"وب ({host})", "confirmed")
+    _rej_flush()
     if _weak is not None:
         logger.info("[FULLSONG-WEB] نسخهٔ تأییدشده نبود ⇒ بهترین نامزدِ تأییدنشده (fallback)")
         return _weak
@@ -62730,6 +62979,7 @@ def _fullsong_browser_exact(titles, artists, tmpd, deadline):
     a0 = str((artists or [""])[0] or "").strip()
     if not t0:
         return None
+    _gen_var_b = _fs_generic_variant_title([t0], [a0])      # «یه ریمیکس» کلی ⇒ ریمیکس/آرشیوِ متنِ صفحه رد نشود
     queries = []
 
     def _add(q):
@@ -62821,9 +63071,10 @@ def _fullsong_browser_exact(titles, artists, tmpd, deadline):
         if not re.search(r"\.(mp3|m4a|opus|aac)(?:\?|#|$)", low):
             continue
         fname = _fam_fname_of(mu)
-        if not fname or _FULLSONG_BAD_FILE_RE.search(fname) or _FULLSONG_BAD_FILE_RE.search(low):
+        _bad_rx = _FULLSONG_BAD_FILE_NOVARIANT_RE if _gen_var_b else _FULLSONG_BAD_FILE_RE
+        if not fname or _bad_rx.search(fname) or _bad_rx.search(low):
             continue
-        if _fam_archive_hit(hay, False):
+        if (not _gen_var_b) and _fam_archive_hit(hay, False):
             continue
         try:
             dl = _fam_direct_mp3(mu, tmpd, page_u or src,
@@ -62884,6 +63135,11 @@ def _fullsong_fetch(names, persian_hint: bool = False, deadline: float = 0.0, ex
             artists.append(a)
     if not titles:
         return None
+    # درخواستِ کلیِ «ریمیکس/میکس/پادکست»: مدتِ iTunes مالِ یک ترکِ تصادفی (مثلاً Maah Pishooni (Remix) 167s) است ⇒ قفلِ مدت ممنوع
+    if _fs_generic_variant_title(titles, artists):
+        if ref_dur:
+            logger.info(f"[FULLSONG] درخواستِ کلیِ {titles[0]!r}: مدتِ مرجع {ref_dur:.0f}s نادیده گرفته شد (ref_dur=0)")
+        ref_dur, ref_soft = 0.0, False
     # «عیناً»: وقتی نام از اپل/دیزر/شزم آمده، دست‌کاریِ نام (ترجمهٔ فارسی، لاتین‌سازی) ممنوع است؛
     # همان رشتهٔ اصلی نگه داشته می‌شود تا اول به مرورگر برسد. (جفتِ عنوان/خواننده با هم حفظ می‌شود.)
     _first_pair = next(((t, a) for t, a in (names or []) if t), ("", ""))
@@ -63360,6 +63616,10 @@ def _agent_t_send_song(st: "_AgentState", args: dict) -> str:
         _ex = ThreadPoolExecutor(max_workers=3)
         # کاربر/مدل خودش live / لایو / کنسرت / acoustic / remix خواسته؟ نخواسته ⇒ مرجع = نسخهٔ استودیویی
         _want_var_user = _fs_want_variant(st.question or "", phrase or "", title or "")
+        # «یه ریمیکس/میکس/پادکست از X» (title کلی): نه آهنگِ تصادفیِ iTunes مرجع است، نه مدتش قفل می‌شود
+        _generic_req = _fs_generic_variant_title([title, title_fa], [artist, artist_fa])
+        if _generic_req:
+            logger.info(f"[SONG-SEND] درخواستِ کلیِ {title!r}: مرجعِ iTunes (نام/مدت) نادیده گرفته می‌شود")
         _ref_soft = False                                       # مدتِ مرجع از یک عنوانِ (Live)/(Acoustic)/… آمده؟ ⇒ مدت‌نامطابق فقط fallback
         try:
             from concurrent.futures import TimeoutError as _FutTimeout
@@ -63380,13 +63640,13 @@ def _agent_t_send_song(st: "_AgentState", args: dict) -> str:
                     logger.info(f"[SONG-SEND] مرجعِ iTunes نسخهٔ فرعی است ({_it_t!r}) ⇒ جستجو با {_it_t_clean!r}"
                                 f"{'؛ مدتِ مرجع قطعی نیست' if _ref_soft else ''}")
                     _it_t = _it_t_clean
-                if _it_t:
+                if _it_t and not _generic_req:
                     # نامِ «مرجع» برای مرورگر: در حالتِ «عیناً» همان رشتهٔ اولیهٔ اپل/دیزر/شزم،
                     # وگرنه نامِ تأییدشدهٔ اپل (که ممکن است املای درست‌تری داشته باشد).
                     _ref = (title, artist) if exact else (_it_t, _it_a)
                     _names = [_ref] + [n for n in _names if n != _ref]
             # «مرورگر» وقتی اجرا می‌شود که نام از یک سرویسِ معتبر آمده باشد (اپل/دیزر/شزم)
-            _use_browser = bool(exact) or bool(_hit)
+            _use_browser = (bool(exact) or bool(_hit)) and not _generic_req
             if not _use_browser:
                 exact = False
             # سقفِ زمانِ شکار: هم بودجهٔ خودِ شکار، هم باقی‌ماندهٔ وقتِ کارِ ربات (تا ربات بی‌جواب نماند).
@@ -63400,7 +63660,7 @@ def _agent_t_send_song(st: "_AgentState", args: dict) -> str:
             except Exception:
                 pass
             if _dl > time.monotonic() + 8:
-                f_full = _ex.submit(_fullsong_fetch, _names, _fa_req, _dl, _use_browser, _fs_ref_duration(_hit), _ref_soft) if _FULLSONG_ON else None
+                f_full = _ex.submit(_fullsong_fetch, _names, _fa_req, _dl, _use_browser, (0.0 if _generic_req else _fs_ref_duration(_hit)), (False if _generic_req else _ref_soft)) if _FULLSONG_ON else None
             else:
                 logger.info("[SONG-SEND] وقتِ کار کم است ⇒ شکارِ نسخهٔ کامل رد شد")
                 f_full = None
@@ -73165,6 +73425,8 @@ User replies to a .pptx file: «نخود اینو پی دی اف کن» -> {"tho
 User: «نخود اهنگی که میگه رنگ چشات عسل رو بفرست گوش بدیم» -> {"thought":"wants the song sent, only a lyric is known: send_song runs Apple Music lyric search, verifies, then sends","action":"send_song","args":{"lyric":"رنگ چشات عسل"}}
 User: «دانلود کن بفرست میگه رنگ چشات عسل» -> {"thought":"download a song by lyric = send_song, not make_file","action":"send_song","args":{"lyric":"رنگ چشات عسل"}}
 User: «نخود اهنگ قریب اشنا از گوگوش رو بفرست» -> {"thought":"named Persian song with a typo (قریب→غریب): pass Latin AND the standard Persian spelling","action":"send_song","args":{"title":"Gharibe Ashena","artist":"Googoosh","title_fa":"غریب آشنا","artist_fa":"گوگوش"}}
+Earlier in the chat the user asked for «غریب آشنا» by Googoosh; now: «نخود یه ریمیکس ازش بده» -> {"thought":"remix of the song just discussed (ازش): keep THAT song's name in title and add Remix; do NOT use the bare word remix as the title","action":"send_song","args":{"title":"Gharibe Ashena Remix","artist":"Googoosh","title_fa":"غریب آشنا ریمیکس","artist_fa":"گوگوش"}}
+User: «نخود یه ریمیکس از گوگوش بفرست» (no particular song) -> {"thought":"general remix request for one singer: title is just the generic word","action":"send_song","args":{"title":"remix","artist":"Googoosh","title_fa":"ریمیکس","artist_fa":"گوگوش"}}
 User: «نخود یه آهنگ همینجوری دلی بفرست، حالم خوب نیست» -> {"thought":"no song named: I choose one that fits the sad mood and send it, no list of options","action":"send_song","args":{"pick":true,"mood":"heartfelt, comforting, user feels down"}}
 User: «نخود یه آهنگ خوب بده» -> {"thought":"no song named: pick and send","action":"send_song","args":{"pick":true,"mood":"a good song that fits the chat"}}
 The bot's last message listed 3 numbered songs; user: «گزینه 1 رو بفرستش» -> {"thought":"user picked option 1 from my list: send exactly that song","action":"send_song","args":{"title":"<title of option 1>","artist":"<artist of option 1>"}}
