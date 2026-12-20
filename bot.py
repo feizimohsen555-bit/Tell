@@ -6024,7 +6024,7 @@ def _fam_direct_mp3(url: str, out_dir: str, referer: str, max_bytes: int, deadli
     _min_b = int(min_bytes or 0) or _FAM_DIRECT_MIN_BYTES
     for verify in (True, False):
         try:
-            r = _rq.get(url, headers=hdr, stream=True, timeout=(8, min(30, max(5, left - 2))),
+            r = _rq.get(url, headers=hdr, stream=True, timeout=(min(8, max(3, left - 2)), min(30, max(5, left - 2))),
                         allow_redirects=True, verify=verify)
         except _rq.exceptions.SSLError:
             if verify:
@@ -6046,7 +6046,7 @@ def _fam_direct_mp3(url: str, out_dir: str, referer: str, max_bytes: int, deadli
                 return None
             size, first = 0, True
             with open(path, "wb") as fh:
-                for chunk in r.iter_content(chunk_size=256 * 1024):
+                for chunk in r.iter_content(chunk_size=64 * 1024):       # تکه‌های کوچک ⇒ سقفِ deadline زود چک می‌شود
                     if not chunk:
                         continue
                     if first:
@@ -6218,9 +6218,14 @@ def _fs_rx(p):
 
 
 _FS_COVER_HARD_RE = _fs_rx(
-    r"بازخوانی|کاور|(?<![a-z])cover(?![a-z])|اجرای\s*زنده|(?<![a-z])live(?![a-z])"
+    r"بازخوانی|کاور|(?<![a-z])cover(?![a-z])|اجرای\s*زنده|لایو|کنسرت|(?<![a-z])live(?![a-z])"
     r"|ریمیکس|(?<![a-z])remix(?![a-z])|بی\s*کلام|بیکلام|کارائوکه|(?<![a-z])karaoke(?![a-z])"
-    r"|(?<![a-z])instrumental(?![a-z])")
+    r"|(?<![a-z])instrumental(?![a-z])"
+    # نسخه‌های فرعی (زبانِ دیگر / آکوستیک / پیانو / گیتار / اسلو / اسپید): «hayedeh+-+soghati+(spanish+version)+[320].mp3»
+    r"|(?<![a-z])(?:spanish|english|arabic)[\s_+.\-]*version(?![a-z])"
+    r"|(?<![a-z])(?:piano|guitar)[\s_+.\-]*version(?![a-z])"
+    r"|(?<![a-z])acoustic(?![a-z])|اکوستیک|آکوستیک|(?<![a-z])unplugged(?![a-z])"
+    r"|(?<![a-z])slowed(?![a-z])|(?<![a-z])sped[\s_+.\-]*up(?![a-z])")
 # «با صدای X» / «توسط X» برای خوانندهٔ اصلی هم نوشته می‌شود ⇒ فقط وقتی نشانهٔ کاور است که نامِ خوانندهٔ خواسته‌شده کنارش نباشد
 _FS_COVER_SOFT_RE = _fs_rx(r"با\s*صدای|توسط")
 _FS_COVER_WINDOW = 4      # تعدادِ کلمه‌های بعد از «با صدای/توسط» که برای نامِ خواننده بررسی می‌شود
@@ -6245,6 +6250,48 @@ _FS_COMMON_NAMES = frozenset((
 def _fs_want_variant(*texts) -> bool:
     """کاربر خودش کاور/ریمیکس/لایو/بی‌کلام خواسته؟"""
     return bool(_FS_COVER_HARD_RE.search(_fam_norm_txt(" ".join(str(t or "") for t in texts), False)))
+
+
+# ── نسخهٔ فرعی در «عنوانِ مرجع» (اپل/iTunes): «Soghati (Live)» / «Song [Live at X]» / «Song - Live» /
+#    «(Acoustic)» / «(Remastered 2011)» / «(Radio Edit)».
+#    hard = اجرای واقعاً متفاوت (لایو/آکوستیک/ریمیکس/…) ⇒ مدتش هم متفاوت است؛ soft = همان اجرای استودیویی با برچسبِ فنی.
+_FS_TV_HARD = r"live|acoustic|unplugged|remix|instrumental|karaoke|concert|demo|لایو|اجرای\s*زنده|زنده|کنسرت|اکوستیک|آکوستیک|ریمیکس"
+_FS_TV_SOFT = r"remaster(?:ed)?|radio\s*edit"
+_FS_TV_B = r"(?<![a-z\u0600-\u06ff])(?:%s)(?![a-z\u0600-\u06ff])"
+
+
+def _fs_tv_rx(alt: str) -> tuple:
+    kw = _FS_TV_B % alt
+    return (re.compile(r"\s*[\(\[][^()\[\]]*" + kw + r"[^()\[\]]*[\)\]]", re.I),
+            re.compile(r"\s+[-–—]\s+(?:\d{4}\s+)?" + kw + r".*$", re.I))
+
+
+_FS_TV_HARD_RX = _fs_tv_rx(_FS_TV_HARD)
+_FS_TV_SOFT_RX = _fs_tv_rx(_FS_TV_SOFT)
+# conf نامزدهای «فقط fallback»: weak = خواننده تأیید نشد | dur_mismatch = خواننده تأیید شد ولی مدت با مرجع نمی‌خواند
+_FS_FALLBACK_CONFS = ("weak", "dur_mismatch")
+_FS_CONF_RANK = {"confirmed": 0, "dur_mismatch": 1, "weak": 2}
+
+
+def _fs_title_variant_kind(t) -> str:
+    """عنوان پسوندِ نسخهٔ فرعی دارد؟ ← "hard" | "soft" | ""."""
+    s_ = str(t or "")
+    if not s_:
+        return ""
+    if any(r_.search(s_) for r_ in _FS_TV_HARD_RX):
+        return "hard"
+    if any(r_.search(s_) for r_ in _FS_TV_SOFT_RX):
+        return "soft"
+    return ""
+
+
+def _fs_strip_title_variant(t) -> str:
+    """«Soghati (Live)» ⇒ «Soghati»؛ اگر چیزی نماند همان عنوانِ اصلی."""
+    s_ = str(t or "")
+    for r_ in _FS_TV_HARD_RX + _FS_TV_SOFT_RX:
+        s_ = r_.sub("", s_)
+    s_ = re.sub(r"\s{2,}", " ", s_).strip()
+    return s_ or str(t or "").strip()
 
 
 def _fs_stem(u) -> str:
@@ -6311,11 +6358,22 @@ def _fs_side_has_distinct_artist(side: str, want) -> bool:
     return False
 
 
+def _fs_tok_is_hashlike(w: str) -> bool:
+    """توکنِ شبیه هش/کدِ تصادفیِ CDN: عددِ خالص (01، 1403، 1777234836) یا رشتهٔ ≥ ۱۲ کاراکتری لاتین با ترکیبِ حرف+عدد
+    (dhjhy2stnw5oevv5akk5bzzbvjfnzgjlt2l4da). نامِ چسبیدهٔ بدونِ عدد (mohammadreza…) هش حساب نمی‌شود."""
+    w = str(w or "")
+    if not w:
+        return False
+    if w.isdigit():
+        return True
+    return bool(re.fullmatch(r"[a-z0-9]{12,}", w) and re.search(r"\d", w) and re.search(r"[a-z]", w))
+
+
 def _fs_owner_tokens(side: str) -> list:
     # نامِ سایت («upmusics»، «rozmusic»، «موزیک‌دل») صاحبِ فایل حساب نمی‌شود
-    # اعدادِ خالص (01، 02، 1403) و نامِ سایت‌های رایج هم صاحبِ فایل نیستند
+    # اعدادِ خالص (01، 02، 1403)، هش/کدِ تصادفیِ CDN و نامِ سایت‌های رایج هم صاحبِ فایل نیستند
     return [w for w in _fam_tokens(side)
-            if w not in _FS_OWNER_GENERIC and w not in _FS_OWNER_SITES and not w.isdigit()
+            if w not in _FS_OWNER_GENERIC and w not in _FS_OWNER_SITES and not _fs_tok_is_hashlike(w)
             and not re.search(r"music|mp3|موزیک", w)]
 
 
@@ -6353,7 +6411,7 @@ def _fs_artist_verdict(text, artists, titles=()) -> str:
 
 def _fs_cover_hit(text, artists=None) -> str:
     """نشانهٔ کاور/بازخوانی/اجرای غیراصلی در عنوانِ پست/اسلاگ/نامِ فایل؛ وگرنه ''."""
-    t = _fam_norm_txt(text)
+    t = re.sub(r"[+_]+", " ", _fam_norm_txt(text))        # «hayedeh+-+soghati+(spanish+version)» ← فاصله
     m = _FS_COVER_HARD_RE.search(t)
     if m:
         return m.group(0)
@@ -25279,7 +25337,7 @@ _TRACE_ON = os.environ.get("TRACE_UI", "1").strip().lower() not in ("0", "false"
 _TRACE_TITLE = (os.environ.get("TRACE_TITLE", "") or "نخود").strip()
 _TRACE_MAX_VISIBLE = 7             # بیشترین تعداد مرحلهٔ نمایش‌داده‌شده؛ قدیمی‌ترها «… N مرحلهٔ قبلی» می‌شوند
 _TRACE_TTL = 300.0                 # بعد از این مدت کارتی که کسی نبستش خودش بسته می‌شود
-_TRACE_SUMMARY = os.environ.get("TRACE_SUMMARY", "1").strip().lower() not in ("0", "false", "off", "no")
+_TRACE_SUMMARY = os.environ.get("TRACE_SUMMARY", "0").strip().lower() in ("1", "true", "on", "yes")   # پیش‌فرض خاموش: خلاصهٔ مرحله‌ها بالای جواب نمی‌ماند؛ TRACE_SUMMARY=1 روشنش می‌کند
 _TRACE_THOUGHTS = os.environ.get("TRACE_THOUGHTS", "0").strip().lower() not in ("0", "false", "off", "no")
 _TRACE_CB = "trc:"                 # callback_data = trc:<uid صاحب درخواست>
 _TRACE_SPIN = ("◐", "◓", "◑", "◒")
@@ -25872,7 +25930,11 @@ def handle_trace_cancel_cb(call: types.CallbackQuery):
 # هر ویرایشِ دیگری روی پیام (جواب، حذف، لغو، نوار پیشرفت …) نقطه‌ها را فوراً متوقف می‌کند تا هرگز روی جواب نوشته نشوند.
 # خاموش‌کردن: AI_WAIT_DOTS=0
 _DOTS_ON = os.environ.get("AI_WAIT_DOTS", "1").strip().lower() not in ("0", "false", "off", "no")
-_DOTS_FRAMES = ("•", "••", "•••")
+# شکلِ فریم‌ها: پیش‌فرض نوارِ کوچکِ هم‌سبک با کارتِ پیشرفت (◆ نخود ▰▱▱ ← ▰▰▱ ← ▰▰▰)؛ AI_WAIT_STYLE=dots همان • ← •• ← ••• قدیمی
+if os.environ.get("AI_WAIT_STYLE", "bar").strip().lower() == "dots":
+    _DOTS_FRAMES = ("•", "••", "•••")
+else:
+    _DOTS_FRAMES = ("\u200f◆ نخود ▰▱▱", "\u200f◆ نخود ▰▰▱", "\u200f◆ نخود ▰▰▰")
 try:
     _DOTS_STEP = max(0.3, min(3.0, float(os.environ.get("AI_WAIT_DOTS_STEP_SEC", "0.7") or 0.7)))
 except ValueError:
@@ -26926,15 +26988,51 @@ _AI_MODEL_COOLDOWN: dict = {}
 _AI_CD_WHY: dict = {}       # (سرویس، مدل) → (دلیل، زمان) — فقط برای لاگ تشخیصی «چرا مدل اصلی کنار رفت»؛ روی رفتار اثری ندارد
 
 
+_AI_CD_LOCK = threading.Lock()      # چند ترد (vtrig-race / [AGENT] / [LIGHT] / چت) هم‌زمان کول‌داون می‌گذارند
+
+
 def _ai_cd_set(cd_key: tuple, secs: float, why: str) -> None:
-    """کول‌داون می‌گذارد (دقیقاً مثل قبل) و دلیلش را هم برای لاگ [AI-FALLBACK] / [AGENT-LITE] نگه می‌دارد."""
-    _AI_MODEL_COOLDOWN[cd_key] = time.time() + secs
-    _AI_CD_WHY[(cd_key[0], cd_key[1])] = (why, time.time())
+    """کول‌داون می‌گذارد و دلیلش را هم برای لاگ [AI-FALLBACK] / [AGENT-LITE] نگه می‌دارد.
+    thread-safe؛ کول‌داونِ بلندتر که از قبل هست (مثلاً 240s تایم‌اوت) با یک کول‌داونِ کوتاه‌تر (مثلاً 45s) کوتاه نمی‌شود."""
+    _until = time.time() + secs
+    with _AI_CD_LOCK:
+        if _AI_MODEL_COOLDOWN.get(cd_key, 0) < _until:
+            _AI_MODEL_COOLDOWN[cd_key] = _until
+        _AI_CD_WHY[(cd_key[0], cd_key[1])] = (why, time.time())
 
 
 def _ai_cd_why_text(provider: str, model: str) -> str:
     w = _AI_CD_WHY.get((provider, model))
     return f"{w[0]} ({time.time() - w[1]:.0f}s پیش)" if w else "کول‌داونِ مسیر دیگر/نامشخص"
+
+
+def _llm_env_f(name: str, default: float, lo: float, hi: float) -> float:
+    try:
+        v = float(os.environ.get(name, "") or default)
+    except ValueError:
+        v = float(default)
+    return max(lo, min(hi, v))
+
+
+# ReadTimeout / HTTP 503 / 504 روی یک مدلِ Gemini ⇒ همان مدل (برای همهٔ کلیدها) در vtrig-race، [LIGHT] و [AGENT] این‌قدر کنار می‌رود
+# تا اگر 3.6/3.8 در مسابقهٔ ویس تایم‌اوت خوردند، [AGENT] چند ثانیه بعد دوباره ~10s روی همان دو مدل معطل نشود.
+# env: LLM_SLOW_COOLDOWN_SEC (پیش‌فرض 240 = 4 دقیقه؛ بازه 20 تا 900)
+_LLM_SLOW_CD_SEC = _llm_env_f("LLM_SLOW_COOLDOWN_SEC", 240, 20, 900)
+# کارهای سبکِ [LIGHT] (مهلت ~1.5 تا 3 ثانیه): تایم‌اوتشان مدل را برای تصمیمِ اصلیِ عامل کنار نمی‌گذارد (جدا نگه داشته می‌شود)،
+# ولی خودِ مسیرِ سبک تا این مدت سراغ همان مدلِ کند نمی‌رود. env: LIGHT_TIMEOUT_COOLDOWN_SEC (پیش‌فرض 90)
+_LIGHT_SLOW_CD_SEC = _llm_env_f("LIGHT_TIMEOUT_COOLDOWN_SEC", 90, 5, 900)
+_LIGHT_CD: dict = {}          # (سرویس، مدل) → زمانِ پایانِ کول‌داونِ مخصوصِ مسیرِ سبک
+
+
+def _llm_slow_mark(provider: str, model: str, why: str) -> None:
+    """مدلِ کند/مریض (تایم‌اوت یا 503/504) ⇒ کول‌داونِ مشترکِ بلند برای کلِ مدل."""
+    _ai_cd_set((provider, model), _LLM_SLOW_CD_SEC, why)
+
+
+def _ai_cd_is_gone(provider: str, model: str) -> bool:
+    """کول‌داونِ این مدل بابتِ 400/404 (مدل وجود ندارد) است؟ (چنین مدلی هرگز اجباری امتحان نمی‌شود)"""
+    w = _AI_CD_WHY.get((provider, model))
+    return bool(w) and str(w[0]).startswith(("HTTP 400", "HTTP 404"))
 
 
 def _ai_log_lite_fallback(provider: str, model: str, route: str, why: list, pref_model, upref, user_id) -> None:
@@ -29908,10 +30006,24 @@ def _apple_lyric_search(phrase: str):
                 logger.info("[APPLE-LYR] %s %r ← %s" % (sf, q[:40], [
                     f"{(d.get('attributes') or {}).get('artistName')} - {(d.get('attributes') or {}).get('name')}"
                     for d in data[:3]]))
-            for d in data:                                    # اولین نتیجهٔ معتبر
+            _wv = _fs_want_variant(q)                         # کاربر/بیت خودش live/acoustic/remix خواسته؟
+            _first = None
+            for d in data:                                    # اولین نتیجهٔ معتبر (نامزدِ غیرِ-Live همان خواننده در اولویت)
                 a = d.get("attributes") or {}
                 if a.get("name") and a.get("artistName"):
-                    return str(a["name"]).strip(), str(a["artistName"]).strip()
+                    _nm, _ar = str(a["name"]).strip(), str(a["artistName"]).strip()
+                    if _first is None:
+                        _first = (_nm, _ar)
+                        if _wv or not _fs_title_variant_kind(_nm):
+                            return _first
+                    elif _ar.lower() == _first[1].lower() and not _fs_title_variant_kind(_nm):
+                        logger.info(f"[APPLE-LYR] نتیجهٔ اول نسخهٔ فرعی بود ({_first[0]!r}) ⇒ نسخهٔ استودیویی: {_nm!r}")
+                        return _nm, _ar
+            if _first is not None:                            # همه نسخهٔ فرعی‌اند ⇒ پسوندِ (Live)/(Acoustic)/… برای جستجو پاک می‌شود
+                _st = _fs_strip_title_variant(_first[0])
+                if _st != _first[0]:
+                    logger.info(f"[APPLE-LYR] پسوندِ نسخهٔ فرعی پاک شد: {_first[0]!r} → {_st!r}")
+                return _st, _first[1]
             break                                             # این استورفرنت نتیجه‌ای نداشت ← بعدی
     return None
 
@@ -46883,6 +46995,13 @@ VOICE_TRIGGER_STAGGER = _vx_env_num("VOICE_TRIGGER_STAGGER", 3.0)
 VOICE_TRIGGER_PARALLEL = max(1, int(_vx_env_num("VOICE_TRIGGER_PARALLEL", 4)))
 
 
+# مسابقهٔ ویسِ «نخود» فقط باید «نخود» را بشنود، نه متنِ کامل را دقیق رونویسی کند: در لاگ‌های واقعی flash-lite در 1 تا 1.6s جواب داد
+# و 3.6/3.8 تایم‌اوت خوردند؛ پس lite سریع از همان ثانیهٔ صفر اول است (مدل کامل فقط پشتیبان).
+# خاموش کردن: VOICE_TRIGGER_LITE_FIRST=0 (برمی‌گردد به ترتیبِ قبلی: lite آخر). ترتیبِ دلخواه: VOICE_TRIGGER_MODELS در .env
+_VTRIG_LITE_FIRST = os.environ.get("VOICE_TRIGGER_LITE_FIRST", "1").strip().lower() not in ("0", "false", "off", "no")
+_VTRIG_FAST_PREF = ("gemini-3.1-flash-lite", "gemini-3.5-flash-lite")
+
+
 def _vtrig_models() -> list:
     raw = (_env_get("VOICE_TRIGGER_MODELS") or "").strip()
     if raw:
@@ -46891,7 +47010,12 @@ def _vtrig_models() -> list:
         if ms:
             return ms
     ms = _voice_models()
-    return [m for m in ms if "pro" not in m.lower()] + [m for m in ms if "pro" in m.lower()]
+    ms = [m for m in ms if "pro" not in m.lower()] + [m for m in ms if "pro" in m.lower()]
+    if _VTRIG_LITE_FIRST:
+        lite = [m for m in ms if "lite" in m.lower()]
+        lite.sort(key=lambda m: _VTRIG_FAST_PREF.index(m.lower()) if m.lower() in _VTRIG_FAST_PREF else len(_VTRIG_FAST_PREF))
+        ms = lite + [m for m in ms if "lite" not in m.lower()]
+    return ms
 
 
 def _voice_gemini_race(audio: bytes, mime: str, profile: str, per_timeout: float, budget: float,
@@ -46939,7 +47063,7 @@ def _voice_gemini_race(audio: bytes, mime: str, profile: str, per_timeout: float
                 r = _vx_post(key, model, _vx_body(model, data_b64, mime, profile, thinking=False), per_timeout)
         except requests.exceptions.Timeout:
             logger.warning(f"[VTRIG] gemini/{model} timeout ({per_timeout:.0f}s)")
-            _ai_cd_set(("gemini", model), 45, "VTRIG timeout/503")
+            _llm_slow_mark("gemini", model, "VTRIG timeout/503")
             out.put(("fail", ""))
             return
         except requests.exceptions.ConnectionError as e:
@@ -46989,8 +47113,10 @@ def _voice_gemini_race(audio: bytes, mime: str, profile: str, per_timeout: float
             _AI_MODEL_COOLDOWN[("gemini", model)] = time.time() + _AI_MODELGONE_SEC
         elif st == 429:
             _AI_MODEL_COOLDOWN[("gemini", model, key)] = time.time() + _AI_RATELIMIT_SEC
-        elif st in (500, 502, 503, 504):
-            _ai_cd_set(("gemini", model), 45, "VTRIG timeout/503")
+        elif st in (503, 504):
+            _llm_slow_mark("gemini", model, f"VTRIG HTTP {st}")
+        elif st in (500, 502):
+            _ai_cd_set(("gemini", model), 45, f"VTRIG HTTP {st}")
         logger.warning(f"[VTRIG] gemini/{model} status={st}")
         out.put(("fail", ""))
 
@@ -47001,7 +47127,7 @@ def _voice_gemini_race(audio: bytes, mime: str, profile: str, per_timeout: float
         return not (_AI_DEAD_KEYS.get(c_[0], 0) > nowc_
                     or max(_AI_MODEL_COOLDOWN.get(("gemini", c_[1]), 0), _AI_MODEL_COOLDOWN.get(("gemini", c_[1], c_[0]), 0)) > nowc_)
 
-    def _launch() -> bool:
+    def _launch(force: bool = False) -> bool:
         if not state["lite"] and time.time() - t_start >= 2.4:
             # flash-lite حداکثر ~2.5s بعد از شروع استارت می‌خورد: اولین کاندیدای lite سالم را جلوی صف بیاور
             for j_ in range(state["idx"], len(cands)):
@@ -47014,7 +47140,7 @@ def _voice_gemini_race(audio: bytes, mime: str, profile: str, per_timeout: float
             nowc = time.time()
             if _AI_DEAD_KEYS.get(key, 0) > nowc:
                 continue
-            if max(_AI_MODEL_COOLDOWN.get(("gemini", model), 0), _AI_MODEL_COOLDOWN.get(("gemini", model, key), 0)) > nowc:
+            if (not force and max(_AI_MODEL_COOLDOWN.get(("gemini", model), 0), _AI_MODEL_COOLDOWN.get(("gemini", model, key), 0)) > nowc):
                 continue
             threading.Thread(target=_one, args=(key, model), daemon=True, name="vtrig-race").start()
             state["active"] += 1
@@ -47024,7 +47150,10 @@ def _voice_gemini_race(audio: bytes, mime: str, profile: str, per_timeout: float
         return False
 
     blocked = got400 = conn = False
-    _launch()
+    if not _launch():
+        # همهٔ (کلید، مدل)ها در کول‌داون‌اند ⇒ ربات قفل نکند: از اول (سریع‌ترین/lite) بدونِ توجه به کول‌داون امتحان کن
+        state["idx"] = 0
+        _launch(force=True)
     while state["active"] > 0 and time.time() < deadline:
         try:
             _w = stagger
@@ -56924,7 +57053,8 @@ def _ai_light_json(system_prompt: str, user_block: str, timeout: float, max_toke
                 # کارِ سبک: فقط اولین مدلی که کول‌داون ندارد؛ اگر کند بود یا همه در کول‌داون بودند ⇒ سرویسِ بعدی (Groq)
                 _now_l = time.time()
                 _live = [m_ for m_ in models
-                         if max(_AI_MODEL_COOLDOWN.get((provider, m_), 0), _AI_MODEL_COOLDOWN.get((provider, m_, key), 0)) <= _now_l]
+                         if max(_AI_MODEL_COOLDOWN.get((provider, m_), 0), _AI_MODEL_COOLDOWN.get((provider, m_, key), 0),
+                                _LIGHT_CD.get((provider, m_), 0)) <= _now_l]
                 if not _live:
                     _why.append(f"{provider}: همهٔ مدل‌ها در کول‌داون (کارِ سبک ⇒ سرویسِ بعدی)")
                     continue
@@ -56933,13 +57063,25 @@ def _ai_light_json(system_prompt: str, user_block: str, timeout: float, max_toke
             _think_p = think
             if _agent_gem and _AGENT_THINK_RANK.get(str(think), 1) < _AGENT_THINK_RANK[_AGENT_MIN_THINK]:
                 _think_p = _AGENT_MIN_THINK            # کفِ تفکر: minimal/off → low
+            # همهٔ مدل‌های این سرویس در کول‌داون‌اند (مثلاً 3.6/3.8 بعد از تایم‌اوتِ vtrig-race و lite هم 503) ⇒ ربات قفل نکند:
+            # سریع‌ترین (lite) یا زودتر-آزادشونده را بدونِ توجه به کول‌داون یک بار امتحان کن (مدلِ ناموجود/404 هرگز)
+            _force_m = None
+            if not light:
+                _nf = time.time()
+                _cdv = [(max(_AI_MODEL_COOLDOWN.get((provider, m_), 0), _AI_MODEL_COOLDOWN.get((provider, m_, key), 0)), m_)
+                        for m_ in models[:_lim] if not _ai_cd_is_gone(provider, m_)]
+                if _cdv and all(c_ > _nf for c_, _m in _cdv) and len(_cdv) == len(models[:_lim]):
+                    _lt = [x_ for x_ in _cdv if "lite" in str(x_[1]).lower()]
+                    _force_m = min(_lt)[1] if _lt else min(_cdv)[1]
+                    _why.append(f"{provider}: همهٔ مدل‌ها در کول‌داون ⇒ {_force_m} اجباری امتحان می‌شود")
+                    logger.warning(f"[AGENT] همهٔ مدل‌های {provider} در کول‌داون ⇒ {_force_m} اجباری (ربات قفل نکند)")
             for _mi, model in enumerate(models[:_lim]):
                 remaining = deadline - time.time()
                 if remaining < 0.8:
                     _why.append(f"{provider}/{model}: مهلتِ کل ({timeout:.0f}s) تمام شده بود")
                     return _fail()
                 cd = max(_AI_MODEL_COOLDOWN.get((provider, model), 0), _AI_MODEL_COOLDOWN.get((provider, model, key), 0))
-                if cd > time.time():
+                if cd > time.time() and model != _force_m:
                     _why.append(f"{provider}/{model}: کول‌داون ({cd - time.time():.0f}s مانده) ← {_ai_cd_why_text(provider, model)}")
                     continue
                 # سقف «هر تلاش» (نه کل مهلت): قبلاً یک تلاشِ گیرکرده کل مهلت (14 ثانیهٔ agent) را می‌خورد
@@ -56965,8 +57107,14 @@ def _ai_light_json(system_prompt: str, user_block: str, timeout: float, max_toke
                                       think=(_think_p if provider == "gemini" else think))
                 except requests.exceptions.Timeout:
                     if not light:      # تایم‌اوتِ کارِ سبک (مهلتِ 3ثانیه‌ای) نباید مدل را از تصمیمِ اصلیِ عامل کنار بگذارد
-                        _ai_cd_set((provider, model, key), min(_AGENT_TIMEOUT_CD_SEC if quality else _AI_BUSY_SEC, 30),
-                                   f"تایم‌اوت {_per:.0f}s (think={_think_p if provider == 'gemini' else think})")
+                        _tmo_why = f"تایم‌اوت {_per:.0f}s (think={_think_p if provider == 'gemini' else think})"
+                        if provider == "gemini":
+                            # کول‌داونِ مشترکِ مدل‌محور (نه فقط همین کلید): vtrig-race و [LIGHT] هم همین را می‌بینند
+                            _ai_cd_set((provider, model), max(_LLM_SLOW_CD_SEC, _AGENT_TIMEOUT_CD_SEC), _tmo_why)
+                        else:
+                            _ai_cd_set((provider, model, key), min(_AGENT_TIMEOUT_CD_SEC if quality else _AI_BUSY_SEC, 30), _tmo_why)
+                    else:
+                        _LIGHT_CD[(provider, model)] = time.time() + _LIGHT_SLOW_CD_SEC
                     _why.append(f"{provider}/{model}: تایم‌اوت بعد از {_per:.0f}s (think={_think_p if provider == 'gemini' else think})")
                     logger.warning(f"[LIGHT] {provider}/{model} کند بود ({_per:.1f}s) — مدل بعدی")
                     continue
@@ -57004,7 +57152,10 @@ def _ai_light_json(system_prompt: str, user_block: str, timeout: float, max_toke
                     _ai_cd_set((provider, model, key), _ai_rl_sec(provider, r), "HTTP 429 (سهمیه/نرخ؛ فقط همین کلید)")
                 elif r.status_code in (500, 502, 503, 504):
                     # 503 «high demand»: مدلِ شلوغ 45 ثانیه کنار برود تا پیام بعدی دوباره 3 ثانیه رویش نسوزد
-                    _ai_cd_set((provider, model), (45 if r.status_code == 503 else _AI_BUSY_SEC), f"HTTP {r.status_code} (شلوغ)")
+                    if provider == "gemini" and r.status_code in (503, 504) and not light:
+                        _llm_slow_mark(provider, model, f"HTTP {r.status_code} (شلوغ)")
+                    else:
+                        _ai_cd_set((provider, model), (45 if r.status_code == 503 else _AI_BUSY_SEC), f"HTTP {r.status_code} (شلوغ)")
                 else:
                     break
         if not _tried_keys:
@@ -59805,9 +59956,12 @@ def _song_artist_match(want_artists, got_artist: str) -> bool:
     return False
 
 
-def _songsend_itunes_pick(title: str, artist: str):
+def _songsend_itunes_pick(title: str, artist: str, want_variant=None):
     """(اسم، خواننده) ← بهترین ردیف iTunes (با previewUrl/لینک) یا None؛ امتیازِ عنوان و خواننده جدا حساب می‌شود
-    (عنوان ≥ 0.72 یا تطابقِ کاملِ کلمات؛ و اگر خواننده داده شده، شباهتِ خواننده ≥ 0.65)."""
+    (عنوان ≥ 0.72 یا تطابقِ کاملِ کلمات؛ و اگر خواننده داده شده، شباهتِ خواننده ≥ 0.65).
+    want_variant: کاربر live/acoustic/remix خواسته؟ (None ⇒ از خودِ عنوان). اگر نخواسته، ردیف‌های «(Live)»… جریمه می‌شوند
+    تا نسخهٔ استودیویی (و مدتِ رسمیِ آن) مرجع شود و ردیفِ Live جلوی ادامهٔ جستجو در بقیهٔ استورفرنت‌ها را نگیرد."""
+    _wv = bool(want_variant) if want_variant is not None else _fs_want_variant(title)
     lt, la = _song_latinize(title, artist) if title else (title, artist)
     terms = []
     _lt_c, _t_c = _fs_clean_title(lt or ""), _fs_clean_title(title or "")        # بدونِ «(feat. …)»: اپل اغلب فقط اسمِ ساده را دارد
@@ -59873,6 +60027,12 @@ def _songsend_itunes_pick(title: str, artist: str):
                             continue
                     t_rank = max(t_sc, 0.8) if words_ok else t_sc
                     sc = (0.6 * t_rank + 0.4 * a_sc) if want_artists else t_rank
+                    if not _wv:
+                        _vk = _fs_title_variant_kind(it.get("trackName") or "")
+                        if _vk == "hard":
+                            sc -= 0.12                   # «Soghati (Live)» (0.88) ⇒ 0.76 < 0.85: جستجو برای نسخهٔ استودیویی ادامه پیدا می‌کند
+                        elif _vk == "soft":
+                            sc -= 0.04                   # (Remastered)/(Radio Edit): فقط پایین‌تر از نسخهٔ ساده
                     if it.get("previewUrl"):
                         sc += 0.01                       # با برابری، ردیفِ دارای پیش‌نمایش
                     if sc > best_s:
@@ -60662,7 +60822,9 @@ _FULLSONG_MIN_FULL_SEC = 55
 # فایلِ کوچک‌تر از حدِ «کامل» هم پذیرفته می‌شود (باز بهتر از «هیچ فایلی نفرست»).
 _FULLSONG_MIN_SOFT_BYTES = 600_000
 # مدتِ فایل باید با مدتِ رسمیِ آهنگ (iTunes: trackTimeMillis) در این تلرانس بخواند؛ وگرنه کاور/نسخهٔ دیگر است ⇒ رد.
-_FS_DUR_TOL_SEC = _env_int_simple("FULL_SONG_DUR_TOL_SEC", 20, 3, 120)
+_FS_DUR_TOL_SEC = _env_int_simple("FULL_SONG_DUR_TOL_SEC", 35, 3, 120)
+# سقفِ زمانیِ «هر دانلودِ» _fam_direct_mp3 در FULLSONG-WEB: یک سایتِ کند (مثل rokna.net) کلِ بودجهٔ باقی‌مانده را نبلعد
+_FS_WEB_DL_CAP_SEC = _env_int_simple("FULL_SONG_WEB_DL_CAP_SEC", 8, 3, 60)
 
 
 def _fs_ref_duration(hit) -> float:
@@ -60687,11 +60849,15 @@ def _fs_dur_mismatch(dur, ref) -> bool:
         return False
 
 
-def _fs_post_download_gate(path: str, artists, verdict: str, ref_dur: float = 0.0, dur=None):
-    """فایلِ دانلودشده ← (ok, conf, علتِ رد, مدت).
+def _fs_post_download_gate(path: str, artists, verdict: str, ref_dur: float = 0.0, dur=None, ref_soft: bool = False):
+    """فایلِ دانلودشده ← (ok, conf, علت/توضیح, مدت).
     • تگِ ID3 خوانندهٔ دیگری را نشان بدهد و نامِ فایل هم خواننده را تأیید نکرده باشد ⇒ رد
-    • مدت با مدتِ رسمی نخواند ⇒ رد
-    • conf = "confirmed" (خواننده در نامِ فایل یا تگ تأیید شد) | "weak" (هیچ نشانی نبود ⇒ فقط fallback)"""
+    • مدت با مدتِ رسمی نخواند:
+        - خواننده تأییدشده (نامِ فایل/تگ) ⇒ رد «قطعی» نیست؛ conf="dur_mismatch" (فقط fallback)
+        - مرجع نرم است (ref_soft: مدتِ مرجع از عنوانِ Live/Acoustic/… گرفته شده) ⇒ conf="weak" (فقط fallback)
+        - وگرنه ⇒ رد
+    • conf = "confirmed" (خواننده در نامِ فایل یا تگ تأیید شد) | "weak" (هیچ نشانی نبود ⇒ فقط fallback)
+             | "dur_mismatch" (تأییدشده ولی مدت نمی‌خواند ⇒ فقط fallback)"""
     tv = _fs_tag_artist_verdict(path, artists)
     if tv == "other" and verdict != "ok":
         return False, "", "تگِ ID3 خوانندهٔ دیگری را نشان می‌دهد", 0.0
@@ -60700,9 +60866,15 @@ def _fs_post_download_gate(path: str, artists, verdict: str, ref_dur: float = 0.
             dur = float((_song_probe(path) or (0.0, False))[0] or 0.0)
         except Exception:
             dur = 0.0
+    _conf = "confirmed" if (verdict == "ok" or tv == "ok") else "weak"
     if _fs_dur_mismatch(dur, ref_dur):
-        return False, "", f"مدت {dur:.0f}s با مدتِ رسمی {ref_dur:.0f}s نمی‌خواند", dur
-    return True, ("confirmed" if (verdict == "ok" or tv == "ok") else "weak"), "", dur
+        _msg = f"مدت {dur:.0f}s با مدتِ رسمی {ref_dur:.0f}s نمی‌خواند"
+        if _conf == "confirmed":
+            return True, "dur_mismatch", _msg, dur
+        if ref_soft:
+            return True, "weak", _msg, dur
+        return False, "", _msg, dur
+    return True, _conf, "", dur
 
 _FULLSONG_BAD_FILE_RE = re.compile(
     r"(?:^|[^a-z])(?:preview|sample|demo|snippet|teaser|intro|ringtone|short|remix|mix|live|cover|karaoke|instrumental|edit)(?:[^a-z]|$)"
@@ -60721,7 +60893,7 @@ def _fullsong_bad_file(s, want_variant: bool = False) -> bool:
     return bool((_FULLSONG_BAD_FILE_NOVARIANT_RE if want_variant else _FULLSONG_BAD_FILE_RE).search(str(s or "")))
 
 
-def _fullsong_web_full(titles, artists, tmpd, deadline, ref_dur: float = 0.0, cancel=None):
+def _fullsong_web_full(titles, artists, tmpd, deadline, ref_dur: float = 0.0, cancel=None, ref_soft: bool = False):
     """«نتیجهٔ اپل/شناسایی را ببر سرچ کن» ← فایلِ کاملِ آهنگ از وب.
 
     تضمینِ «نسخهٔ کامل بودن»:
@@ -60923,15 +61095,22 @@ def _fullsong_web_full(titles, artists, tmpd, deadline, ref_dur: float = 0.0, ca
                     f"({'نام' if hard_name else ('صفحهٔ دانلود' if _is_strong_c else 'نرم')})")
         # Referer=آدرسِ صفحه + User-Agent داخلِ _fam_direct_mp3 فرستاده می‌شود.
         # HTTP 200 + بالای ۵۰۰KB + غیر HTML ⇒ مستقیم قبول؛ زیرِ ۵۰۰KB (مثلاً تلفظِ دیکشنری) همیشه رد.
+        # سقفِ اختصاصیِ هر دانلود: یک سایتِ کند (rokna.net) نباید کلِ بودجهٔ باقی‌مانده را بنبلعد؛ شکست/تایم‌اوت لاگ می‌شود
+        _dl_dead = min(deadline, time.monotonic() + _FS_WEB_DL_CAP_SEC)
+        _t_dl0 = time.monotonic()
         try:
             dl = _fam_direct_mp3(mu, tmpd, page_u or src,
-                                 min(_FULLSONG_DL_MAX_BYTES, _FULLSONG_MAX_BYTES), deadline,
+                                 min(_FULLSONG_DL_MAX_BYTES, _FULLSONG_MAX_BYTES), _dl_dead,
                                  min_bytes=500_000, cancel=cancel)
         except BaseException as e:
             logger.info(f"[FULLSONG-WEB] دانلود خطا :: {_err_cause(e)}")
             dl = None
         if not dl:
-            _rej(fname, "دانلود رد شد (غیر-۲۰۰ / HTML / زیر ۳۰۰KB / قطع)")
+            _el_dl = time.monotonic() - _t_dl0
+            _tmo_dl = time.monotonic() >= _dl_dead - 0.5
+            logger.info(f"[FULLSONG-WEB] ✘ دانلود {_fam_host(mu)} {fname[:45]!r}: "
+                        f"{'تایم‌اوت' if _tmo_dl else 'ناموفق'} بعد از {_el_dl:.1f}s (سقفِ هر دانلود {_FS_WEB_DL_CAP_SEC}s) ⇒ نامزدِ بعدی")
+            _rej(fname, f"دانلود رد شد/تایم‌اوت {_el_dl:.0f}s (غیر-۲۰۰ / HTML / زیر ۳۰۰KB / قطع)")
             continue
         path, size = dl[0], int(dl[1] or 0)
         dur = 0.0
@@ -60955,7 +61134,7 @@ def _fullsong_web_full(titles, artists, tmpd, deadline, ref_dur: float = 0.0, ca
             except OSError:
                 pass
             continue
-        _ok_g, _conf, _why_g, _ = _fs_post_download_gate(path, a_all, _v, ref_dur, dur=dur)
+        _ok_g, _conf, _why_g, _ = _fs_post_download_gate(path, a_all, _v, ref_dur, dur=dur, ref_soft=ref_soft)
         if not _ok_g:
             logger.info(f"[FULLSONG-WEB] ✘ {fname[:50]!r}: {_why_g}")
             _rej(fname, _why_g)
@@ -60965,11 +61144,13 @@ def _fullsong_web_full(titles, artists, tmpd, deadline, ref_dur: float = 0.0, ca
                 pass
             continue
         host = _fam_host(mu)
-        if _conf == "weak":
-            # خواننده در نامِ فایل/تگ تأیید نشد ⇒ برندهٔ فوری نیست؛ تا پایان دنبالِ نسخهٔ تأییدشده می‌گردیم
-            logger.info(f"[FULLSONG-WEB] ≈ {host} · {size // 1024}KB · {dur:.0f}s · {fname[:50]!r} (خواننده تأییدنشده ⇒ فقط fallback)")
-            if _weak is None:
-                _weak = (path, t_all[0], (a_all[0] if a_all else ""), f"وب ({host})", "weak")
+        if _conf in _FS_FALLBACK_CONFS:
+            # weak: خواننده در نامِ فایل/تگ تأیید نشد | dur_mismatch: تأییدشده ولی مدت نمی‌خواند
+            # ⇒ برندهٔ فوری نیست؛ تا پایان دنبالِ نسخهٔ بهتر می‌گردیم (بهترین رتبه نگه داشته می‌شود)
+            logger.info(f"[FULLSONG-WEB] ≈ {host} · {size // 1024}KB · {dur:.0f}s · {fname[:50]!r} "
+                        f"({_why_g or 'خواننده تأییدنشده'} ⇒ فقط fallback:{_conf})")
+            if _weak is None or _FS_CONF_RANK.get(_conf, 2) < _FS_CONF_RANK.get(_weak[4], 2):
+                _weak = (path, t_all[0], (a_all[0] if a_all else ""), f"وب ({host})", _conf)
             continue
         logger.info(f"[FULLSONG-WEB] ✔ {host} · {size // 1024}KB · {dur:.0f}s · {fname[:50]!r}"
                     f"{'' if hard_name else (' (صفحهٔ دانلود)' if _is_strong_c else ' (نرم)')}")
@@ -60993,7 +61174,8 @@ _FS_DIRECT_FEAT_RE = re.compile(r"(?:feat\.?|ft\.?|featuring)\s+([^)\]\[]+)", re
 _FS_DIRECT_BUDGET_SEC = 22
 
 
-def _direct_fa_sites_fetch(artists, titles, clean_title, tmpd, deadline, ref_dur: float = 0.0, cancel=None):
+def _direct_fa_sites_fetch(artists, titles, clean_title, tmpd, deadline, ref_dur: float = 0.0, cancel=None,
+                           ref_soft: bool = False):
     """سرچِ مستقیم روی سرچِ داخلیِ سایت‌های موزیکِ ایرانیِ وردپرسی (مستقل از Yahoo/Bing/DDG ⇒ بدونِ خطای 500).
 
     هر سایت موازی: GET https://<domain>/?s=<query> (timeout=6s) ← پست‌هایی که «کلِ عبارتِ clean_title»
@@ -61145,7 +61327,7 @@ def _direct_fa_sites_fetch(artists, titles, clean_title, tmpd, deadline, ref_dur
                     dl = None
                 if dl:
                     size = int(dl[1] or 0)
-                    _ok_g, _conf, _why_g, _dur_g = _fs_post_download_gate(dl[0], artists, _verd.get(mu, "unknown"), ref_dur)
+                    _ok_g, _conf, _why_g, _dur_g = _fs_post_download_gate(dl[0], artists, _verd.get(mu, "unknown"), ref_dur, ref_soft=ref_soft)
                     if not _ok_g:
                         logger.info(f"[DIRECT-SITE] {dom} ✘ {(_fam_fname_of(mu) or '')[:60]!r}: {_why_g}")
                         try:
@@ -61172,8 +61354,8 @@ def _direct_fa_sites_fetch(artists, titles, clean_title, tmpd, deadline, ref_dur
                     logger.info(f"[DIRECT-SITE] {futs[f]} خطا :: {_err_cause(e)}")
                     continue
                 if res:
-                    if len(res) >= 5 and res[4] == "weak":
-                        if _weak is None:
+                    if len(res) >= 5 and res[4] in _FS_FALLBACK_CONFS:
+                        if _weak is None or _FS_CONF_RANK.get(res[4], 2) < _FS_CONF_RANK.get(_weak[4], 2):
                             _weak = res
                         continue          # برندهٔ فوری نیست؛ سایت‌های دیگر هنوز ممکن است فایلِ تأییدشده بدهند
                     return res
@@ -61338,12 +61520,13 @@ def _fullsong_browser_exact(titles, artists, tmpd, deadline):
 
 
 def _fullsong_fetch(names, persian_hint: bool = False, deadline: float = 0.0, exact: bool = False,
-                    ref_dur: float = 0.0):
+                    ref_dur: float = 0.0, ref_soft: bool = False):
     """names: [(title, artist), ...] ← dict(data, fname, source, title, performer) یا None (منبع پیدا نشد).
     persian_hint: بیت/درخواستِ اصلیِ کاربر فارسی بوده (حتی اگر اسم‌ها در مرحلهٔ شناسایی لاتین شده باشند).
     deadline: سقفِ زمانیِ این شکار (۰ = پیش‌فرض) — تا کارِ کلِ ربات معطلِ شکار نشود.
     exact: نام‌ها از یک سرویسِ معتبر (اپل/دیزر/شزم) آمده‌اند ⇒ بدونِ ترجمه/لاتین‌سازی/تطبیقِ سخت
-    عیناً به «مرورگر» می‌روند."""
+    عیناً به «مرورگر» می‌روند.
+    ref_dur: مدتِ رسمیِ مرجع (ثانیه)؛ ref_soft: آن مدت از عنوانی با (Live)/(Acoustic)/… گرفته شده (کاربر نخواسته) ⇒ قطعی نیست."""
     if not _FULLSONG_ON:
         return None
     titles, artists = [], []
@@ -61476,7 +61659,8 @@ def _fullsong_fetch(names, persian_hint: bool = False, deadline: float = 0.0, ex
         # cancel_event مشترکِ DIRECT-SITE / fa-music / FULLSONG-WEB: به‌محضِ انتخابِ فایلِ تأییدشده (یا پایانِ شکار) ست می‌شود
         _cancel = _thr_fs.Event()
         if ref_dur:
-            logger.info(f"[FULLSONG] مدتِ رسمیِ آهنگ ≈ {ref_dur:.0f}s (تلرانس ±{_FS_DUR_TOL_SEC}s)")
+            logger.info(f"[FULLSONG] مدتِ رسمیِ آهنگ ≈ {ref_dur:.0f}s (تلرانس ±{_FS_DUR_TOL_SEC}s)"
+                        f"{' — مرجع نسخهٔ فرعی (Live/…) است ⇒ مدت‌نامطابق فقط fallback' if ref_soft else ''}")
 
         def _gated(fn):
             def _run():
@@ -61487,7 +61671,7 @@ def _fullsong_fetch(names, persian_hint: bool = False, deadline: float = 0.0, ex
                 finally:
                     with _gate_lock:
                         _gate["done"] += 1
-                        _hit_ok = bool(_res) and not (len(_res) >= 5 and _res[4] == "weak")   # «تأییدنشده» برنده حساب نمی‌شود
+                        _hit_ok = bool(_res) and not (len(_res) >= 5 and _res[4] in _FS_FALLBACK_CONFS)   # weak / dur_mismatch برنده حساب نمی‌شود
                         if _hit_ok:
                             _gate["hit"] = True
                         if _hit_ok or _gate["done"] >= 2:
@@ -61497,9 +61681,9 @@ def _fullsong_fetch(names, persian_hint: bool = False, deadline: float = 0.0, ex
         _clean_t = next((_fs_clean_title(t) for t in titles if not _fa_rx.search(t or "")), "") \
             or _fs_clean_title(titles[0]) or titles[0]
         _plan.append(("سایت‌های موزیک ایرانی (جستجوی مستقیم)",
-                      _gated(lambda d=_sub("ds"): _direct_fa_sites_fetch(artists, titles, _clean_t, d, deadline, ref_dur, _cancel))))
+                      _gated(lambda d=_sub("ds"): _direct_fa_sites_fetch(artists, titles, _clean_t, d, deadline, ref_dur, _cancel, ref_soft))))
         _plan.append(("وب (سرچِ نامِ اپل)",
-                      _gated(lambda d=_sub("wf"): _fullsong_web_full(titles, artists, d, deadline, ref_dur, _cancel))))
+                      _gated(lambda d=_sub("wf"): _fullsong_web_full(titles, artists, d, deadline, ref_dur, _cancel, ref_soft))))
         if _exact_pair:
             # fallback: همان رشتهٔ اپل/دیزر/شزم در مرورگر — فقط بعد از تمام‌شدنِ DIRECT-SITE و FULLSONG-WEB بی‌نتیجه
             def _browser_fallback(d=_sub("br")):
@@ -61529,31 +61713,43 @@ def _fullsong_fetch(names, persian_hint: bool = False, deadline: float = 0.0, ex
                 except Exception as e:
                     logger.info(f"[FULLSONG] {_lbl} شروع نشد :: {_err_cause(e)}")
             _t_start = time.monotonic()
-            _weak = None                       # (res, label) نامزدِ «خواننده تأییدنشده»؛ فقط اگر تا پایان نسخهٔ تأییدشده نیامد
+            _fb = []                           # نامزدهای «فقط fallback»: [(رتبه, ترتیب, res, label)]؛ رتبه: confirmed < dur_mismatch < weak
+
+            def _triage(res, _lbl):
+                """نتیجهٔ یک منبع ← ("win" | "fb" | "drop", conf, توضیح).
+                منابعی که خودشان مدت/تگ را نسنجیده‌اند (fa-music / آرشیو / مرورگر) اینجا سنجیده می‌شوند.
+                • مدت نخواند + خواننده تأییدشده (fa-music با conf=confirmed) ⇒ fallback با conf=dur_mismatch (دیگر DROP نمی‌شود)
+                • مدت نخواند + مرجع نرم (ref_soft) ⇒ fallback با conf=weak؛ وگرنه DROP
+                • تگِ ID3 خوانندهٔ دیگری را نشان بدهد و نامِ فایل تأیید نکرده باشد ⇒ DROP"""
+                _unch = len(res) < 5 or _lbl == fa_label
+                _c = res[4] if len(res) >= 5 else ("confirmed" if _lbl == fa_label else "")
+                if _unch and artists:
+                    if (_fs_tag_artist_verdict(res[0], artists) == "other"
+                            and _fs_artist_verdict(res[0], artists, titles) != "ok"):
+                        return "drop", "", "تگِ ID3 خوانندهٔ دیگری را نشان می‌دهد"
+                if _unch and ref_dur:
+                    try:
+                        _d = float((_song_probe(res[0]) or (0.0, False))[0] or 0.0)
+                    except Exception:
+                        _d = 0.0
+                    if _fs_dur_mismatch(_d, ref_dur):
+                        _m = f"مدت {_d:.0f}s با مدتِ رسمی {ref_dur:.0f}s نمی‌خواند"
+                        if _c == "confirmed":
+                            return "fb", "dur_mismatch", _m
+                        if ref_soft:
+                            return "fb", "weak", _m
+                        return "drop", "", _m
+                if _c in _FS_FALLBACK_CONFS:
+                    return "fb", _c, ""
+                return "win", (_c or "confirmed"), ""
 
             def _accept(res, _lbl):
-                """نتیجهٔ یک منبع ← dict قابل‌ارسال یا None (مدتِ نامطابق / حجمِ نامعتبر)."""
+                """نتیجهٔ یک منبع ← dict قابل‌ارسال یا None (حجمِ نامعتبر / فایلِ ناقابل‌نرمال‌سازی)."""
                 if len(res) >= 4:
                     path, got_title, got_artist, src_label = res[0], res[1], res[2], res[3]
                 else:
                     path, got_title, got_artist = res[0], res[1], res[2]
                     src_label = _lbl
-                # منابعی که خودشان مدت/تگ را نسنجیده‌اند (fa-music / آرشیو / مرورگر؛ fa-music با conf=weak هم)
-                _unchecked = len(res) < 5 or _lbl == fa_label
-                if _unchecked and artists:
-                    # تگِ ID3 خوانندهٔ دیگری را نشان بدهد و نامِ فایل هم خواننده را تأیید نکرده باشد ⇒ رد
-                    if (_fs_tag_artist_verdict(path, artists) == "other"
-                            and _fs_artist_verdict(path, artists, titles) != "ok"):
-                        logger.info(f"[FULLSONG] ✘ {src_label}: تگِ ID3 خوانندهٔ دیگری را نشان می‌دهد")
-                        return None
-                if _unchecked and ref_dur:
-                    try:
-                        _d = float((_song_probe(path) or (0.0, False))[0] or 0.0)
-                    except Exception:
-                        _d = 0.0
-                    if _fs_dur_mismatch(_d, ref_dur):
-                        logger.info(f"[FULLSONG] ✘ {src_label}: مدت {_d:.0f}s با مدتِ رسمی {ref_dur:.0f}s نمی‌خواند")
-                        return None
                 path = _fullsong_normalize_file(path, tmpd)
                 if not path:
                     return None
@@ -61576,10 +61772,16 @@ def _fullsong_fetch(names, persian_hint: bool = False, deadline: float = 0.0, ex
                         continue
                     if not res:
                         continue
-                    if len(res) >= 5 and res[4] == "weak":
-                        if _weak is None:
-                            _weak = (res, _lbl)
-                        logger.info(f"[FULLSONG] ≈ {res[3]}: خواننده در نامِ فایل/تگ تأیید نشد ⇒ فقط fallback؛ منتظرِ نسخهٔ تأییدشده")
+                    _src_l = res[3] if len(res) >= 4 else _lbl
+                    _tri, _cf, _why = _triage(res, _lbl)
+                    if _tri == "drop":
+                        logger.info(f"[FULLSONG] ✘ {_src_l}: {_why}")
+                        continue
+                    if _tri == "fb":
+                        _fb.append((_FS_CONF_RANK.get(_cf, 2), len(_fb), res, _lbl))
+                        logger.info(f"[FULLSONG] ≈ {_src_l}: "
+                                    f"{(_why + ' ⇒ ') if _why else 'خواننده در نامِ فایل/تگ تأیید نشد ⇒ '}"
+                                    f"فقط fallback ({_cf})؛ منتظرِ نسخهٔ بهتر")
                         continue
                     _out = _accept(res, _lbl)
                     if _out:
@@ -61587,11 +61789,15 @@ def _fullsong_fetch(names, persian_hint: bool = False, deadline: float = 0.0, ex
                         return _out
             except Exception as e:
                 logger.info(f"[FULLSONG] پایانِ بودجه: {_err_cause(e) or type(e).__name__}")
-            if _weak is not None:
-                _out = _accept(*_weak)
-                if _out:
-                    logger.info("[FULLSONG] نسخهٔ تأییدشده‌ای پیدا نشد ⇒ fallback (بدونِ نامِ خوانندهٔ متضاد)")
-                    return _out
+            if _fb:
+                # نسخهٔ هم‌مدتِ تأییدشده‌ای نیامد ⇒ بهترین fallback (اول تأییدشده‌ها، بعد بقیه؛ اگر یکی رد شد بعدی)
+                _fb.sort(key=lambda x: (x[0], x[1]))
+                for _rk, _sq, _res, _l in _fb:
+                    _out = _accept(_res, _l)
+                    if _out:
+                        _cf_name = {0: "confirmed", 1: "dur_mismatch", 2: "weak"}.get(_rk, "weak")
+                        logger.info(f"[FULLSONG] نسخهٔ تأییدشدهٔ هم‌مدت پیدا نشد ⇒ fallback ({_cf_name}) از {_out['source']}")
+                        return _out
             logger.info(f"[FULLSONG] شکار تمام شد ({time.monotonic() - _t_start:.0f}s از بودجهٔ {_hunt_left:.0f}s)")
         finally:
             _cancel.set()                      # شکار تمام شد ⇒ ترد‌های پس‌زمینه دیگر دانلود/سرچِ تازه شروع نکنند
@@ -61747,9 +61953,12 @@ def _agent_t_send_song(st: "_AgentState", args: dict) -> str:
         _links_late = False                                     # لینک‌ها به موقع نرسیدند ← بعد از ارسال، دکمه‌ها با ویرایش پیام اضافه می‌شوند
         f_lnk = None
         _ex = ThreadPoolExecutor(max_workers=3)
+        # کاربر/مدل خودش live / لایو / کنسرت / acoustic / remix خواسته؟ نخواسته ⇒ مرجع = نسخهٔ استودیویی
+        _want_var_user = _fs_want_variant(st.question or "", phrase or "", title or "")
+        _ref_soft = False                                       # مدتِ مرجع از یک عنوانِ (Live)/(Acoustic)/… آمده؟ ⇒ مدت‌نامطابق فقط fallback
         try:
             from concurrent.futures import TimeoutError as _FutTimeout
-            f_it = None if picked_hit else _ex.submit(_songsend_itunes_pick, title, artist)
+            f_it = None if picked_hit else _ex.submit(_songsend_itunes_pick, title, artist, _want_var_user)
             f_lnk = _ex.submit(_music_link_request, "لینک apple music spotify soundcloud رو بده", head, st.uid, None)
             if f_it is not None:                                # اول iTunes: نام دقیقِ اپل‌موزیک اولویتِ اول لیست جستجوی فایل است
                 try:
@@ -61760,6 +61969,12 @@ def _agent_t_send_song(st: "_AgentState", args: dict) -> str:
             if _hit:
                 _it_t = str(_hit.get("trackName") or _hit.get("itunes_title") or "").strip()
                 _it_a = str(_hit.get("artistName") or _hit.get("itunes_artist") or "").strip()
+                if _it_t and not _want_var_user and _fs_title_variant_kind(_it_t):
+                    _ref_soft = (_fs_title_variant_kind(_it_t) == "hard")
+                    _it_t_clean = _fs_strip_title_variant(_it_t)
+                    logger.info(f"[SONG-SEND] مرجعِ iTunes نسخهٔ فرعی است ({_it_t!r}) ⇒ جستجو با {_it_t_clean!r}"
+                                f"{'؛ مدتِ مرجع قطعی نیست' if _ref_soft else ''}")
+                    _it_t = _it_t_clean
                 if _it_t:
                     # نامِ «مرجع» برای مرورگر: در حالتِ «عیناً» همان رشتهٔ اولیهٔ اپل/دیزر/شزم،
                     # وگرنه نامِ تأییدشدهٔ اپل (که ممکن است املای درست‌تری داشته باشد).
@@ -61780,7 +61995,7 @@ def _agent_t_send_song(st: "_AgentState", args: dict) -> str:
             except Exception:
                 pass
             if _dl > time.monotonic() + 8:
-                f_full = _ex.submit(_fullsong_fetch, _names, _fa_req, _dl, _use_browser, _fs_ref_duration(_hit)) if _FULLSONG_ON else None
+                f_full = _ex.submit(_fullsong_fetch, _names, _fa_req, _dl, _use_browser, _fs_ref_duration(_hit), _ref_soft) if _FULLSONG_ON else None
             else:
                 logger.info("[SONG-SEND] وقتِ کار کم است ⇒ شکارِ نسخهٔ کامل رد شد")
                 f_full = None
