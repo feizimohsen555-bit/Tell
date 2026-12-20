@@ -25680,16 +25680,19 @@ def _dots_hold(key) -> bool:
 
 
 def _dots_defer(chat_id, wait_msg, text) -> bool:
-    """True ⇒ نقطه‌ها هنوز کامل نشده‌اند و text (متنِ انتظارِ مخصوصِ کار) برای بعد از نقطهٔ سوم نگه داشته شد."""
+    """متنِ انتظارِ مخصوصِ کار (هوا/وب/لینک/…) رسید ⇒ نقطه‌ها همین الان متوقف می‌شوند و False برمی‌گردد تا _wait_set فوراً
+    پیام را به کارتِ همان کار ادیت کند. قبلاً متن تا «نقطهٔ سوم» (≈1.4 تا 2.5 ثانیه با تأخیرِ ویرایش‌های تلگرام) نگه داشته می‌شد و
+    کارهای سریع (هوا، قیمت) یا دیر ادیت می‌شدند یا اصلاً کارتشان دیده نمی‌شد."""
     try:
-        st = _DOTS.get((chat_id, wait_msg.message_id))
+        key = (chat_id, wait_msg.message_id)
+        st = _DOTS.get(key)
         if st is None:
             return False
         with st.lock:
             if st.closed or st.done:
                 return False
-            st.pending = text
-            return True
+        _dots_stop(key)          # اگر همین لحظه یک فریمِ نقطه در حال ارسال است، فقط تا پایانِ همان یک ویرایش صبر می‌کند
+        return False
     except Exception:
         return False
 
@@ -33090,6 +33093,8 @@ _LEAN_IMG = (
 _LEAN_HONESTY = (
     "صداقت (بالاتر از لحن): فقط چیزی را بگو که در همین گفتگو، حافظهٔ گروه، ریپلای یا نتایج جستجو دیده‌ای؛ نمی‌دونی رک بگو و حدس را «حدسمه» بگو؛ "
     "خبر، دلیل، اسم، عدد، تاریخ، لینک، آمار، قانون و نقل‌قول نساز. در جواب متنی کاری انجام نمی‌دهی: «پین/پاک/بن/سکوت/ذخیره/تنظیم کردم» را نگو مگر نتیجهٔ همان کار در همین گفتگو گزارش شده باشد. "
+    "اگر «نتایج جستجو» در پرامپت هست فقط از همان جواب بده و از حافظهٔ خودت چیزی اضافه نکن؛ اگر نیست و سؤال دربارهٔ جزئیات واقعیِ آدم‌ها یا رویدادهاست "
+    "(اسم اصلی، بیوگرافی، تاریخ، آمار، قیمت، وضعیت فعلی) حدس نزن و اسم و اطلاعات نساز؛ کوتاه بگو مطمئن نیستی یا باید سرچ بشه. "
     "قابلیتی را که مطمئن نیستی ربات دارد ادعا نکن. عکس و فایل فقط با ابزارهای ربات می‌رود: هرگز ننویس «اینم عکس/فرستادم» (مگر مارکر [[IMG]] گذاشته‌ای) و پرامپتِ ساخت عکس را به‌جای عکس نده؛ نرفته بود صادقانه بگو نشد."
 )
 _LEAN_COLLOQUIAL_FINAL = "یادآوری لحن: محاوره‌ای و خودمونی بنویس (یه، نشون میده، اون، داره، میشه) نه کتابی."
@@ -33748,9 +33753,8 @@ def ask_chand_ai(
             system += "\n\n" + _sty_blk
         _hist_l = [] if history_override is not None else list(history[-4:] if compact else history)
         if reply_ctx:
-            user_content = (reply_ctx + "\n\nپیام کاربر (این پیام ریپلای است؛ هر «این/اینو/همین/اون/درسته/نظرت» در آن یعنی "
-                            "پیام ریپلای‌شدهٔ بالا؛ ضمیرهای چسبیده مثل «اسمش/لاتینشو/انگلیسیش/معنیش/عکسش» هم به متن یا کلمه‌ی داخل پیام ریپلای‌شده برمی‌گردند، نه به نویسندهٔ آن، "
-                            "مگر اینکه صراحتاً دربارهٔ آدم بپرسد. هیچ‌وقت نگو پیام را نمی‌بینی):\n" + user_text[:_utl])
+            user_content = (reply_ctx + "\n\nپیام کاربر (ریپلای است؛ «این/اینو/همین/اون/درسته/نظرت» و ضمیرهای چسبیده مثل «اسمش/لاتینشو/معنیش/عکسش» "
+                            "یعنی متن یا کلمهٔ پیام ریپلای‌شدهٔ بالا، نه نویسندهٔ آن، مگر صراحتاً دربارهٔ آدم بپرسد؛ نگو پیام را نمی‌بینی):\n" + user_text[:_utl])
             if agent_note:
                 user_content = agent_note.strip() + "\n\n" + user_content      # یادداشتِ عامل «پیامِ ریپلای‌شده» نیست؛ بالاتر از آن می‌آید
         elif agent_note:
@@ -40659,11 +40663,41 @@ def set_user_ai_style(uid, style) -> bool:
 
 
 
+# ── سؤالِ فکتوال/اطلاعاتی (بیوگرافی، شناختِ آدم‌ها، وضعیتِ فعلی، اخبار، دادهٔ متغیر…) ──
+# مشترک بین [AGENT-FAST] (این‌ها هرگز نباید فست‌چت شوند و باید به [AGENT]/وب بروند) و انتخابِ استایلِ خودکار (بدون تماسِ مدل).
+# روی متنِ بدون نیم‌فاصله (ZWNJ حذف) و با ی/ک فارسی اجرا می‌شود؛ «چیکار/چطوری/سلام/سالم» عمداً تطبیق نمی‌خورند.
+_FACT_L = r"(?<![آ-ی])"
+_FACT_R = r"(?![آ-ی])"
+_FACT_Q_RE = re.compile(
+    r"بیوگرافی|بایو(?![آ-ی])|زندگی\s*نامه|زندگینامه"
+    r"|" + _FACT_L + r"کی(?:ه|ست|\s*هست|\s*بود(?:ه)?)" + _FACT_R +
+    r"|" + _FACT_L + r"چی(?:ه|ست|\s*هست|\s*بود(?:ه)?)" + _FACT_R +
+    r"|کجا(?:ست|س|\s*هست|\s*بود)" + _FACT_R + r"|الان\s*کجا|کجا\s*(?:زندگی|متولد|دفن)"
+    r"|درباره|راجع\s*به|در\s*مورد|درمورد|درباب|معرفی"
+    r"|(?<![آ-ی])از\s+\S+(?:\s+\S+){0,4}\s+بگو(?:ی|یید)?" + _FACT_R +
+    r"|چه\s*خبر|چخبر|چطور(?:ه|\s*هست)" + _FACT_R +
+    r"|هوا(?:ی|\s)|قیمت|نرخ|آمار|تاریخ|وضعیت|نتیجه"
+    r"|چند\s*سال(?:ش|شه|شون|شونه|ته|ت|ه)?" + _FACT_R + r"|" + _FACT_L + r"سال(?:ش|شه|ه)?" + _FACT_R + r"(?!\s*نو)"
+    r"|سن(?:ش|شون)" + _FACT_R + r"|متولد|تولدش|(?:زنده|مرده)(?:\s*(?:است|هست|ست|س|ه))?" + _FACT_R + r"|فوت|درگذشت|دستگیر|بازداشت|زندان|اعدام"
+    r"|آخرین|جدیدترین|جدید|اخیراً?"
+    r"|(?:اسم|نام)\s*(?:واقعی|اصلی|کامل)|ثروت|درآمد|پایتخت|جمعیت"
+    r"|رئیس|رییس|مدیرعامل|نخست\s*وزیر", re.I)
+
+
+def _fact_q(text) -> bool:
+    """True ⇒ پیام سؤالِ فکتوال/اطلاعاتی است (حتی اگر با سلام/«خوبم»/«ممنون» شروع شده باشد)."""
+    t = str(text or "").replace("ي", "ی").replace("ك", "ک").replace("ۀ", "ه")
+    t = re.sub(r"[\u200c\u200d\u064b-\u065f\u0640]", "", t)          # نیم‌فاصله/اعراب/کشیده
+    t = re.sub(r"[؟?!.,،؛:]+", " ", t)
+    return bool(_FACT_Q_RE.search(t))
+
+
 _AUTO_LLM_ON = os.environ.get("AI_AUTO_STYLE_LLM", "1") != "0"   # 0 = فقط قانون‌های ثابت، بدون هیچ تماسِ مدل
 _AUTO_PICK_CACHE: dict = {}      # (uid, متن) → (استایل، زمان)  — یک پیام، یک تصمیمِ پایدار (چند بار در ساخت پرامپت صدا زده می‌شود)
 _AUTO_LAST: dict = {}            # uid → (آخرین استایلِ خودکار، زمان) — برای پیوستگیِ گفت‌وگو
 _AUTO_LLM_CACHE: dict = {}       # متنِ نرمال → (استایل، زمان)
 _AUTO_LLM_BLOCK = [0.0]          # بعد از شکستِ تماس مدل، چند ثانیه تماس نزن (مدار شکن)
+_AUTO_LLM_FAILS = [0]            # شکست‌های پیاپی؛ مدار شکن نمایی: 45s ← 90s ← 180s … حداکثر 600s؛ با اولین موفقیت صفر می‌شود
 
 _AUTO_EXPL_NORMAL = re.compile(r"فحش ?(?:نده|ندی|نمیدی|نزن)|مودب ?باش|بی ?ادب ?نباش|جدی ?باش|جدی ?جواب ?بده|شوخی ?نکن|لاس ?نزن|شیطونی ?نکن|عادی ?حرف ?بزن")
 _AUTO_EXPL_RUDE = re.compile(r"فحش ?بده|فحشم ?بده|بهم ?فحش ?بده|بی ?ادب ?باش|بد ?بگو|بدو ?بیراه ?بگو|تند ?باش")
@@ -40722,13 +40756,15 @@ def _auto_llm_pick(norm: str, last) -> str:
             "shab = the user is explicitly naughty, teasing or making suggestive jokes. "
             "If unsure => normal.",
             f"previous_style={last or 'normal'}\nmessage: {norm[:300]}",
-            3.0, max_tokens=30, think="minimal", per_min=2.0, per_frac=0.9, light=True)
+            1.5, max_tokens=30, think="minimal", per_min=1.2, per_frac=1.0, light=True)
     except Exception:
         d = None
     v = str((d or {}).get("style") or "").strip().lower() if isinstance(d, dict) else ""
     if v not in ("normal", "shab", "las", "rude"):
-        _AUTO_LLM_BLOCK[0] = now + 45
+        _AUTO_LLM_FAILS[0] += 1
+        _AUTO_LLM_BLOCK[0] = now + min(45 * (2 ** (_AUTO_LLM_FAILS[0] - 1)), 600)
         return ""
+    _AUTO_LLM_FAILS[0] = 0
     if len(_AUTO_LLM_CACHE) > 400:
         _AUTO_LLM_CACHE.clear()
     _AUTO_LLM_CACHE[ck] = (v, now)
@@ -40762,7 +40798,7 @@ def _auto_decide(raw, uid, now):
             return v, "مدل (فحش)"
         if len(t) <= 50:
             return "rude", "فحشِ کوتاه"
-    if len(t) > 220 or _AUTO_SERIOUS_RE.search(t):
+    if len(t) > 220 or _AUTO_SERIOUS_RE.search(t) or _fact_q(t):
         return "normal", "جدی/کاری/بلند"
     if _AUTO_LAS_STRONG.search(t) and not _AUTO_LAS_NEG.search(t):
         return "las", "عاشقانهٔ صریح"
@@ -56674,6 +56710,7 @@ def _ai_light_json(system_prompt: str, user_block: str, timeout: float, max_toke
                 if not _live:
                     _why.append(f"{provider}: همهٔ مدل‌ها در کول‌داون (کارِ سبک ⇒ سرویسِ بعدی)")
                     continue
+                _live.sort(key=lambda m_: 0 if "lite" in str(m_).lower() else 1)      # کارِ سبک: lite سریع اول (sort پایدار؛ بدون lite تغییری نمی‌کند)
                 models, _lim = _live[:1], 1
             _think_p = think
             if _agent_gem and _AGENT_THINK_RANK.get(str(think), 1) < _AGENT_THINK_RANK[_AGENT_MIN_THINK]:
@@ -72754,6 +72791,9 @@ def _agent_fast_chat_ok(msg, reply_msg, question) -> bool:
     except Exception:
         qn = q
     if _FASTCHAT_TOOL_RE.search(qn) or _FASTCHAT_TOOL_RE.search(q):
+        return False
+    # سؤالِ فکتوال/بیوگرافی/وضعیتِ فعلی/دادهٔ متغیر (حتی بعد از «سلام/خوبم/ممنون») ⇒ Fast-Path نه؛ [AGENT] + وب
+    if _fact_q(qn) or _fact_q(q):
         return False
     for m_ in (msg, reply_msg):
         if m_ is None:
