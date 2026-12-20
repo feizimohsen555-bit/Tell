@@ -5655,35 +5655,238 @@ def _fam_web_candidates(query: str, titles: list, artists: list, deadline: float
     return out[:4]
 
 
+# ──────────────────────────────────────────────────────────────────────────────
+# DDGS مشترک (هم برای _fam_ddg و هم برای _search_ddg):
+#   • برای «هر فراخوانی» یک نمونهٔ ایزولهٔ DDGS ساخته می‌شود (هیچ نمونه/سشنِ مشترکی بین تردها نیست)
+#   • هم‌زمانیِ کلِ درخواست‌ها به DDGS با Semaphore محدود است (DDGS_CONCURRENCY، پیش‌فرض 2)؛ قبلاً ddg + ddg-news + ddg-music +
+#     FULLSONG-WEB + DIRECT-SITE هم‌زمان به Yahoo می‌زدند ⇒ Yahoo نتیجهٔ نامربوط (Nvidia / پادکستِ سنگاپوری) برمی‌گرداند
+#   • نتیجه‌ای که هیچ‌کدام از کلمه‌های اصلیِ کوئری در عنوان/متن/لینکش نیست دور ریخته می‌شود (و هرگز وارد کش نمی‌شود)؛
+#     اگر «همهٔ» نتیجه‌ها نامربوط بودند یک بار با نمونهٔ تازه تکرار می‌شود
+#   • backend فعال در لاگ نوشته می‌شود:  [WEB-DDG] backend=yahoo rows=7 kept=0
+# .env (اختیاری):
+#   DDGS_BACKENDS=yahoo            ← فهرست با کاما به ترتیب اولویت (مثلاً yahoo,duckduckgo,brave)
+#   DDGS_REGION=us-en | DDGS_CONCURRENCY=2 | DDGS_RELEVANCE=0 (خاموش‌کردن فیلتر ربط)
+#   SERPER_API_KEY / BRAVE_API_KEY / TAVILY_API_KEY  ← موتور سالمِ API (اولویت اول؛ اگر خالی بود DDGS)
+# ──────────────────────────────────────────────────────────────────────────────
+def _ddgs_envint(key: str, default: int, lo: int, hi: int) -> int:
+    try:
+        v = int(float(os.environ.get(key, "") or default))
+    except ValueError:
+        v = default
+    return max(lo, min(hi, v))
+
+
+_DDGS_CLS = None
+_DDGS_SEM = threading.Semaphore(_ddgs_envint("DDGS_CONCURRENCY", 2, 1, 8))
+_DDGS_BACKENDS = [b.strip().lower() for b in (os.environ.get("DDGS_BACKENDS", "yahoo") or "yahoo").split(",")
+                  if b.strip()] or ["yahoo"]
+_DDGS_REGION = (os.environ.get("DDGS_REGION", "us-en") or "us-en").strip()
+_DDGS_RELEVANCE_ON = os.environ.get("DDGS_RELEVANCE", "1").strip().lower() not in ("0", "false", "off", "no")
+_DDGS_INFO_LOGGED = False
+_DDGS_API_WARN: dict = {}
+# کلمه‌های عمومیِ آهنگ که ربط را نمی‌سنجند (نرمال‌شده: «آ»→«ا»)
+_DDGS_BOILER = frozenset(
+    "دانلود اهنگ mp3 320 128 download music song songs musics موزیک میوزیک متن ترانه lyrics official audio video "
+    "فول full new جدید بهترین رایگان free البوم album".split())
+
+
+def _ddgs_cls():
+    global _DDGS_CLS
+    if _DDGS_CLS is None:
+        try:
+            from ddgs import DDGS as _c
+        except (ImportError, OSError):
+            try:
+                from duckduckgo_search import DDGS as _c
+            except (ImportError, OSError):
+                _c = False
+        _DDGS_CLS = _c
+    return _DDGS_CLS or None
+
+
+def _ddgs_api_configured() -> bool:
+    return any((os.environ.get(k) or "").strip() for k in ("SERPER_API_KEY", "BRAVE_API_KEY", "TAVILY_API_KEY"))
+
+
+def _ddgs_api_search(q: str, n: int) -> list:
+    """موتورِ API اختیاری (Serper / Brave / Tavily) → [{title, body, href}]؛ هر خطا → []."""
+    out = []
+    sess = globals().get("_web_session") or requests
+    n = max(1, min(int(n or 5), 10))
+
+    def _warn(name, msg):
+        if time.time() - _DDGS_API_WARN.get(name, 0) > 300:
+            _DDGS_API_WARN[name] = time.time()
+            logger.warning(f"[WEB-API-{name}] {msg}")
+    try:
+        k = (os.environ.get("SERPER_API_KEY") or "").strip()
+        if k:
+            r = sess.post("https://google.serper.dev/search", json={"q": q, "num": n},
+                          headers={"X-API-KEY": k, "Content-Type": "application/json"}, timeout=6)
+            if r.status_code == 200:
+                out = [{"title": (x.get("title") or "").strip(), "body": (x.get("snippet") or "").strip(),
+                        "href": (x.get("link") or "").strip()} for x in (r.json().get("organic") or [])[:n]]
+            else:
+                _warn("SERPER", f"HTTP {r.status_code}")
+        k = (os.environ.get("BRAVE_API_KEY") or "").strip()
+        if not out and k:
+            r = sess.get("https://api.search.brave.com/res/v1/web/search", params={"q": q, "count": n},
+                         headers={"X-Subscription-Token": k, "Accept": "application/json"}, timeout=6)
+            if r.status_code == 200:
+                out = [{"title": (x.get("title") or "").strip(), "body": (x.get("description") or "").strip(),
+                        "href": (x.get("url") or "").strip()} for x in ((r.json().get("web") or {}).get("results") or [])[:n]]
+            else:
+                _warn("BRAVE", f"HTTP {r.status_code}")
+        k = (os.environ.get("TAVILY_API_KEY") or "").strip()
+        if not out and k:
+            r = sess.post("https://api.tavily.com/search", json={"query": q, "max_results": n},
+                          headers={"Authorization": f"Bearer {k}", "Content-Type": "application/json"}, timeout=8)
+            if r.status_code == 200:
+                out = [{"title": (x.get("title") or "").strip(), "body": (x.get("content") or "").strip()[:350],
+                        "href": (x.get("url") or "").strip()} for x in (r.json().get("results") or [])[:n]]
+            else:
+                _warn("TAVILY", f"HTTP {r.status_code}")
+    except Exception as e:
+        _warn("ERR", f"{type(e).__name__}: {str(e)[:100]}")
+        return []
+    return [r for r in out if r.get("href") and (r.get("title") or r.get("body"))]
+
+
+def _ddgs_norm_words(s) -> list:
+    s = _fam_up.unquote(str(s or "")).lower().replace("\u200c", " ").replace("ي", "ی").replace("ك", "ک")
+    s = s.replace("آ", "ا").replace("أ", "ا").replace("إ", "ا")
+    try:
+        s = s.translate(_FA_DIGIT_TABLE)            # «۳۲۰» ≡ «320»
+    except NameError:
+        pass
+    return re.findall(r"\w+", s)
+
+
+def _ddgs_qtokens(query: str) -> list:
+    """کلمه‌های «تمایزدهندهٔ» کوئری: بدون site:/OR/کلمه‌های عمومیِ آهنگ (دانلود، mp3، 320…)."""
+    q = re.sub(r"(?i)\bsite:\S+", " ", query or "")
+    q = re.sub(r"(?<=\s)OR(?=\s)", " ", q)
+    out = []
+    for w in _ddgs_norm_words(q):
+        if len(w) < 2 or w in _DDGS_BOILER or (w.isdigit() and len(w) <= 3):
+            continue
+        if w not in out:
+            out.append(w)
+    return out
+
+
+_DDGS_CTX = threading.local()
+
+
+class _ddgs_alt_names:
+    """with _ddgs_alt_names(["غریب آشنا", "Gharibe Ashena", "Googoosh"]): … ⇒ سرچ‌های DDGS «همین ترد» علاوه بر کلمه‌های کوئری،
+    کلمه‌های این نام‌های جایگزین (املای دیگرِ فارسی/لاتین) را هم برای سنجشِ ربط می‌پذیرند؛ کوئریِ فارسی نباید عنوانِ
+    لاتینِ «Googoosh - Gharibe Ashena» را دور بریزد."""
+
+    def __init__(self, names):
+        self.names = [str(n or "") for n in (names or []) if str(n or "").strip()]
+
+    def __enter__(self):
+        self._prev = getattr(_DDGS_CTX, "alt", None)
+        _DDGS_CTX.alt = self.names
+        return self
+
+    def __exit__(self, *a):
+        _DDGS_CTX.alt = self._prev
+        return False
+
+
+def _ddgs_relevant(query: str, rows: list, news: bool = False) -> list:
+    """فقط نتیجه‌هایی که حداقل 1 کلمه (کوئری ≥3 کلمه‌ای: حداقل 2 کلمه) از کوئری را در عنوان/متن/لینک دارند."""
+    if not rows or not _DDGS_RELEVANCE_ON:
+        return list(rows or [])
+    qt = _ddgs_qtokens(query)
+    if not qt:
+        return list(rows)
+    need = 1 if (news or len(qt) <= 2) else 2
+    for alt in (getattr(_DDGS_CTX, "alt", None) or []):          # املای جایگزین (فارسی/لاتین) هم شمرده می‌شود
+        for t in _ddgs_qtokens(alt):
+            if t not in qt:
+                qt.append(t)
+    keep = []
+    for r in rows:
+        words = _ddgs_norm_words(f"{r.get('title') or ''} {r.get('body') or ''} {r.get('href') or r.get('url') or ''}")
+        ws, blob = set(words), " ".join(words)
+        if sum(1 for t in qt if t in ws or (len(t) >= 4 and t in blob)) >= need:
+            keep.append(r)
+    return keep
+
+
+def _ddgs_text(query: str, max_results: int = 5, news: bool = False, tag: str = "WEB") -> list:
+    """سرچ DDGS/API با نمونهٔ ایزوله + Semaphore + فیلتر ربط → فهرست dictهای خامِ مرتبط (title/body/href|url/date/source)؛ خطا → []."""
+    global _DDGS_INFO_LOGGED
+    q = re.sub(r"\s+", " ", str(query or "")).strip()
+    if not q:
+        return []
+    lbl = f"[{tag}-DDG{'-NEWS' if news else ''}]"
+    if not news and _ddgs_api_configured():
+        api = _ddgs_relevant(q, _ddgs_api_search(q, max_results))
+        if api:
+            logger.info(f"{lbl} backend=api kept={len(api)} q={q[:50]!r}")
+            return api[:max_results]
+    cls = _ddgs_cls()
+    if cls is None:
+        return []
+    if not _DDGS_INFO_LOGGED:
+        _DDGS_INFO_LOGGED = True
+        logger.info(f"[WEB-DDG] backends={_DDGS_BACKENDS} region={_DDGS_REGION} concurrency="
+                    f"{_ddgs_envint('DDGS_CONCURRENCY', 2, 1, 8)} relevance={'on' if _DDGS_RELEVANCE_ON else 'off'} "
+                    f"api={'on' if _ddgs_api_configured() else 'off'}")
+    for be in ([None] if news else _DDGS_BACKENDS):
+        for attempt in (0, 1):
+            rows, err = [], None
+            if not _DDGS_SEM.acquire(timeout=6):
+                logger.info(f"{lbl} صف انتظار DDGS پر است ⇒ رد شد q={q[:40]!r}")
+                return []
+            try:
+                with cls(timeout=6) as d:            # نمونهٔ ایزوله برای همین فراخوانی
+                    if news:
+                        rows = d.news(q, max_results=max_results) or []
+                    else:
+                        kw = {"max_results": max_results}
+                        if be:
+                            kw["backend"] = be
+                        try:
+                            rows = d.text(q, region=_DDGS_REGION, **kw) or []
+                        except TypeError:
+                            try:
+                                rows = d.text(q, **kw) or []
+                            except TypeError:
+                                rows = d.text(q, max_results=max_results) or []
+            except Exception as e:
+                err = e
+            finally:
+                _DDGS_SEM.release()
+            if err is not None:
+                logger.warning(f"{lbl} backend={be or 'news'} خطا :: {_err_cause(err)}")
+                break                                # backend بعدی
+            rows = [r for r in rows if isinstance(r, dict)]
+            kept = _ddgs_relevant(q, rows, news)
+            logger.info(f"{lbl} backend={be or 'news'} rows={len(rows)} kept={len(kept)} q={q[:50]!r}")
+            if kept:
+                return kept
+            if rows and attempt == 0:                # همه نامربوط ⇒ مسمومیت؛ یک بار با نمونهٔ تازه
+                logger.warning(f"{lbl} {len(rows)} نتیجهٔ نامربوط رد شد (backend={be or 'news'}) top: "
+                               + " | ".join((r.get('title') or '')[:35] for r in rows[:2]))
+                time.sleep(0.8)
+                continue
+            break
+    return []
+
+
 def _fam_ddg(q: str, limit: int = 8):
     """جستجوی DDG (اگر پکیج نصب باشد) → [(لینک, عنوان)]
 
-    نکته: فقط بک‌اندِ «yahoo» صدا زده می‌شود؛ «html/auto» موتورهای خراب و کپچاداری
-    (startpage, brave, mojeek, wikipedia, grokipedia) را هم می‌زد."""
+    نمونهٔ ایزوله + Semaphore + فیلترِ ربط از _ddgs_text (نتیجهٔ نامربوط/مسموم هرگز برنمی‌گردد)."""
     q = _fam_zq(q)
     try:
-        try:
-            from ddgs import DDGS
-        except (ImportError, OSError):
-            from duckduckgo_search import DDGS
-        rows = None
-        for attempt in (0, 1):                 # تایم‌اوتِ DDG معمولاً موقتی است ⇒ یک بارِ دیگر
-            if attempt:
-                time.sleep(1.2)
-            with DDGS(timeout=6) as d:
-                for be in ("yahoo",):    # بدون startpage/brave/mojeek/wikipedia/grokipedia (خراب/کپچادار)
-                    try:
-                        rows = d.text(q, max_results=limit, backend=be)
-                    except TypeError:
-                        rows = d.text(q, max_results=limit)
-                    except Exception:
-                        rows = []
-                    if rows:
-                        break
-            if rows:
-                break
         out = []
-        for r in (rows or []):
+        for r in _ddgs_text(q, limit, tag="FAM"):
             u = (r.get("href") or r.get("url") or "").strip()
             t = (r.get("title") or r.get("body") or "").strip()
             if u:
@@ -10956,11 +11159,52 @@ def _ls_is_local_path(fpath) -> bool:
     return bool(LOCAL_API_URL) and bool(fpath) and os.path.isabs(str(fpath))
 
 
-def _ls_drop(fpath) -> None:
+# ریشهٔ باگِ «دانلود فایل برای تحلیل ناموفق بود» (اسکنر local_av):
+#   سرور لوکال برای هر file_id یک مسیرِ ثابت روی دیسک می‌دهد و چند مصرف‌کننده (اسکنِ هدر، اسکنِ کامل، هندلرهای دیگر،
+#   حتی یک اسکنِ تکراریِ همان پیام) هم‌زمان از همان مسیر می‌خوانند. قبلاً هر خواننده بلافاصله بعد از خواندن فایل را از دیسک
+#   پاک می‌کرد (_ls_drop)؛ پس خوانندهٔ بعدی FileNotFoundError می‌گرفت و کل اسکن «دانلودِ ناموفق» می‌شد.
+#   حالا حذف «با تأخیر» (پیش‌فرض 180 ثانیه، یک ترد برای همه) انجام می‌شود؛ فایل‌های خیلی بزرگ (>64MB) همان‌لحظه پاک می‌شوند.
+#   LOCAL_DROP_DELAY=0 → رفتار قبلی (حذف فوری).
+_LS_DROP_DELAY = _ls_int("LOCAL_DROP_DELAY", 180)
+_LS_DROP_BIG = 64 * 1024 * 1024
+_LS_DROP_Q = []                       # [(زمانِ حذف, مسیر)] به ترتیبِ زمان
+_LS_DROP_LOCK = threading.Lock()
+_LS_DROP_THREAD = None
+
+
+def _ls_unlink(p) -> None:
     try:
-        Path(fpath).unlink()
+        Path(p).unlink()
     except OSError:
         pass
+
+
+def _ls_drop_worker() -> None:
+    while True:
+        time.sleep(10)
+        now = time.time()
+        while True:
+            with _LS_DROP_LOCK:
+                if not _LS_DROP_Q or _LS_DROP_Q[0][0] > now:
+                    break
+                _due, p = _LS_DROP_Q.pop(0)
+            _ls_unlink(p)
+
+
+def _ls_drop(fpath) -> None:
+    global _LS_DROP_THREAD
+    try:
+        size = Path(fpath).stat().st_size
+    except OSError:
+        return
+    if _LS_DROP_DELAY <= 0 or size > _LS_DROP_BIG:
+        _ls_unlink(fpath)
+        return
+    with _LS_DROP_LOCK:
+        _LS_DROP_Q.append((time.time() + _LS_DROP_DELAY, str(fpath)))
+        if _LS_DROP_THREAD is None or not _LS_DROP_THREAD.is_alive():
+            _LS_DROP_THREAD = threading.Thread(target=_ls_drop_worker, name="ls-drop", daemon=True)
+            _LS_DROP_THREAD.start()
 
 
 def _ls_check(fpath) -> Path:
@@ -11008,6 +11252,26 @@ def _ls_take_tempfile(fpath, max_bytes: int):
             raise
     finally:
         _ls_drop(src)
+
+
+def _ls_local_read(file_id, reader, attempts: int = 3):
+    """سرور لوکال: getFile + reader(مسیر). اگر فایل روی دیسک نبود (یا getFile موقتاً خطا داد) دوباره getFile می‌زند
+    تا سرور فایل را دوباره بنویسد. برمی‌گرداند (True, نتیجهٔ reader) یا (False, file_path نسبی) وقتی مسیر لوکال نبود."""
+    last = None
+    for i in range(attempts):
+        try:
+            fi = bot.get_file(file_id)
+            fpath = getattr(fi, "file_path", None)
+            if not fpath:
+                raise RuntimeError("file_path خالی است")
+            if not _ls_is_local_path(fpath):
+                return False, fpath
+            return True, reader(fpath)
+        except Exception as e:
+            last = e
+            if i + 1 < attempts:
+                time.sleep(0.6 * (i + 1))
+    raise last
 
 
 if LOCAL_API_URL:
@@ -18257,15 +18521,18 @@ def _fs_safe_err(e) -> str:
 def _fs_fetch_head(file_id: str) -> bytes:
     """فقط 16 بایت اول فایل را از تلگرام می‌گیرد (استریم + بستن اتصال؛ دانلود کامل انجام نمی‌شود).
     اگر سرور Range را نپذیرد، بدنهٔ کامل را نمی‌خوانیم و بعد از 16 بایت قطع می‌کنیم."""
-    fi = bot.get_file(file_id)
-    fpath = getattr(fi, "file_path", None)
-    if not fpath:
-        return b""
-    if _ls_is_local_path(fpath):  # سرور لوکال: مستقیم از دیسک
+    if LOCAL_API_URL:  # سرور لوکال: مستقیم از دیسک (با تلاش مجددِ getFile اگر فایل روی دیسک نبود)
         try:
-            return _ls_read_head(fpath, _FS_HEAD_LEN)
+            _is_local, fpath = _ls_local_read(file_id, lambda p: _ls_read_head(p, _FS_HEAD_LEN))
         except Exception as e:
             raise RuntimeError(_fs_safe_err(e))
+        if _is_local:
+            return fpath
+    else:
+        fi = bot.get_file(file_id)
+        fpath = getattr(fi, "file_path", None)
+        if not fpath:
+            return b""
     url = telebot.apihelper.FILE_URL.format(bot.token, fpath)
     proxies = getattr(telebot.apihelper, "proxy", None)
     last_err = None
@@ -18293,12 +18560,17 @@ def fs_scan_document(document):
     name = getattr(document, "file_name", None) or ""
     size = getattr(document, "file_size", None) or 0
     head = b""
+    head_err = None
     if size <= _FS_MAX_BYTES:
         try:
             head = _fs_fetch_head(document.file_id)
         except Exception as e:
-            logger.debug(f"[FILESCAN] دریافت هدر ناموفق: {_fs_safe_err(e)}")
-    return _fs_evaluate(name, head)
+            head_err = _fs_safe_err(e)
+            logger.info(f"[FILESCAN] دریافت هدر ناموفق (بعد از تلاش مجدد): {head_err}")
+    res, reasons = _fs_evaluate(name, head)
+    if head_err:
+        res["head_err"] = head_err          # نوعِ واقعی «UNKNOWN» است؛ هندلر بعد از دانلودِ کامل دوباره می‌سنجد
+    return res, reasons
 
 
 def _fs_alert(msg, result: dict, reasons) -> None:
@@ -18326,15 +18598,18 @@ def _fs_alert(msg, result: dict, reasons) -> None:
 def _fs_download_tmp(file_id: str, deadline_s: float = 90.0):
     """کل فایل را (حداکثر _FS_MAX_BYTES) در یک TemporaryFile روی دیسک می‌ریزد (نه RAM) و seek(0) شده برمی‌گرداند.
     فایل موقت با بسته‌شدن خودکار حذف می‌شود؛ مسئولیت close با فراخواننده است."""
-    fi = bot.get_file(file_id)
-    fpath = getattr(fi, "file_path", None)
-    if not fpath:
-        raise RuntimeError("file_path خالی است")
-    if _ls_is_local_path(fpath):  # سرور لوکال: مستقیم از دیسک
+    if LOCAL_API_URL:  # سرور لوکال: مستقیم از دیسک (با تلاش مجددِ getFile اگر فایل روی دیسک نبود)
         try:
-            return _ls_take_tempfile(fpath, _FS_MAX_BYTES)
+            _is_local, fpath = _ls_local_read(file_id, lambda p: _ls_take_tempfile(p, _FS_MAX_BYTES))
         except Exception as e:
             raise RuntimeError(_fs_safe_err(e))
+        if _is_local:
+            return fpath
+    else:
+        fi = bot.get_file(file_id)
+        fpath = getattr(fi, "file_path", None)
+        if not fpath:
+            raise RuntimeError("file_path خالی است")
     url = telebot.apihelper.FILE_URL.format(bot.token, fpath)
     proxies = getattr(telebot.apihelper, "proxy", None)
     tf = _fs_tempfile.TemporaryFile()
@@ -18782,14 +19057,20 @@ def lav_format_report(result: dict) -> str:
 _HAS_LAV = True
 _LAV_ENABLED = os.environ.get("LOCALAV", "1").strip().lower() not in ("0", "false", "off", "no")
 # فایل‌های رسانهٔ سالم (نوع واقعی = پسوند ادعاشده) دانلود کامل نمی‌شوند؛ فقط 16 بایت هدرشان کافی بود
-_LAV_SKIP_REAL = frozenset(("JPEG", "PNG", "GIF", "WEBP", "MP3", "OGG", "WAV", "AVI", "MKV/WEBM", "MP4/MOV", "PDF"))
+_LAV_SKIP_REAL = frozenset(("JPEG", "PNG", "GIF", "WEBP", "MP3", "OGG", "WAV", "AVI", "MKV/WEBM", "MP4/MOV"))
+# PDF حاملِ رایجِ بدافزار/فیشینگ است؛ مثل بقیهٔ فایل‌ها با هش به ویروس‌توتال می‌رود (تا این سقف حجم). LOCALAV_PDF=0 → مثل قبل (رد شود)
+_LAV_PDF = os.environ.get("LOCALAV_PDF", "1").strip().lower() not in ("0", "false", "off", "no")
+_LAV_PDF_MAX = 25 * 1024 * 1024
 
 
 def _lav_is_candidate(doc, result: dict) -> bool:
     if not (_LAV_ENABLED and _HAS_LAV):
         return False
-    if (getattr(doc, "file_size", None) or 0) > _FS_MAX_BYTES:
+    size = getattr(doc, "file_size", None) or 0
+    if size > _FS_MAX_BYTES:
         return False
+    if result.get("real_type") == "PDF":
+        return _LAV_PDF and size <= _LAV_PDF_MAX
     return result.get("real_type") not in _LAV_SKIP_REAL
 
 
@@ -23739,10 +24020,27 @@ _FS_NOTE_EXEC_EXTS = frozenset((".exe", ".msi", ".bat", ".cmd", ".scr", ".com", 
 
 
 def _fs_fmt_mb(n: int) -> str:
+    if n < 1024 * 1024:
+        return f"{n / 1024:.1f} KB"
     return f"{n / (1024 * 1024):.1f} MB"
 
 
-def _fs_note_clean(msg, doc, result: dict, deep_failed: bool = False, vt: dict = None) -> None:
+def _fs_reason_fa(e) -> str:
+    """علتِ کوتاهِ فارسی برای نمایش در پیام (بدون مسیر/توکن)."""
+    s = f"{type(e).__name__}: {e}"
+    if "FileNotFoundError" in s or "پیدا نشد" in s:
+        return "فایل روی دیسکِ ربات پیدا نشد"
+    m = re.search(r"HTTP (\d{3})", s)
+    if m:
+        return f"خطای HTTP {m.group(1)}"
+    if re.search(r"Timeout|timed out|کند", s, re.I):
+        return "زمان دانلود تمام شد"
+    if "PermissionError" in s:
+        return "دسترسی خواندن فایل ندارد"
+    return type(e).__name__
+
+
+def _fs_note_clean(msg, doc, result: dict, deep_failed: bool = False, vt: dict = None, err=None) -> None:
     """فایلی که اسکنر چیز مشکوکی در آن ندید: لاگ INFO + ریاکشن + (اختیاری) پیام نتیجه تا کاربر بداند دقیقاً چه بررسی شده."""
     size = 0
     skipped = False
@@ -23780,7 +24078,8 @@ def _fs_note_clean(msg, doc, result: dict, deep_failed: bool = False, vt: dict =
         name = html.escape((getattr(doc, "file_name", None) or "—")[:80])
         ext = (result.get("claimed_ext") or "").lower()
         if skipped:
-            why = ("دانلود فایل برای تحلیل ناموفق بود" if deep_failed and size <= _FS_GETFILE_LIMIT
+            why = ("دانلود فایل برای تحلیل ناموفق بود" + (f" ({html.escape(_fs_reason_fa(err))})" if err is not None else "")
+                   if deep_failed and size <= _FS_GETFILE_LIMIT
                    else f"حجم فایل ({_fs_fmt_mb(size)}) بیشتر از سقف دانلود ربات است")
             text = (f"👀 <b>فایل دیده شد، اما محتوایش اسکن نشد</b>\n\n"
                     f"📄 <code>{name}</code>\n"
@@ -23842,11 +24141,27 @@ def handle_group_document_scan(msg):
         try:
             tf = _fs_download_tmp(doc.file_id)        # یک بار دانلود؛ هر دو تحلیل روی همان فایل موقت
         except Exception as e:
-            logger.info(f"[FILESCAN] دانلود برای تحلیل عمیق ناموفق: {e}")
+            logger.warning(f"[FILESCAN] دانلود برای تحلیل عمیق ناموفق (بعد از تلاش مجدد) chat={msg.chat.id} "
+                           f"msg={msg.message_id} :: {_fs_safe_err(e)} | head_err={result.get('head_err')}")
             _enf_decide(msg, doc, findings, legacy)
             if not findings:
-                _fs_note_clean(msg, doc, result, deep_failed=True, vt=vt_info)
+                _fs_note_clean(msg, doc, result, deep_failed=True, vt=vt_info, err=e)
             return result
+        if result.get("head_err"):
+            # هدر در مرحلهٔ اول گرفته نشده بود (نوع «UNKNOWN»)؛ حالا از روی همین فایلِ دانلودشده نوع واقعی را درست می‌سنجیم
+            try:
+                _hd = tf.read(_FS_HEAD_LEN)
+                tf.seek(0)
+                _r2, _rs2 = _fs_evaluate(getattr(doc, "file_name", None) or "", _hd)
+                result = _r2
+                if _r2["risk_level"] == "CRITICAL":
+                    findings.append(_enf_finding_magic(_r2, _rs2))
+                    legacy.append(lambda r=_r2, rs=_rs2: _fs_alert(msg, r, rs))
+                apk_cand = _fs_is_apk_candidate(doc, _r2)
+                fss_cand = _fss_is_candidate(doc, _r2)
+                lav_cand = _lav_is_candidate(doc, _r2)
+            except Exception as e2:
+                logger.info(f"[FILESCAN] سنجش دوبارهٔ نوع فایل ناموفق: {_fs_safe_err(e2)}")
         try:
             if apk_cand:
                 r = _fs_apk_deep_scan(msg, doc, tf, notify=False)
@@ -28217,39 +28532,31 @@ def _cjk_ratio(s: str) -> float:
 
 
 def _search_ddg(query: str, max_results: int = 5, news: bool = False) -> list:
-    """DuckDuckGo (رایگان، بی‌کلید) → [{title, body, href, date}]؛ news=True → بخش خبر (تاریخ‌دار و تازه)؛
-    هر خطا (مثل rate-limit) → لیست خالی."""
+    """DuckDuckGo/Yahoo (رایگان، بی‌کلید) → [{title, body, href, date}]؛ news=True → بخش خبر (تاریخ‌دار و تازه)؛
+    هر خطا (مثل rate-limit) → لیست خالی.
+    نمونهٔ DDGS ایزوله + Semaphore + فیلترِ ربط به کوئری در _ddgs_text انجام می‌شود (نتیجهٔ نامربوطِ Yahoo مثل Nvidia/پادکست
+    هرگز برنمی‌گردد و در نتیجه وارد کش _search_web هم نمی‌شود)."""
     global _DDG_WARNED
-    if _DDGS is None:
+    if _DDGS is None and not _ddgs_api_configured():
         if not _DDG_WARNED:
             _DDG_WARNED = True
             logger.warning("[WEB-DDG] پکیج ddgs نصب نیست (pip install ddgs در requirements.txt) — فقط بینگ/گوگل‌نیوز کار می‌کنند")
         return []
     out = []
     try:
-        with _DDGS(timeout=6) as ddgs:
-            if news:
-                rows = ddgs.news(query, max_results=max_results) or []
-            else:
-                # بدون region یاهو بر اساس IP سرور جواب می‌داد: برای «تنلو کیه» فقط خبرهای چینی («中华人民共和国…») برگشت (log: nokhod_trace_4).
-                # region=us-en نتیجهٔ جهانی/انگلیسی می‌دهد؛ فیلترِ CJK پایین هم نتیجهٔ بی‌ربط را دور می‌ریزد.
-                try:                                    # فقط duckduckgo/yahoo؛ بدون wikipedia/grokipedia/brave/startpage/mojeek
-                    rows = ddgs.text(query, max_results=max_results, backend="yahoo", region="us-en") or []
-                except TypeError:
-                    try:
-                        rows = ddgs.text(query, max_results=max_results, backend="yahoo") or []
-                    except TypeError:
-                        rows = ddgs.text(query, max_results=max_results) or []
-            _q_cjk = bool(_CJK_RE.search(query or ""))
-            for r in rows:
-                title = (r.get("title") or "").strip()
-                body = (r.get("body") or "").strip()
-                if not _q_cjk and _cjk_ratio(title + " " + body) > 0.3:
-                    continue                         # پرسش فارسی/لاتین بوده؛ نتیجهٔ چینی/ژاپنی/کره‌ای بی‌ربط است
-                if title or body:
-                    out.append({"title": title, "body": body[:350],
-                                "href": (r.get("href") or r.get("url") or "").strip(),
-                                "date": _web_fmt_date(r.get("date") or ""), "src": (r.get("source") or "").strip()})
+        # بدون region یاهو بر اساس IP سرور جواب می‌داد: برای «تنلو کیه» فقط خبرهای چینی («中华人民共和国…») برگشت (log: nokhod_trace_4).
+        # region (پیش‌فرض us-en) در _ddgs_text اعمال می‌شود؛ فیلترِ CJK پایین هم نتیجهٔ بی‌ربط را دور می‌ریزد.
+        rows = _ddgs_text(query, max_results, news=news, tag="WEB")
+        _q_cjk = bool(_CJK_RE.search(query or ""))
+        for r in rows:
+            title = (r.get("title") or "").strip()
+            body = (r.get("body") or "").strip()
+            if not _q_cjk and _cjk_ratio(title + " " + body) > 0.3:
+                continue                         # پرسش فارسی/لاتین بوده؛ نتیجهٔ چینی/ژاپنی/کره‌ای بی‌ربط است
+            if title or body:
+                out.append({"title": title, "body": body[:350],
+                            "href": (r.get("href") or r.get("url") or "").strip(),
+                            "date": _web_fmt_date(r.get("date") or ""), "src": (r.get("source") or "").strip()})
     except Exception as e:
         logger.warning(f"[WEB-DDG{'-NEWS' if news else ''}] خطا در جستجو: {_err_cause(e)}")
     return out
@@ -28481,8 +28788,32 @@ _searx_session = requests.Session()
 _searx_session.trust_env = False        # آدرس لوکال است؛ از پروکسیِ عمومی (_AI_PROXY / env) عبور نکند
 _searx_session.mount("http://", requests.adapters.HTTPAdapter(pool_connections=4, pool_maxsize=16))
 _searx_session.mount("https://", requests.adapters.HTTPAdapter(pool_connections=4, pool_maxsize=16))
+_SEARX_REFUSED_LOGGED = False
+
+
+def _searx_probe_at_startup() -> None:
+    """یک اتصال TCP کوتاه (0.6s) به SearXNG: اگر سرویس روشن نیست فقط «یک‌بار» warn می‌دهد و تا یک ساعت کنار گذاشته می‌شود
+    (قبلاً هر جستجو اول یک Connection refused می‌خورد و در لاگ تکرار می‌شد)."""
+    global _SEARX_REFUSED_LOGGED
+    try:
+        import socket as _sk
+        pu = urllib.parse.urlparse(_SEARX_URL)
+        host, port = pu.hostname or "127.0.0.1", pu.port or (443 if pu.scheme == "https" else 80)
+        with _sk.create_connection((host, port), timeout=0.6):
+            pass
+        logger.info(f"[WEB-SEARXNG] اولویت اول جستجو: {_SEARX_URL} (فالبک: {'روشن' if _SEARX_FALLBACK else 'خاموش'})")
+    except OSError as e:
+        with _WEB_ENG_LOCK:
+            _WEB_ENG_STATE["searxng"] = {"fails": 0, "until": time.time() + 3600}
+        _SEARX_REFUSED_LOGGED = True
+        logger.warning(f"[WEB-SEARXNG] {_SEARX_URL} در دسترس نیست ({type(e).__name__}) ⇒ غیرفعال شد و فقط موتورهای دیگر کار می‌کنند. "
+                       f"برای فعال‌سازی سرویس را اجرا کن، یا SEARXNG_URL=off بگذار تا این هشدار نیاید")
+    except Exception as e:
+        logger.info(f"[WEB-SEARXNG] probe رد شد :: {_err_cause(e)}")
+
+
 if _SEARX_URL:
-    logger.info(f"[WEB-SEARXNG] اولویت اول جستجو: {_SEARX_URL} (فالبک: {'روشن' if _SEARX_FALLBACK else 'خاموش'})")
+    _searx_probe_at_startup()
 
 
 def _searx_on() -> bool:
@@ -28491,7 +28822,7 @@ def _searx_on() -> bool:
 
 def _search_searxng(query: str, max_results: int = 5, fresh: bool = False, timeout=None) -> list:
     """SearXNG خصوصی (JSON API) → [{title, body, href, date}]؛ هر خطا → [] (مدار قطع‌کن: 3 خطای پشت‌سرهم ← 5 دقیقه کنار)."""
-    global _SEARX_WARNED
+    global _SEARX_WARNED, _SEARX_REFUSED_LOGGED
     if not _searx_on():
         return []
     q = _web_clean_q(query)
@@ -28517,7 +28848,9 @@ def _search_searxng(query: str, max_results: int = 5, fresh: bool = False, timeo
             # سرویس اصلاً روشن/نصب نیست ← یک ساعت کنار، تا در جستجوهای بعدی اصلاً امتحان نشود
             with _WEB_ENG_LOCK:
                 _WEB_ENG_STATE["searxng"] = {"fails": 0, "until": time.time() + 3600}
-            logger.warning(f"[WEB-SEARXNG] Connection refused ({_SEARX_URL}) ← 1 ساعت کنار گذاشته شد :: {_err_cause(e)}")
+            if not _SEARX_REFUSED_LOGGED:                    # فقط یک‌بار warn؛ بازبینی‌های ساعتیِ بعدی بی‌صدا
+                _SEARX_REFUSED_LOGGED = True
+                logger.warning(f"[WEB-SEARXNG] Connection refused ({_SEARX_URL}) ← غیرفعال (هر 1 ساعت بی‌صدا دوباره امتحان می‌شود) :: {_err_cause(e)}")
             return []
         _web_eng_report("searxng", False, type(e).__name__)
         logger.warning(f"[WEB-SEARXNG] خطا :: {_err_cause(e)}")
@@ -29363,6 +29696,9 @@ def _search_web_run(query: str, max_results: int, fresh: bool, event: bool, allo
     return []
 
 
+_WEB_RELAX_EMPTY: dict = {}        # (کوئریِ بدون site:/گیومه، n) → زمانِ آخرین نتیجهٔ خالی؛ جلوی اسپمِ تکراری
+
+
 def _search_web_cached(query: str, max_results: int, fresh: bool, event: bool, _relaxed: bool,
                        allow_fallback: bool = True) -> list:
     """کش محدود (TTL بر اساس تازه‌بودن) + single-flight: پرسشِ یکسانِ هم‌زمان فقط یک بار به شبکه می‌رود."""
@@ -29386,8 +29722,25 @@ def _search_web_cached(query: str, max_results: int, fresh: bool, event: bool, _
             qc = _web_clean_q(query)
             rq = _web_relax_query(qc)
             if rq and rq != qc and len(rq) >= 3 and rq.lower() != ck[0]:
+                if not allow_fallback and re.search(r"(?i)\bsite:", qc):
+                    # فراخوان‌هایی با allow_fallback=False (fa_music) نتیجه را خودشان به دامنه فیلتر می‌کنند؛ سرچِ عمومیِ
+                    # بدونِ site: برایشان بی‌فایده است (و برای چند دامنهٔ پشت‌سرهم همان کوئری را روی موتورها اسپم می‌کرد)
+                    logger.info(f"[WEB] بدون نتیجه؛ کوئریِ site: بدون تلاشِ عمومی رها شد: {qc[:60]!r}")
+                    return []
+                _rk = (rq.lower(), int(max_results or 5))
+                with _WEB_CACHE_LOCK:
+                    _seen_empty = _WEB_RELAX_EMPTY.get(_rk, 0.0)
+                if time.time() - _seen_empty < 90:
+                    logger.info(f"[WEB] همین کوئریِ عمومی تازه خالی بود؛ تکرار نشد: {rq[:60]!r}")
+                    return []
                 logger.info(f"[WEB] بدون نتیجه؛ تلاش دوباره بدون گیومه/عملگر: {rq[:60]!r}")
-                return _search_web_cached(rq, max_results, fresh, event, True, allow_fallback)
+                _r2 = _search_web_cached(rq, max_results, fresh, event, True, allow_fallback)
+                if not _r2:                        # خالیِ تازه را 90 ثانیه به‌خاطر بسپار (نتیجهٔ موفق خودش در کش است)
+                    with _WEB_CACHE_LOCK:
+                        if len(_WEB_RELAX_EMPTY) > 300:
+                            _WEB_RELAX_EMPTY.clear()
+                        _WEB_RELAX_EMPTY[_rk] = time.time()
+                return _r2
         if res:
             with _WEB_CACHE_LOCK:
                 _WEB_CACHE[ck] = (time.time(), res)      # شکست/خالی را کش نکن (rate-limit موقتی است)
@@ -33359,9 +33712,11 @@ def _mlink_format(links: dict, meta: dict, want, sq: str) -> str:
             e, n = names[p]
             lines.append(f"{e} {n}: {esc(links[p])}")
     if miss:
-        lines.append(("\n" if links else "") + ("لینک دقیق این‌ها رو پیدا نکردم و لینک اشتباه هم نمی‌دم؛ اینجا جستجو کن:"
+        # لینک‌های جستجو را link_buttons_for از متن برمی‌دارد و دکمهٔ «<پلتفرم> (جستجو)» می‌کند؛ پس جمله باید «بدونِ دونقطه» و
+        # خودکفا باشد (قبلاً «…اینجا جستجو کن:» بی‌لینک و ناقص می‌ماند)
+        lines.append(("\n" if links else "") + ("🔎 بقیه رو دقیق پیدا نکردم؛ با دکمه‌های «جستجو» پایین بگرد."
                                                   if links else
-                                                  "🎧 لینک دقیقش رو پیدا نکردم و لینک اشتباه هم نمی‌دم؛ اینجا جستجو کن:"))
+                                                  "🎧 لینک دقیقش رو پیدا نکردم؛ با دکمه‌های «جستجو» پایین بگرد."))
         lines += miss
     return "\n".join(lines)
 
@@ -61877,11 +62232,16 @@ def _fullsong_web_full(titles, artists, tmpd, deadline, ref_dur: float = 0.0, ca
         return -_s
 
     urls = []
+    _junk_w = []                      # نتیجه‌هایی که عنوان/لینکشان اصلاً به آهنگ اشاره ندارد (Nvidia، پادکست، دیکشنری…)
+
+    def _hay_rel(_h):                 # با «هر» عنوان/خوانندهٔ شناخته‌شده (فارسی یا لاتین) بخواند کافی است
+        return any(_fs_browser_hay_ok(_h, _ct, _an) for _ct in (q_titles[:4] or [_c0]) for _an in (a_all[:3] or [""]))
     for q in queries[:2]:
         if time.monotonic() > deadline - 14 or (cancel is not None and cancel.is_set()):
             break
         try:
-            rows = _fam_web_search_music(q, 10)
+            with _ddgs_alt_names(t_all + a_all):     # املای دیگرِ نام‌ها هم در فیلترِ ربطِ DDGS پذیرفته شود
+                rows = _fam_web_search_music(q, 10)
         except BaseException as e:         # CancelledError هم BaseException است
             logger.info(f"[FULLSONG-WEB] سرچ خطا :: {_err_cause(e)}")
             if "500" in str(e):            # Yahoo خطای 500 داد ⇒ دیگر روی آن ری‌ترای/کوئریِ بعدی نزن
@@ -61894,14 +62254,25 @@ def _fullsong_web_full(titles, artists, tmpd, deadline, ref_dur: float = 0.0, ca
                 continue
             if "archive.org" in _fam_host(u):        # آرشیو ⇒ کارِ _fullsong_ia (با چکِ مجوز)
                 continue
-            if u not in [x[0] for x in urls]:
+            if u in [x[0] for x in urls] or u in [x[0] for x in _junk_w]:
+                continue
+            # ربط (مثل مسیر BROWSER): صفحهٔ نامربوط ۷ثانیهٔ بودجهٔ خواندنِ صفحه‌ها را می‌سوزاند و ۰ لینکِ صوتی می‌دهد
+            if _hay_rel(f"{txt} {_fam_up.unquote(u)}"):
                 urls.append((u, str(txt or "")[:200]))
+            else:
+                _junk_w.append((u, str(txt or "")[:200]))
         if len(urls) >= 16:
             break
+    if _junk_w:
+        logger.info(f"[FULLSONG-WEB] {len(_junk_w)} نتیجهٔ نامربوط کنار گذاشته شد: "
+                    + " | ".join(_fam_host(x[0]) for x in _junk_w[:5]))
+    if not urls and _junk_w:           # هیچ نتیجهٔ مرتبطی نبود ⇒ فقط چند تای اول از بی‌ربط‌ها (آخرین شانس)
+        urls = _junk_w[:4]
     urls.sort(key=_prio)
     if not urls:
         logger.info("[FULLSONG-WEB] هیچ لینکی از سرچ نیامد")
         return None
+    logger.info("[FULLSONG-WEB-DBG] صفحه‌های نامزد: " + " | ".join(_fam_host(x[0]) for x in urls[:12]))
     # ── صفحه‌ها را باز می‌کنیم و لینکِ صوتیِ داخلشان را درمی‌آوریم
     cands = []
     _strong = set()          # لینک‌های صوتیِ «صفحهٔ دانلودِ همین آهنگ» (عنوانِ صفحه «دانلود آهنگ» + کلِ عبارتِ clean_title)
@@ -61928,15 +62299,21 @@ def _fullsong_web_full(titles, artists, tmpd, deadline, ref_dur: float = 0.0, ca
         finally:
             _pgx.shutdown(wait=False)
         logger.info(f"[FULLSONG-WEB] صفحه‌ها موازی: {len(_pre_pages)}/{len(_need_pg)} در سقفِ {_FS_WEB_PAGES_SEC}s")
+    _pg_dbg = []                      # «دامنه:status/حجم/لینکِ خام» برای هر صفحه؛ علتِ ۰ لینک (403/timeout/نامرتبط/پارسر) معلوم شود
     for u, txt in urls[:12]:
         if time.monotonic() > deadline - 12 or (cancel is not None and cancel.is_set()):
             break
         try:
             if _FAM__DIRECT_AUDIO_RE.match(u):
                 cands.append((u, "", txt, u))
+                _pg_dbg.append(f"{_fam_host(u)}:direct")
+                continue
+            if u not in _pre_pages:
+                _pg_dbg.append(f"{_fam_host(u)}:timeout")      # در سقفِ زمانیِ مرحلهٔ موازی تمام نشد
                 continue
             st, html = _pre_pages.get(u) or (0, "")
             if not (st == 200 and html):
+                _pg_dbg.append(f"{_fam_host(u)}:HTTP{st or 0}")
                 continue
             meta = _fam_parse_page_meta(html)
             # صفحهٔ قوی: عنوانش «دانلود آهنگ» دارد و «کلِ عبارتِ» clean_title در عنوان یا URL هست
@@ -61946,7 +62323,10 @@ def _fullsong_web_full(titles, artists, tmpd, deadline, ref_dur: float = 0.0, ca
             _is_strong = ("دانلود آهنگ" in _pt) and any((" " + n + " ") in (_pt + _pu) for n in _clean_norm)
             if _is_strong:
                 logger.info(f"[FULLSONG-WEB] صفحهٔ دانلودِ همین آهنگ: {_fam_host(u)}")
-            for m in _fs_limit_hashed(_fam_media_links(html, u) or [], u):
+            _raw_links = _fam_media_links(html, u) or []
+            _kept_links = _fs_limit_hashed(_raw_links, u)
+            _pg_dbg.append(f"{_fam_host(u)}:200/{len(html) // 1024}KB/{len(_raw_links)}→{len(_kept_links)}L")
+            for m in _kept_links:
                 mu = m.get("url") if isinstance(m, dict) else m
                 if not mu:
                     continue
@@ -61954,8 +62334,10 @@ def _fullsong_web_full(titles, artists, tmpd, deadline, ref_dur: float = 0.0, ca
                 if _is_strong:
                     _strong.add(mu)
         except BaseException as e:
+            _pg_dbg.append(f"{_fam_host(u)}:ERR {type(e).__name__}")
             logger.info(f"[FULLSONG-WEB] صفحه خطا :: {_err_cause(e)}")
     logger.info(f"[FULLSONG-WEB] {len(cands)} لینکِ صوتی از {len(urls[:12])} صفحه ({len(_strong)} از صفحهٔ دانلودِ همین آهنگ)")
+    logger.info("[FULLSONG-WEB-DBG] صفحه‌ها: " + (" | ".join(_pg_dbg) if _pg_dbg else "-"))
     # نامِ فایل باید با «عنوانِ بدونِ (feat. …)» هم بخواند: «Do You Love Me (feat. Bendalys)»
     # با «Do You Love Me.mp3» یکی است ⇒ کلمهٔ feat/ft و اسمِ مهمان نباید گیت را رد کنند.
     t_match = _fs_core_titles(t_all)
@@ -62118,8 +62500,11 @@ def _fullsong_web_full(titles, artists, tmpd, deadline, ref_dur: float = 0.0, ca
     return None
 
 
-_FS_DIRECT_SITES = ("mokhtalefmusic.com", "golsarmusic.ir", "musicdel.ir", "musics-fa.com",
-                    "upmusics.com", "rozmusic.com", "sevilmusics.com")
+# سایت‌های اضافه با .env: FULL_SONG_DIRECT_SITES_EXTRA=a.com,b.ir  (باید سرچِ وردپرسیِ /?s= داشته باشند)
+_FS_DIRECT_SITES = tuple(dict.fromkeys(
+    ("mokhtalefmusic.com", "golsarmusic.ir", "musicdel.ir", "musics-fa.com",
+     "upmusics.com", "rozmusic.com", "sevilmusics.com", "tinytunes.ir")
+    + tuple(d.strip().lower() for d in (os.environ.get("FULL_SONG_DIRECT_SITES_EXTRA", "") or "").split(",") if d.strip())))
 _FS_DIRECT_SKIP_RE = re.compile(
     r"/(?:tag|tags|category|categories|cat|page|author|feed|comments?|artist|singer|album|albums|genre|search)/"
     r"|/wp-(?:content|includes|json|admin|login)|[?&]s=|\.(?:jpe?g|png|webp|gif|svg|css|js|mp3|zip|rar)(?:\?|$)", re.I)
@@ -62365,7 +62750,8 @@ def _fullsong_browser_exact(titles, artists, tmpd, deadline):
         if time.monotonic() > deadline - 14:
             break
         try:
-            rows = _fam_web_search_music(q, 10)
+            with _ddgs_alt_names(list(titles or []) + list(artists or [])):
+                rows = _fam_web_search_music(q, 10)
         except BaseException as e:
             logger.info(f"[BROWSER] سرچ خطا :: {_err_cause(e)}")
             if "500" in str(e):            # Yahoo خطای 500 داد ⇒ روی کوئری‌های بعدی ری‌ترای نکن
@@ -66187,6 +66573,8 @@ _MS_SOLVER_PROMPT = r"""تو یک معلم و حل‌کنندهٔ بسیار د�
 12. انتخاب مسئله با شماره: اگر کاربر شمارهٔ مشخصی خواسته (مثل «شمارهٔ ۷»، «سؤال هفت»، «تمرین ۳»)، فقط و فقط همان مسئله را حل کن، حتی اگر عکس مسائل دیگری هم دارد و حتی اگر بند ۶ می‌گوید همه را حل کن. مسئلهٔ دیگری را جای آن حل نکن.
    - شماره را از روی برچسبِ دایره‌ای یا چاپیِ کنارِ هر مسئله پیدا کن، نه از روی ترتیبِ قرارگیری یا شمارشِ خودت. برچسب‌ها پشت‌سرهم‌اند؛ برچسبِ مسئلهٔ قبل و بعد را هم بخوان و مطمئن شو با شمارهٔ خواسته‌شده جور است.
    - ارقام دست‌نویسِ فارسی را با حروف یا ارقام لاتین اشتباه نخوان: ۷ شبیه V لاتین، ۸ شبیه Λ (V وارونه)، ۶ شبیه ۴ یا ۹ لاتین، ۹ شبیه Q یا ۹ لاتین، ۵ شبیه دایرهٔ کوچک (مثل ۰)، ۴ شبیه ε یا «ع»، و ۱۰ ترکیب ۱ و ۰ است. در دست‌خط فارسی توان ۲ معمولاً یک قلابِ کوچک کنارِ بالای متغیر است (مثل x با یک «ر» کوچک = x با توان ۲).
+   - شکلِ رقم‌های برچسب‌های دایره‌ای (مثلاً ۷، ۸، ۹) الفبای دست‌خطِ همین نویسنده است؛ هر رقمِ داخل فرمول را با آن‌ها بسنج (شکلی که در برچسبِ ۷ می‌بینی، داخل فرمول هم ۷ است). V لاتینِ کنارِ متغیر (مثل ۷x) رادیکال نیست مگر خطِ افقی بالای آن باشد. ضریبِ چسبیده به متغیر را حتماً دوباره بسنج.
+   - اگر در پیام، «خوانشِ راستی‌آزمایی‌شده» آمده، همان را ملاکِ problem_latex بگیر و ارقامش را دوباره عوض نکن.
    - در problem_text صورتِ همان مسئله را با برچسبش بنویس (مثلاً «مسئلهٔ ۷: ...»).
    - کلید picked را دقیقاً با این قالب پر کن: label=<برچسبی که حل کردی، با رقم لاتین>; prev=<برچسب قبلی>; next=<برچسب بعدی>. اگر کاربر شمارهٔ مشخصی نخواسته، picked رشتهٔ خالی باشد.
    - اگر قسمتی از همان مسئله بریده یا مبهم است ولی با زمینه (مثلاً مسائلِ هم‌نوعِ مجاور) می‌شود حدس منطقی زد، همان را حل کن و فرضت را در notes بنویس.
@@ -66672,7 +67060,7 @@ _MS_NUM_WORDS = {
     "نوزده": 19, "نوزدهم": 19, "بیست": 20, "بیستم": 20,
 }
 _MS_WANT_RE = re.compile(
-    r"(?<!\w)(?:شماره|سوال|سؤال|سئوال|مسئله|مسأله|مساله|تمرین|مورد|بند|number|no|problem|question|exercise|q|#|№)"
+    r"(?<!\w)(?:شماره|سوال|سؤال|سئوال|مسئله|مسأله|مساله|تمرین|مثال|نمونه|پرسش|قسمت|مورد|بند|number|no|problem|question|exercise|example|ex|item|q|#|№)"
     r"[\s\u200c\u200fیٔء:：\-\.#]*"
     r"(?P<n>[0-9۰-۹٠-٩]{1,2}|"
     + "|".join(sorted((re.escape(w) for w in _MS_NUM_WORDS), key=len, reverse=True))
@@ -66787,7 +67175,8 @@ def _ms_autocrop_part(part):
         return part
 
 
-def _ms_vision_solve(user_txt: str, imgs: list) -> str:
+def _ms_vision_solve(user_txt: str, imgs: list, system: str = None, max_tokens: int = 4000, think: str = "medium",
+                     parts_ready: bool = False, temperature: float = 0.1, timeout: int = 35) -> str:
     """حل مسئله از روی عکس با مدل‌های بینایی جمینی؛ متن خام JSON را برمی‌گرداند ('' در شکست)."""
     try:
         keys = [k for k in (_ai_keys_of("gemini") or []) if k]
@@ -66796,12 +67185,12 @@ def _ms_vision_solve(user_txt: str, imgs: list) -> str:
             return ""
         parts = [{"type": "text", "text": (user_txt or "").strip() or "مسئلهٔ داخل عکس را حل کن."}]
         for im in list(imgs or [])[:4]:
-            p = _ms_img_part(im)
+            p = im if parts_ready else _ms_img_part(im)
             if p:
-                parts.append(_ms_autocrop_part(p))
+                parts.append(p if parts_ready else _ms_autocrop_part(p))
         if len(parts) < 2:
             return ""
-        messages = [{"role": "system", "content": _MS_SOLVER_PROMPT},
+        messages = [{"role": "system", "content": system or _MS_SOLVER_PROMPT},
                     {"role": "user", "content": parts}]
         slot = _ms_slot()
         for model in models:
@@ -66814,8 +67203,8 @@ def _ms_vision_solve(user_txt: str, imgs: list) -> str:
                     continue
                 act = "other"
                 try:
-                    res = _ai_http_post("gemini", key, model, messages, 4000, 0.1, 35,
-                                        vision=True, img_think="medium")
+                    res = _ai_http_post("gemini", key, model, messages, max_tokens, temperature, timeout,
+                                        vision=True, img_think=think)
                     code = _ms_res_status(res)
                     text = _ms_resp_text(res)
                     if code >= 400:
@@ -66842,6 +67231,210 @@ def _ms_vision_solve(user_txt: str, imgs: list) -> str:
     except Exception as e:
         _ms_log.warning("[MATH] vision_solve failed: %s", e, exc_info=True)
     return ""
+
+
+# ---------------------------------------------------------------------------
+# MathSheet — بخش ۴-ب: «خواندنِ دوباره و راستی‌آزمایی» مسئلهٔ دست‌نویس پیش از حل
+#   ریشهٔ باگِ «۷x را ۵ خواند»: قبلاً «خواندنِ دست‌خط» و «حل» در یک پاسخِ واحد انجام می‌شد و هیچ‌کس رقم‌ها را
+#   دوباره نمی‌سنجید؛ خطای یک رقم (مثلاً ۷ ← ۵) مستقیم وارد حل می‌شد. حالا:
+#     ۱) دو خوانشِ مستقل و هم‌زمان فقط برای «رونویسی» (عکسِ اصلی + نسخهٔ بزرگ‌شده/کنتراست‌شده)، با تطبیقِ الزامیِ ارقام
+#        با شکلِ ارقامِ برچسب‌های دایره‌ایِ همان نویسنده (شکلِ ۷ در برچسبِ «۷» = ۷ در فرمول)؛
+#     ۲) اگر ارقام یکی نبود ⇒ داور با بزرگ‌نماییِ خودِ مسئله (bbox) تصمیم می‌گیرد؛
+#     ۳) متنِ تأییدشده به حل‌کننده داده می‌شود و بعد از حل، اگر problem_latex با آن نخواند یک‌بار دوباره حل می‌شود؛
+#     ۴) متنِ خوانده‌شده در کپشن به کاربر نشان داده می‌شود تا هر خوانشِ اشتباه فوراً دیده شود.
+#   MATH_VERIFY_READ=0 خاموشش می‌کند.
+# ---------------------------------------------------------------------------
+_MS_VERIFY_ON = os.environ.get("MATH_VERIFY_READ", "1").strip().lower() not in ("0", "false", "off", "no")
+
+_MS_READ_PROMPT = r"""تو فقط «خوانندهٔ دقیقِ دست‌خط» هستی. مسئله را حل نکن؛ کارت فقط رونویسیِ دقیق است.
+
+روش:
+1. اول همهٔ برچسب‌های دایره‌ای/شماره‌دار کنارِ مسئله‌ها را بخوان (labels_seen). شکلِ رقم‌های همین برچسب‌ها «الفبای دست‌خطِ همین نویسنده» است.
+2. فقط مسئله‌ای را رونویسی کن که در دستورِ کاربر خواسته شده. برچسبِ قبل و بعدش را هم بخوان تا مطمئن شوی درست پیدا کرده‌ای.
+3. هر رقمِ داخل فرمول را با شکلِ رقم‌های برچسب‌ها تطبیق بده: شکلی که در برچسبِ ۷ می‌بینی، هر جای فرمول هم که باشد ۷ است؛ شکلِ برچسبِ ۸ همیشه ۸ است و همین‌طور بقیه. رقم را از روی «حدسِ معنا» عوض نکن؛ از روی شکل بخوان.
+4. اشتباه‌های رایج: ۷ شبیه V لاتین است (رادیکال نیست مگر خطِ افقی بالای آن باشد)، ۸ شبیه Λ، ۶ شبیه ۴ یا ۹ لاتین، ۹ شبیه Q، ۵ شبیه دایرهٔ کوچک، ۴ شبیه ε یا «ع»، ۲ شبیه «ر» کوچک. توان ۲ = یک قلابِ کوچک بالا-کنارِ متغیر. ضریبِ عددیِ چسبیده به متغیر (مثل ۷x) را با دقتِ بیشتر بخوان؛ ۵ و ۷ و ۱ را با هم قاطی نکن.
+5. تک‌تکِ رقم‌های داخل فرمول را در digits بنویس: read = آنچه خواندی، alt = محتمل‌ترین جایگزین (یا ""), where = کجای فرمول، match = شکلِ آن رقم را با کدام برچسب مقایسه کردی (یا "").
+6. bbox = جعبهٔ دورِ همین مسئله (خودِ فرمول و برچسبش) به‌صورت [ymin, xmin, ymax, xmax] با مقیاس ۰ تا ۱۰۰۰ نسبت به عکسی که مسئله در آن است؛ image = شمارهٔ آن عکس (از ۱).
+
+خروجی فقط یک شیء JSON خام (بدون ```)، بک‌اسلش‌های LaTeX دوتایی، ارقام لاتین:
+{"label": "...", "labels_seen": ["..."], "latex": "...", "digits": [{"read": "7", "alt": "5", "where": "...", "match": "..."}], "image": 1, "bbox": [0, 0, 0, 0], "sure": true}
+latex فقط LaTeX استاندارد (\\frac, \\sqrt, \\int, ...)؛ انتگرالِ کسری را به شکل \\int \\frac{dx}{...} بنویس. اگر بخشی ناخوانا بود sure=false بگذار و بهترین خوانش را بنویس."""
+
+_MS_JUDGE_PROMPT = r"""تو داورِ خوانشِ دست‌خط هستی. دو خوانشِ مستقل از یک مسئلهٔ دست‌نویسِ فارسی با هم اختلاف دارند. مسئله را حل نکن؛ فقط تصمیم بگیر هر رقم/نمادِ اختلافی چیست.
+عکسِ اول (اگر گفته شده) بزرگ‌نماییِ خودِ مسئله است و بقیهٔ عکس‌ها برگهٔ کاملاند تا شکلِ رقم‌های برچسب‌های دایره‌ای را (الفبای همین نویسنده) ببینی.
+هر رقمِ اختلافی را با شکلِ رقم‌های برچسب‌ها مقایسه کن (شکلِ برچسبِ ۷ در فرمول هم ۷ است). از روی «معنا» حدس نزن و فقط از روی شکل تصمیم بگیر. ۷ شبیه V، ۸ شبیه Λ، ۴ شبیه ε، ۲ شبیه «ر» کوچک، ۵ شبیه دایرهٔ کوچک است.
+خروجی فقط یک شیء JSON خام (بدون ```)، بک‌اسلش‌های LaTeX دوتایی:
+{"latex": "...", "differences": [{"where": "...", "a": "...", "b": "...", "chosen": "...", "why": "..."}], "sure": true}"""
+
+
+def _ms_part_pil(part):
+    """بخشِ image_url (data-URL) → PIL RGB؛ در شکست None."""
+    try:
+        import base64
+        import io
+        from PIL import Image
+        url = ((part or {}).get("image_url") or {}).get("url") or ""
+        if not url.startswith("data:image/") or ";base64," not in url:
+            return None
+        im = Image.open(io.BytesIO(base64.b64decode(url.split(";base64,", 1)[1])))
+        im.load()
+        return im.convert("RGB")
+    except Exception:
+        return None
+
+
+def _ms_pil_part(im, quality: int = 93):
+    import base64
+    import io
+    buf = io.BytesIO()
+    im.convert("RGB").save(buf, "JPEG", quality=quality)
+    return {"type": "image_url",
+            "image_url": {"url": "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode()}}
+
+
+def _ms_enhance(im, target_long: int = 2400):
+    """بزرگ‌کردنِ حداکثر ۳ برابر + کنتراستِ خودکار + کمی شارپ؛ خطِ دست‌نویس برای مدل خواناتر می‌شود."""
+    from PIL import Image, ImageFilter, ImageOps
+    w, h = im.size
+    scale = min(3.0, max(1.0, target_long / float(max(w, h))))
+    if scale > 1.01:
+        im = im.resize((int(w * scale), int(h * scale)), Image.LANCZOS)
+    g = ImageOps.autocontrast(im.convert("L"), cutoff=1)
+    g = g.filter(ImageFilter.UnsharpMask(radius=2, percent=120, threshold=3))
+    return g.convert("RGB")
+
+
+def _ms_crop_bbox(im, bbox, pad: float = 0.04):
+    """bbox به‌صورت [ymin, xmin, ymax, xmax] در مقیاس ۰ تا ۱۰۰۰؛ نامعتبر ⇒ None."""
+    try:
+        ymin, xmin, ymax, xmax = [float(v) for v in list(bbox)[:4]]
+    except Exception:
+        return None
+    if not (0 <= ymin < ymax <= 1000 and 0 <= xmin < xmax <= 1000):
+        return None
+    w, h = im.size
+    box = (max(0, int((xmin / 1000.0 - pad) * w)), max(0, int((ymin / 1000.0 - pad) * h)),
+           min(w, int((xmax / 1000.0 + pad) * w)), min(h, int((ymax / 1000.0 + pad) * h)))
+    if (box[2] - box[0]) < 40 or (box[3] - box[1]) < 25:
+        return None
+    return im.crop(box)
+
+
+def _ms_digit_seq(latex) -> list:
+    """دنبالهٔ عددهای یک فرمول (ارقام فارسی→لاتین)؛ «۱» حذف می‌شود چون صورت‌های هم‌ارز (\\frac{dx}{..} با \\frac{1}{..}dx) آن را متفاوت می‌نویسند."""
+    t = _ms_norm_str(latex).translate(_MS_DIGIT_TR)
+    return [n for n in re.findall(r"\d+(?:\.\d+)?", t) if n != "1"]
+
+
+def _ms_parse_read(raw: str):
+    """خروجی JSON مدلِ خواننده → dict (با کلید latex) یا None."""
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        for cand in _ms_json_candidates(raw):
+            d = _ms_parse_candidate(cand)
+            if isinstance(d, dict) and _ms_norm_str(d.get("latex")):
+                d["latex"] = _ms_norm_str(d.get("latex"))
+                return d
+    except Exception as e:
+        _ms_log.debug("parse_read failed: %s", e)
+    return None
+
+
+def _ms_latex_plain(s, limit: int = 140) -> str:
+    """LaTeXِ ساده → متنِ ساده برای کپشن (فقط برای نمایش)."""
+    t = _ms_norm_str(s)
+    # اول توان‌ها (آکولادِ داخلی نماند تا کسر/رادیکال درست تبدیل شود)
+    t = re.sub(r"\^\{?2\}?", "²", t)
+    t = re.sub(r"\^\{?3\}?", "³", t)
+    t = re.sub(r"\^\{([^{}]*)\}", r"^(\1)", t)
+    for _ in range(3):
+        t = re.sub(r"\\[dt]?frac\{([^{}]*)\}\{([^{}]*)\}", r"(\1)/(\2)", t)
+        t = re.sub(r"\\sqrt\{([^{}]*)\}", r"√(\1)", t)
+    for a, b in (("\\int", "∫"), ("\\cdot", "·"), ("\\times", "×"), ("\\left", ""), ("\\right", ""),
+                 ("\\pi", "π"), ("\\infty", "∞")):
+        t = t.replace(a, b)
+    t = t.replace("{", "").replace("}", "").replace("\\", "")
+    return re.sub(r"\s+", " ", t).strip()[:limit]
+
+
+def _ms_verified_read(user_txt: str, imgs: list, want):
+    """دو خوانشِ مستقل + (در صورت اختلافِ ارقام) داور. برمی‌گرداند:
+    {"latex", "label", "sure": bool, "alts": [A, B]} ؛ اگر خوانش ممکن نبود None (⇒ رفتارِ قبلی)."""
+    if not _MS_VERIFY_ON:
+        return None
+    pils = []
+    for im in list(imgs or [])[:4]:
+        p = _ms_img_part(im)
+        if not p:
+            continue
+        pil = _ms_part_pil(_ms_autocrop_part(p))
+        if pil is not None:
+            pils.append(pil)
+    if not pils:
+        return None
+    parts_a = [_ms_pil_part(p) for p in pils]
+    parts_b = [_ms_pil_part(_ms_enhance(p)) for p in pils]
+    ask = "دستور کاربر: %s\n" % (user_txt or "").strip()[:300]
+    if want:
+        ask += "فقط مسئلهٔ شمارهٔ %d را رونویسی کن." % want
+    else:
+        ask += ("اگر فقط یک مسئله در عکس است همان را رونویسی کن؛ اگر چند مسئله است همه را (حداکثر ۵) با برچسبشان "
+                "پشت‌سرهم در latex بنویس.")
+    if len(pils) > 1:
+        ask += "\nچند عکس داده شده؛ در کلید image شمارهٔ (از ۱) عکسی را بنویس که مسئله در آن است."
+
+    def _go(parts):
+        try:
+            return _ms_parse_read(_ms_vision_solve(ask, parts, system=_MS_READ_PROMPT, max_tokens=1800,
+                                                   think="medium", parts_ready=True, temperature=0.0, timeout=40))
+        except Exception as e:
+            _ms_log.debug("verified read call failed: %s", e)
+            return None
+
+    with ThreadPoolExecutor(max_workers=2, thread_name_prefix="ms-read") as ex:
+        fa, fb = ex.submit(_go, parts_a), ex.submit(_go, parts_b)
+        ra, rb = fa.result(), fb.result()
+    if not ra or not rb:
+        _ms_log.info("[MATH] خوانشِ راستی‌آزمایی: فقط %s خوانش به دست آمد ⇒ رفتارِ قبلی", 1 if (ra or rb) else 0)
+        return None
+    sa, sb = _ms_digit_seq(ra["latex"]), _ms_digit_seq(rb["latex"])
+    if sa == sb:
+        pick = rb if (not ra.get("sure", True) and rb.get("sure", True)) else ra
+        _ms_log.info("[MATH] دو خوانش هم‌نظرند: %s", pick["latex"][:120])
+        return {"latex": pick["latex"], "label": _ms_norm_str(pick.get("label")), "sure": True,
+                "alts": [ra["latex"], rb["latex"]]}
+
+    # ── اختلافِ ارقام ⇒ داور با بزرگ‌نماییِ خودِ مسئله
+    _ms_log.warning("[MATH] اختلافِ ارقام بین دو خوانش: A=%s | B=%s", ra["latex"][:100], rb["latex"][:100])
+    ref = ra if ra.get("bbox") else rb
+    crop = None
+    try:
+        idx = min(max(int(ref.get("image") or 1) - 1, 0), len(pils) - 1)
+        c = _ms_crop_bbox(pils[idx], ref.get("bbox"))
+        if c is not None:
+            crop = _ms_pil_part(_ms_enhance(c, target_long=1800))
+    except Exception as e:
+        _ms_log.debug("judge crop failed: %s", e)
+    jparts = ([crop] if crop else []) + parts_a
+    jtxt = ("خوانشِ A: %s\nخوانشِ B: %s\nعددهای A: %s ؛ عددهای B: %s\n%s"
+            "فقط رقم‌های اختلافی را با شکلِ رقم‌های برچسب‌ها مقایسه کن و latexِ نهاییِ درست را بده."
+            % (ra["latex"], rb["latex"], " ".join(sa) or "-", " ".join(sb) or "-",
+               "عکسِ اول بزرگ‌نماییِ مسئله است.\n" if crop else ""))
+    rj = None
+    try:
+        rj = _ms_parse_read(_ms_vision_solve(jtxt, jparts, system=_MS_JUDGE_PROMPT, max_tokens=1500,
+                                             think="high", parts_ready=True, temperature=0.0, timeout=60))
+    except Exception as e:
+        _ms_log.debug("judge call failed: %s", e)
+    if rj:
+        sj = _ms_digit_seq(rj["latex"])
+        sure = bool(rj.get("sure", True)) and sj in (sa, sb)      # داور با یکی از دو خوانش هم‌رأی است (۲ از ۳)
+        _ms_log.info("[MATH] داور: %s (sure=%s)", rj["latex"][:120], sure)
+        return {"latex": rj["latex"], "label": _ms_norm_str(ra.get("label") or rb.get("label")),
+                "sure": sure, "alts": [ra["latex"], rb["latex"]]}
+    return {"latex": ra["latex"], "label": _ms_norm_str(ra.get("label") or rb.get("label")),
+            "sure": False, "alts": [ra["latex"], rb["latex"]]}
 
 
 def _ms_mem_add(chat_id, text: str) -> None:
@@ -66982,6 +67575,24 @@ def _agent_t_solve_math_sheet(st: "_AgentState", args: dict) -> str:
         else:
             prompt_txt = "مسئلهٔ زیر را حل کن:\n" + body
 
+        # ── خوانشِ مستقل و راستی‌آزمایی‌شدهٔ مسئله پیش از حل (ریشهٔ باگِ «۷x را ۵ خواند»)
+        verified = None
+        if use_vision and _MS_VERIFY_ON:
+            try:
+                verified = _ms_verified_read(body, imgs, want)
+            except Exception as e:
+                _ms_log.warning("[MATH] verified read failed: %s", e, exc_info=True)
+        if verified:
+            if verified.get("sure"):
+                prompt_txt += ("\n\nخوانشِ راستی‌آزمایی‌شدهٔ مسئله (دو خوانشِ مستقل + تطبیقِ ارقام با شکلِ برچسب‌ها):\n"
+                               + verified["latex"] + "\nproblem_latex را دقیقاً همین بگذار و همین را حل کن؛ "
+                               "ارقام را دوباره عوض نکن.")
+            else:
+                prompt_txt += ("\n\nدو خوانشِ مستقل از مسئله با هم اختلاف دارند:\nA: " + verified["alts"][0] +
+                               "\nB: " + verified["alts"][1] + "\nخوانشِ پیشنهادیِ داور: " + verified["latex"] +
+                               "\nبا دقت از روی عکس (و مقایسهٔ رقم‌ها با شکلِ برچسب‌ها) تصمیم بگیر و در notes بنویس "
+                               "کدام رقم‌ها را مطمئن نبودی.")
+
         def run(extra: str = "") -> str:
             pt = prompt_txt + extra
             try:
@@ -67015,6 +67626,22 @@ def _agent_t_solve_math_sheet(st: "_AgentState", args: dict) -> str:
                     "و فقط همان را حل کن. picked را درست پر کن." % (_pk_lab, want, want)))
                 if _sol2 is not None:
                     sol = _sol2
+
+        # ── حل‌کننده مسئله را طور دیگری خوانده از آنچه دو خوانشِ مستقل تأیید کردند ⇒ یک‌بار دوباره با تذکرِ صریح
+        if verified and verified.get("sure"):
+            try:
+                _got = _ms_norm_str(sol.get("problem_latex"))
+                if _ms_digit_seq(_got) != _ms_digit_seq(verified["latex"]):
+                    _ms_log.warning("[MATH] problem_latex حل‌کننده با خوانشِ تأییدشده نمی‌خواند: %s ≠ %s",
+                                    _got[:100], verified["latex"][:100])
+                    _sol3 = _ms_parse_json(run(
+                        "\n\nتوجه: در پاسخِ قبلی problem_latex «" + _got[:200] + "» بود، ولی خوانشِ تأییدشدهٔ مسئله «"
+                        + verified["latex"] + "» است (رقم‌ها از روی شکلِ برچسب‌ها سنجیده شده‌اند). "
+                        "problem_latex را دقیقاً همین بگذار و همین مسئله را از اول حل کن."))
+                    if _sol3 is not None:
+                        sol = _sol3
+            except Exception as e:
+                _ms_log.debug("verified recheck failed: %s", e)
 
         # ── اگر خودِ مدل گفت «ورودی ناخواناست» ⇒ برگهٔ بی‌محتوا نساز؛ صادقانه بگو عکس واضح نیست
         _sol_txt = " ".join(str(sol.get(k) or "") for k in ("title", "final_answer_text", "problem_text"))
@@ -67055,7 +67682,12 @@ def _agent_t_solve_math_sheet(st: "_AgentState", args: dict) -> str:
 
         title = re.sub(r"[<>&]", " ", str(sol.get("title") or "")).strip()[:200] or "حل مسئله"
         fa = re.sub(r"[<>&]", " ", str(sol.get("final_answer_text") or "")).strip()[:300]
-        cap = "🧮 " + title + ("\n✅ " + fa if fa else "") + "\n📄 برگهٔ حل مسئله آماده‌ست."
+        _rd = ""
+        if verified:
+            _rd = "\n🔎 خوانده‌شده: " + re.sub(r"[<>&]", " ", _ms_latex_plain(verified["latex"]))
+            if not verified.get("sure"):
+                _rd += "\n⚠️ از خواندنِ بعضی رقم‌ها مطمئن نبودم؛ اگر چیزی غلطه بگو."
+        cap = "🧮 " + title + ("\n✅ " + fa if fa else "") + _rd + "\n📄 برگهٔ حل مسئله آماده‌ست."
         try:
             if fmt in ("image", "img", "png", "photo", "picture"):
                 bio = io.BytesIO(png_bytes)
