@@ -4638,14 +4638,102 @@ def _fam_has_persian(s: str) -> bool:
 # ──────────────────────────────────────────────────────────────────────────────
 # HTTP
 # ──────────────────────────────────────────────────────────────────────────────
-def _fam_get(url: str, timeout: int = 12, referer: str = "", deadline: float = 0.0):
-    """GET با سقف زمانِ کل → (status, text) ; خطا → (0, '')"""
+# ──────────────────────────────────────────────────────────────────────────────
+# هلپرِ HTTP با اثر انگشتِ TLSِ مرورگر (اختیاری)
+#   curl_cffi نصب بود ⇒ GET با impersonate="chrome" (کمتر 403/کپچای وابسته به TLS)؛ نصب نبود / خاموش / خطا ⇒ requests (بدونِ هیچ
+#   وابستگیِ اجباری). فقط به WEB-BING-HTML، WEB-MOJEEK و درخواست‌های سایت‌های مستقیم (_direct_fa_sites_fetch) وصل است.
+#   .env: HTTP_TLS_IMPERSONATE=0 ← خاموش (همیشه requests)
+#   • خطای «تایم‌اوت» با requests تکرار نمی‌شود (سقفِ زمانِ فراخوان دو برابر نشود)؛ خطای دیگرِ curl_cffi ⇒ همان لحظه requests.
+#   • 3 خطای غیرتایم‌اوتِ پیاپی ⇒ curl_cffi برای 5 دقیقه کنار می‌رود (مثلاً impersonate="chrome" در نسخهٔ قدیمی پشتیبانی نشود).
+# ──────────────────────────────────────────────────────────────────────────────
+_HTTP_TLS_ON = (os.environ.get("HTTP_TLS_IMPERSONATE", "1") or "1").strip().lower() not in ("0", "false", "off", "no")
+_HTTP_TLS_STATE = {"fails": 0, "until": 0.0}
+_HTTP_TLS_LOCK = threading.Lock()
+
+
+class _TlsResp:
+    """پاسخِ curl_cffi با همان بخشِ requests.Response که کدِ ربات استفاده می‌کند (status_code/content/text/encoding/iter_content/json/close)."""
+
+    def __init__(self, r):
+        self._r = r
+        self.status_code = int(getattr(r, "status_code", 0) or 0)
+        self.content = bytes(getattr(r, "content", b"") or b"")
+        self.encoding = getattr(r, "encoding", None)
+        self.headers = getattr(r, "headers", {}) or {}
+        self.url = getattr(r, "url", "")
+        self.apparent_encoding = None
+
+    @property
+    def text(self):
+        t = getattr(self._r, "text", None)
+        return t if isinstance(t, str) else self.content.decode(self.encoding or "utf-8", "replace")
+
+    def iter_content(self, chunk_size=65536, decode_unicode=False):
+        for i in range(0, len(self.content), chunk_size):
+            yield self.content[i:i + chunk_size]
+
+    def json(self):
+        return self._r.json()
+
+    def close(self):
+        try:
+            self._r.close()
+        except Exception:
+            pass
+
+
+def _http_tls_active() -> bool:
+    if not (_HTTP_TLS_ON and _cffi is not None):
+        return False
+    with _HTTP_TLS_LOCK:
+        return _HTTP_TLS_STATE["until"] <= time.time()
+
+
+def _http_get(url: str, session=None, tls: bool = True, **kw):
+    """GET سازگار با requests: curl_cffi(impersonate="chrome") اگر ممکن بود، وگرنه (یا با خطا) session.get / requests.get.
+    kw همان آرگومان‌های requests (params, headers, timeout, allow_redirects, stream…)؛ خروجی شبیهِ requests.Response."""
+    if tls and _http_tls_active():
+        k = dict(kw)
+        k.pop("stream", None)                                   # curl_cffi پاسخ را کامل می‌خواند؛ _TlsResp تکه‌تکه برمی‌گرداند
+        tmo = k.get("timeout")
+        if isinstance(tmo, (tuple, list)):
+            tmo = max(float(x) for x in tmo if x)
+        k["timeout"] = tmo if tmo else 10
+        hdr = {a: b for a, b in (k.get("headers") or {}).items()
+               if a.lower() not in ("user-agent", "accept-encoding", "connection", "host")}   # UA باید با اثر انگشتِ TLS بخواند
+        al = getattr(session, "headers", {}).get("Accept-Language") if session is not None else None
+        if al and "accept-language" not in {a.lower() for a in hdr}:
+            hdr["Accept-Language"] = al
+        k["headers"] = hdr
+        px = getattr(session, "proxies", None) if session is not None else None
+        if px and "proxies" not in k:
+            k["proxies"] = dict(px)
+        try:
+            r = _cffi.get(url, impersonate="chrome", **k)
+            with _HTTP_TLS_LOCK:
+                _HTTP_TLS_STATE["fails"] = 0
+            return _TlsResp(r)
+        except Exception as e:
+            if "timeout" in (type(e).__name__ + " " + str(e)).lower() or "timed out" in str(e).lower():
+                raise                                           # کندیِ سایت؛ تکرار با requests فقط وقت می‌سوزاند
+            with _HTTP_TLS_LOCK:
+                _HTTP_TLS_STATE["fails"] += 1
+                _trip = _HTTP_TLS_STATE["fails"] >= 3
+                if _trip:
+                    _HTTP_TLS_STATE["fails"], _HTTP_TLS_STATE["until"] = 0, time.time() + 300
+            logger.info(f"[HTTP-TLS] curl_cffi ناموفق ({type(e).__name__}: {str(e)[:80]}) ⇒ requests :: {url[:70]}"
+                        + (" — 5 دقیقه کنار گذاشته شد" if _trip else ""))
+    return (session if session is not None else requests).get(url, **kw)
+
+
+def _fam_get(url: str, timeout: int = 12, referer: str = "", deadline: float = 0.0, tls: bool = False):
+    """GET با سقف زمانِ کل → (status, text) ; خطا → (0, '')  (tls=True ⇒ _http_get با اثر انگشتِ TLS؛ فقط سایت‌های مستقیم)"""
     try:
         h = {"Referer": referer} if referer else {}
         _host = _fam_host(url)
         with _fam_host_sem(_host):
             _fam_host_wait(_host)
-            r = _fam__SESSION.get(url, timeout=(5, timeout), stream=True, headers=h, allow_redirects=True)
+            r = _http_get(url, session=_fam__SESSION, tls=tls, timeout=(5, timeout), stream=True, headers=h, allow_redirects=True)
         if r.status_code != 200:
             try:
                 r.close()
@@ -5485,7 +5573,9 @@ def _fam_bing_reader(query: str, limit: int = 10) -> list:
             out.append((real, re.sub(r"\s+", " ", m.group(1)).strip()[:250]))
             if len(out) >= limit:
                 break
-        _fam_log(f"بینگ(خواننده): {len(out)} نتیجه برای «{query[:40]}»")
+        _raw_n = len(out)
+        out = _fam_rel_rows(query, out)      # صفحهٔ خوانندهٔ بینگ (منو/پیشنهادی/کپچا) نتیجهٔ ثابتِ بی‌ربط می‌داد ⇒ همان فیلترِ ربطِ DDGS
+        _fam_log(f"بینگ(خواننده): {len(out)}/{_raw_n} نتیجهٔ مرتبط برای «{query[:40]}»")
         return out
     except Exception as e:
         _fam_log(f"بینگ(خواننده) خطا: {type(e).__name__}: {str(e)[:80]}")
@@ -5598,6 +5688,8 @@ def _fam_web_search_music(query: str, limit: int = 8) -> list:
             continue                       # ریدایرکتِ DDG که بدون کوکی باز نمی‌شود
         seen.add(u)
         out.append((_fam_clean_url(u), t))
+    # قفلِ نهایی: هر منبعی (DDG / خواننده / _search_web) که نتیجهٔ نامربوط برگردانده باشد اینجا حذف می‌شود؛ WEB=0 ⇒ خروجیِ 0 می‌ماند
+    out = _fam_rel_rows(query, out)
     return out[:limit * 2]
 
 
@@ -5668,6 +5760,10 @@ def _fam_web_candidates(query: str, titles: list, artists: list, deadline: float
 # .env (اختیاری):
 #   DDGS_BACKENDS=yahoo            ← فهرست با کاما به ترتیب اولویت (مثلاً yahoo,duckduckgo,brave)
 #   DDGS_REGION=us-en | DDGS_CONCURRENCY=2 | DDGS_RELEVANCE=0 (خاموش‌کردن فیلتر ربط)
+#   DDGS_BACKEND_FAILS=3 | DDGS_BACKEND_COOLDOWN_SEC=300 ← cooldown هر backend: به‌تعدادِ FAILS شکستِ «پیاپی» (خطا / صفر نتیجه /
+#     همه نامربوط) ⇒ COOLDOWN ثانیه کنار گذاشته می‌شود و اولویت به backendِ بعدیِ DDGS_BACKENDS می‌رسد
+#     (مثلاً DDGS_BACKENDS=duckduckgo,brave,startpage,qwant,yahoo). اگر «همهٔ» backendها در cooldown باشند، برای جلوگیری از
+#     قطعِ کامل cooldown نادیده گرفته می‌شود (رفتارِ قبلی؛ برای تک‌backend هم همین است).
 #   SERPER_API_KEY / BRAVE_API_KEY / TAVILY_API_KEY  ← موتور سالمِ API (اولویت اول؛ اگر خالی بود DDGS)
 # ──────────────────────────────────────────────────────────────────────────────
 def _ddgs_envint(key: str, default: int, lo: int, hi: int) -> int:
@@ -5694,6 +5790,37 @@ def _ddgs_region_for(q: str) -> str:
 _DDGS_RELEVANCE_ON = os.environ.get("DDGS_RELEVANCE", "1").strip().lower() not in ("0", "false", "off", "no")
 _DDGS_INFO_LOGGED = False
 _DDGS_API_WARN: dict = {}
+# cooldownِ backendهای DDGS: backendی که پیاپی خطا/صفر نتیجهٔ مرتبط داد موقتاً کنار می‌رود تا اولویت به backendِ بعدی برسد
+_DDGS_BE_FAILS = _ddgs_envint("DDGS_BACKEND_FAILS", 3, 1, 20)
+_DDGS_BE_COOLDOWN = _ddgs_envint("DDGS_BACKEND_COOLDOWN_SEC", 300, 5, 86400)
+_DDGS_BE_STATE: dict = {}                  # backend -> {"fails": پیاپی, "until": زمانِ پایانِ cooldown}
+_DDGS_BE_LOCK = threading.Lock()
+
+
+def _ddgs_backends_active() -> list:
+    """backendهای فعال به ترتیبِ اولویت (آن‌هایی که در cooldown‌اند کنار می‌روند)؛ همه در cooldown ⇒ کلِ فهرست (fail-open)."""
+    now = time.time()
+    with _DDGS_BE_LOCK:
+        act = [b for b in _DDGS_BACKENDS if _DDGS_BE_STATE.get(b, {}).get("until", 0.0) <= now]
+    return act or list(_DDGS_BACKENDS)
+
+
+def _ddgs_be_report(be: str, ok: bool, why: str = "") -> None:
+    """نتیجهٔ یک backend را ثبت می‌کند؛ موفقیت شمارنده را صفر می‌کند، N شکستِ پیاپی ⇒ cooldown."""
+    if not be:
+        return
+    with _DDGS_BE_LOCK:
+        st = _DDGS_BE_STATE.setdefault(be, {"fails": 0, "until": 0.0})
+        if ok:
+            st["fails"], st["until"] = 0, 0.0
+            return
+        st["fails"] += 1
+        if st["fails"] < _DDGS_BE_FAILS:
+            return
+        st["fails"], st["until"] = 0, time.time() + _DDGS_BE_COOLDOWN
+        nxt = [b for b in _DDGS_BACKENDS if b != be and _DDGS_BE_STATE.get(b, {}).get("until", 0.0) <= time.time()]
+    logger.warning(f"[WEB-DDG] backend={be} {_DDGS_BE_FAILS} بار پشت‌سرهم شکست خورد ({why}) ⇒ {_DDGS_BE_COOLDOWN}s کنار گذاشته شد"
+                   + (f"؛ اولویت با «{nxt[0]}»" if nxt else "؛ backend جایگزینی نیست (cooldown نادیده گرفته می‌شود)"))
 # کلمه‌های عمومیِ آهنگ که ربط را نمی‌سنجند (نرمال‌شده: «آ»→«ا»)
 _DDGS_BOILER = frozenset(
     "دانلود اهنگ mp3 320 128 download music song songs musics موزیک میوزیک متن ترانه lyrics official audio video "
@@ -5846,8 +5973,9 @@ def _ddgs_text(query: str, max_results: int = 5, news: bool = False, tag: str = 
         _DDGS_INFO_LOGGED = True
         logger.info(f"[WEB-DDG] backends={_DDGS_BACKENDS} region={_DDGS_REGION} region_fa={_DDGS_REGION_FA} concurrency="
                     f"{_ddgs_envint('DDGS_CONCURRENCY', 2, 1, 8)} relevance={'on' if _DDGS_RELEVANCE_ON else 'off'} "
-                    f"api={'on' if _ddgs_api_configured() else 'off'}")
-    for be in ([None] if news else _DDGS_BACKENDS):
+                    f"api={'on' if _ddgs_api_configured() else 'off'} be_cooldown={_DDGS_BE_FAILS}x→{_DDGS_BE_COOLDOWN}s")
+    for be in ([None] if news else _ddgs_backends_active()):      # backendهای در cooldown کنار می‌روند
+        _bad = ""                                  # دلیلِ شکستِ این backend در همین فراخوانی (خالی = موفق)
         for attempt in (0, 1):
             rows, err = [], None
             if not _DDGS_SEM.acquire(timeout=6):
@@ -5874,18 +6002,24 @@ def _ddgs_text(query: str, max_results: int = 5, news: bool = False, tag: str = 
                 _DDGS_SEM.release()
             if err is not None:
                 logger.warning(f"{lbl} backend={be or 'news'} خطا :: {_err_cause(err)}")
+                _bad = f"خطا: {type(err).__name__}"
                 break                                # backend بعدی
             rows = [r for r in rows if isinstance(r, dict)]
             kept = _ddgs_relevant(q, rows, news)
             logger.info(f"{lbl} backend={be or 'news'} rows={len(rows)} kept={len(kept)} q={q[:50]!r}")
             if kept:
+                if be and not news:
+                    _ddgs_be_report(be, True)
                 return kept
             if rows and attempt == 0:                # همه نامربوط ⇒ مسمومیت؛ یک بار با نمونهٔ تازه
                 logger.warning(f"{lbl} {len(rows)} نتیجهٔ نامربوط رد شد (backend={be or 'news'}) top: "
                                + " | ".join((r.get('title') or '')[:35] for r in rows[:2]))
                 time.sleep(0.8)
                 continue
+            _bad = "همه نامربوط" if rows else "صفر نتیجه"
             break
+        if be and not news and _bad:                 # شکستِ پیاپی ⇒ cooldown ⇒ فراخوانی‌های بعدی مستقیم سراغ backendِ بعدی می‌روند
+            _ddgs_be_report(be, False, _bad)
     return []
 
 
@@ -5904,6 +6038,19 @@ def _fam_ddg(q: str, limit: int = 8):
         return out
     except Exception:
         return []
+
+
+def _fam_rel_rows(query: str, rows: list) -> list:
+    """[(لینک, عنوان)] ← فقط ردیف‌هایی که با کوئری مرتبط‌اند (همان _ddgs_relevant؛ DDGS_RELEVANCE=0 خاموشش می‌کند؛
+    نام‌های جایگزینِ _ddgs_alt_names هم پذیرفته می‌شوند). خطا ⇒ فهرستِ ورودی دست‌نخورده."""
+    if not rows:
+        return []
+    try:
+        keep = _ddgs_relevant(query, [{"title": t, "href": u} for u, t in rows])
+        ok = {r["href"] for r in keep}
+        return [(u, t) for u, t in rows if u in ok]
+    except Exception:
+        return list(rows)
 
 
 def _fam_engine_search(site: dict, query: str, limit: int = 8):
@@ -28553,8 +28700,8 @@ def _search_bing_html(query: str, max_results: int = 5) -> list:
         return []
     results = []
     try:
-        r = _web_session.get("https://www.bing.com/search", params={"q": query, "setlang": "fa", "adlt": "strict"},
-                            headers=_BING_HEADERS, timeout=_WEB_HTTP_TIMEOUT)
+        r = _http_get("https://www.bing.com/search", session=_web_session, params={"q": query, "setlang": "fa", "adlt": "strict"},
+                      headers=_BING_HEADERS, timeout=_WEB_HTTP_TIMEOUT)      # curl_cffi(chrome) اگر نصب بود، وگرنه requests
         if r.status_code != 200:
             logger.warning(f"[WEB-BING-HTML] status={r.status_code}")
             return []
@@ -28733,6 +28880,7 @@ def _web_eng_report(name: str, ok: bool, why: str = "") -> None:
     with _WEB_ENG_LOCK:
         st = _WEB_ENG_STATE.setdefault(name, {"fails": 0, "until": 0.0})
         if ok:
+            st["prev"] = st["fails"]        # _web_eng_irrelevant بعدش «همه نامربوط» را روی همین شمارنده می‌شمارد
             st["fails"] = 0
             return
         st["fails"] += 1
@@ -28742,13 +28890,26 @@ def _web_eng_report(name: str, ok: bool, why: str = "") -> None:
             logger.warning(f"[WEB-{name.upper()}] 3 بار پشت‌سرهم نتیجه نداد ({why}) ← 5 دقیقه کنار گذاشته شد")
 
 
-def _web_get_html(name: str, url: str, params=None, data=None):
-    """درخواست به یک موتور جستجو → متن HTML یا None (خطا/وضعیت غیر 200)."""
+def _web_eng_irrelevant(name: str) -> None:
+    """موتور (yahoo/mojeek/ddg-html) نتیجه داد ولی «همه»اش نامربوط بود (مسمومیت: Nvidia / پادکست) ⇒ یک شکستِ پیاپی.
+    _search_*  قبل از فیلترِ ربط ok=True ثبت کرده و شمارنده را صفر کرده است؛ اینجا از مقدارِ قبلی ادامه می‌دهیم تا 3 بارِ
+    پیاپیِ نامربوط هم مثل کپچا/403 ⇒ 5 دقیقه کنار گذاشتنِ موتور و پرش به موتورهای دیگر شود."""
+    with _WEB_ENG_LOCK:
+        st = _WEB_ENG_STATE.setdefault(name, {"fails": 0, "until": 0.0})
+        st["fails"] = st.get("prev", 0) + 1
+        if st["fails"] >= 3:
+            st["until"] = time.time() + 300
+            st["fails"] = 0
+            logger.warning(f"[WEB-{name.upper()}] 3 بار پشت‌سرهم همهٔ نتایج نامربوط بود ← 5 دقیقه کنار گذاشته شد")
+
+
+def _web_get_html(name: str, url: str, params=None, data=None, tls: bool = False):
+    """درخواست به یک موتور جستجو → متن HTML یا None (خطا/وضعیت غیر 200). tls=True ⇒ GET با _http_get (فقط Mojeek)."""
     try:
         if data is not None:
             r = _web_session.post(url, data=data, headers=_BING_HEADERS, timeout=_WEB_HTTP_TIMEOUT)
         else:
-            r = _web_session.get(url, params=params, headers=_BING_HEADERS, timeout=_WEB_HTTP_TIMEOUT)
+            r = _http_get(url, session=_web_session, tls=tls, params=params, headers=_BING_HEADERS, timeout=_WEB_HTTP_TIMEOUT)
     except Exception as e:
         _web_eng_report(name, False, type(e).__name__)
         logger.warning(f"[WEB-{name.upper()}] خطا :: {_err_cause(e)}")
@@ -28815,7 +28976,7 @@ def _search_mojeek(query: str, max_results: int = 5) -> list:
     """Mojeek (ایندکس مستقل، اسکرپ‌پسند) → [{title, body, href}]."""
     if not (_HAS_BS4 and _WEB_EXTRA_ON and _web_eng_ok("mojeek")):
         return []
-    txt = _web_get_html("mojeek", "https://www.mojeek.com/search", params={"q": query})
+    txt = _web_get_html("mojeek", "https://www.mojeek.com/search", params={"q": query}, tls=True)
     if txt is None:
         return []
     out = []
@@ -29455,6 +29616,10 @@ def _web_rel_wrap(fn, query: str, alt=None, news: bool = False):
                 kept = _ddgs_relevant(query, rows, news)
         except Exception:
             return rows
+        if not kept:                              # همه نامربوط ⇒ برای موتورهای اسکرپ، شکستِ پیاپی (cooldown) شمرده می‌شود
+            _en = getattr(fn, "__name__", "").replace("_search_", "").replace("_", "-")
+            if _en in ("yahoo", "mojeek", "ddg-html"):
+                _web_eng_irrelevant(_en)
         if len(kept) < len(rows):
             logger.warning(f"[WEB-{getattr(fn, '__name__', 'ENG').replace('_search_', '').upper()}] "
                            f"{len(rows) - len(kept)}/{len(rows)} نتیجهٔ نامربوط رد شد (relevance) top: "
@@ -33065,7 +33230,9 @@ def _spot_engines(sq: str) -> list:
         return _sx                                                 # لینک ترک پیدا شد (یا فالبک خاموش است) ← موتورهای دیگر لازم نیست
     jobs = [_WEB_POOL.submit(_search_ddg, sq, 10), _WEB_POOL.submit(_search_bing_rss, qc, 10)]
     if _WEB_EXTRA_ON:
-        jobs += [_WEB_POOL.submit(_search_yahoo, qc, 10), _WEB_POOL.submit(_search_mojeek, qc, 10)]
+        # yahoo مستقیم (بدون _search_web_run) بود ⇒ نتیجهٔ نامربوط بی‌فیلتر وارد _spot_parse_result/_SPOT_CACHE می‌شد
+        _alt_sp = list(getattr(_DDGS_CTX, "alt", None) or [])
+        jobs += [_WEB_POOL.submit(_web_rel_wrap(_search_yahoo, qc, _alt_sp, False), qc, 10), _WEB_POOL.submit(_search_mojeek, qc, 10)]
         if _DDGS is None:
             jobs.append(_WEB_POOL.submit(_search_ddg_html, sq, 10))
     from concurrent.futures import wait as _fwait, FIRST_COMPLETED as _FIRST
@@ -62869,16 +63036,101 @@ _FS_DIRECT_SKIP_RE = re.compile(
 _FS_DIRECT_REMIX_RE = re.compile(r"remix|ریمیکس|میکس|گلچین|(?<![a-z])mix(?![a-z])", re.I)
 _FS_DIRECT_FEAT_RE = re.compile(r"(?:feat\.?|ft\.?|featuring)\s+([^)\]\[]+)", re.I)
 _FS_DIRECT_BUDGET_SEC = 22
+# گروهِ آرشیوی/ریمیکس (در لاگ‌ها دیده شد: «gogoosh--5-remix(iran-music.com).mp3»). فقط وقتی کاربر ریمیکس/کاور/لایو خواسته جست‌وجو می‌شود
+# (برای درخواستِ عادی همهٔ پست‌هایشان به‌خاطرِ فیلترِ ریمیکس رد می‌شد و فقط یک ترد/درخواستِ اضافه می‌سوخت). tinytunes.ir و بقیهٔ
+# سایت‌های گروهِ اصلی اینجا تکرار نمی‌شوند. .env: FULL_SONG_DIRECT_ARCHIVE_SITES_EXTRA=a.com,b.ir
+_FS_DIRECT_ARCHIVE_SITES = tuple(d for d in dict.fromkeys(
+    ("iran-music.com", "aparatmusic.com")
+    + tuple(x.strip().lower() for x in (os.environ.get("FULL_SONG_DIRECT_ARCHIVE_SITES_EXTRA", "") or "").split(",") if x.strip()))
+    if d not in _FS_DIRECT_SITES)
+# قالبِ سرچِ HTML برای سایت‌هایی که «/?s=» ندارند ({q} = کوئریِ urlencode‌شده)؛ پیش‌فرض: https://<dom>/?s={q}
+_FS_DIRECT_SEARCH_TPL = {"aparatmusic.com": "https://aparatmusic.com/search?query={q}"}
+# WP REST: اول /wp-json/wp/v2/posts?search= (JSON تمیز، بدونِ پارسِ HTML)؛ FULL_SONG_WP_REST=0 ⇒ خاموش. سایتِ غیر وردپرسی (aparatmusic) از اول رد می‌شود.
+_FS_WP_REST_ON = (os.environ.get("FULL_SONG_WP_REST", "1") or "1").strip().lower() not in ("0", "false", "off", "no")
+_FS_WP_REST_TIMEOUT = 3.5
+_FS_WP_NOT_WP = frozenset({"aparatmusic.com"})
+_FS_WP_DEAD: dict = {}                    # دامنه ← زمانِ پایانِ «REST در دسترس نیست» (403/404/غیرJSON ⇒ 30 دقیقه)
+_FS_WP_DEAD_LOCK = threading.Lock()
+
+
+def _fs_wp_rest_posts(dom: str, query: str, deadline: float = 0.0):
+    """WP REST: GET https://<dom>/wp-json/wp/v2/posts?search=<q>&per_page=5&_fields=link,title,content (timeout ≈ 3.5s).
+
+    → list[{"link","title","content"}] (می‌تواند خالی باشد)  |  None = REST کار نکرد (خطا/403/404/غیرJSON/تایم‌اوت) ⇒ فراخوان به /?s= برمی‌گردد.
+    403/401/404/410 و پاسخِ 200 غیرJSON ⇒ دامنه 30 دقیقه «غیرWP/بسته» ثبت می‌شود تا کوئری‌های بعدی ثانیه‌ها را نسوزانند."""
+    if not _FS_WP_REST_ON or dom in _FS_WP_NOT_WP:
+        return None
+    with _FS_WP_DEAD_LOCK:
+        if _FS_WP_DEAD.get(dom, 0.0) > time.time():
+            return None
+
+    def _dead(why):
+        with _FS_WP_DEAD_LOCK:
+            _FS_WP_DEAD[dom] = time.time() + 1800
+        logger.info(f"[DIRECT-SITE] {dom}: WP REST در دسترس نیست ({why}) ⇒ /?s= (30 دقیقه REST امتحان نمی‌شود)")
+    tmo = max(1.0, min(_FS_WP_REST_TIMEOUT, (deadline - time.monotonic() - 8) if deadline else _FS_WP_REST_TIMEOUT))
+    url = (f"https://{dom}/wp-json/wp/v2/posts?search={_fam_up.quote(query)}&per_page=5&_fields=link,title,content")
+    t_end = time.monotonic() + tmo + 1.0
+    try:
+        with _fam_host_sem(dom):
+            _fam_host_wait(dom)
+            r = _http_get(url, session=_fam__SESSION, tls=True, timeout=(3, tmo), stream=True, allow_redirects=True,
+                          headers={"Accept": "application/json", "Referer": f"https://{dom}/"})
+        try:
+            if r.status_code != 200:
+                if r.status_code in (401, 403, 404, 410):
+                    _dead(f"HTTP {r.status_code}")
+                else:
+                    logger.info(f"[DIRECT-SITE] {dom}: WP REST HTTP {r.status_code} ⇒ /?s=")
+                return None
+            chunks, total = [], 0
+            for ch in r.iter_content(65536):
+                total += len(ch or b"")
+                if total > 2_000_000 or time.monotonic() > t_end:
+                    break
+                chunks.append(ch)
+            raw = b"".join(chunks)
+        finally:
+            try:
+                r.close()
+            except Exception:
+                pass
+        import json as _json
+        try:
+            data = _json.loads(raw.decode("utf-8", "replace"))
+        except ValueError:
+            _dead("پاسخ JSON نبود")
+            return None
+        if not isinstance(data, list):
+            _dead("پاسخِ خطای وردپرس")             # {"code": "rest_forbidden"/"rest_no_route", ...}
+            return None
+        out = []
+        for it in data:
+            if not isinstance(it, dict):
+                continue
+
+            def _rend(v):
+                return str(v.get("rendered", "") if isinstance(v, dict) else (v or ""))
+            link = str(it.get("link") or "").strip()
+            if link:
+                out.append({"link": link, "title": _rend(it.get("title")), "content": _rend(it.get("content"))})
+        return out
+    except Exception as e:
+        logger.info(f"[DIRECT-SITE] {dom}: WP REST خطا :: {_err_cause(e)} ⇒ /?s=")
+        return None
 
 
 def _direct_fa_sites_fetch(artists, titles, clean_title, tmpd, deadline, ref_dur: float = 0.0, cancel=None,
                            ref_soft: bool = False, weak_sink=None):
     """سرچِ مستقیم روی سرچِ داخلیِ سایت‌های موزیکِ ایرانیِ وردپرسی (مستقل از Yahoo/Bing/DDG ⇒ بدونِ خطای 500).
 
-    هر سایت موازی: GET https://<domain>/?s=<query> (timeout=6s) ← پست‌هایی که «کلِ عبارتِ clean_title»
+    هر سایت موازی: اول WP REST (/wp-json/wp/v2/posts?search=…&_fields=link,title,content، ≈3.5s؛ mp3 از content همان JSON
+    درمی‌آید) ← خطا/403/404/خالی ⇒ GET https://<domain>/?s=<query> (timeout=6s) ← پست‌هایی که «کلِ عبارتِ clean_title»
     (یا عنوانِ فارسی) در عنوان/URL‌شان هست (ریمیکس/گلچین رد، مگر خودِ کاربر خواسته) ← پست‌هایی که نامِ
     خواننده/فیت هم دارند اول ← حداکثر ۲ پستِ برتر ← لینک‌های mp3 (۳۲۰/نامِ آهنگ اول) ← دانلود با Referer=پست.
-    HTTP 200 + غیر HTML + بالای ۵۰۰KB ⇒ مستقیم قبول.
+    HTTP 200 + غیر HTML + بالای ۵۰۰KB ⇒ مستقیم قبول. هر mp3 (از REST یا HTML) از همان گیت‌ها می‌گذرد:
+    _fs_cover_hit / _fs_artist_verdict ⇒ دانلود ⇒ _fs_post_download_gate.
+    گروهِ آرشیوی/ریمیکس (_FS_DIRECT_ARCHIVE_SITES) فقط وقتی کاربر ریمیکس/کاور/لایو خواسته اضافه می‌شود.
 
     → (مسیرِ فایل، اسمِ آهنگ، خواننده، نامِ سایت) | None"""
     if not _FULLSONG_ON:
@@ -62952,6 +63204,10 @@ def _direct_fa_sites_fetch(artists, titles, clean_title, tmpd, deadline, ref_dur
                 found[u] = txt
             else:
                 found.setdefault(u, txt)
+        return _pick_posts(found)
+
+    def _pick_posts(found):
+        """{لینکِ پست: عنوان} ← فقط پست‌های دارای «کلِ عبارت» (ریمیکس رد، مگر خواسته شده)، دارای نامِ خواننده/فیت اول."""
         out = []
         for u, txt in found.items():
             hay = _nz(txt) + _nz(u)
@@ -62967,11 +63223,29 @@ def _direct_fa_sites_fetch(artists, titles, clean_title, tmpd, deadline, ref_dur
         base = f"https://{dom}/"
         d = os.path.join(tmpd, "ds_" + dom.split(".")[0])
         posts = []
+        wp_content = {}                 # لینکِ پست ← content.rendered از WP REST (بدونِ درخواستِ دومِ صفحه)
+        _tpl = _FS_DIRECT_SEARCH_TPL.get(dom, "https://{dom}/?s={q}")
         for q in queries:
             if time.monotonic() > deadline - 8 or _stop():
                 return None
-            st, page = _fam_get(f"https://{dom}/?s={_upx.quote_plus(q)}", timeout=6, referer=base,
-                                deadline=min(deadline, time.monotonic() + 6))
+            rest = _fs_wp_rest_posts(dom, q, deadline)          # None ⇒ خطا/403/404/غیرJSON ⇒ /?s= قبلی
+            if rest:
+                found = {}
+                for it in rest:
+                    u = _fam_abs(base, html.unescape(it.get("link") or "")).split("#", 1)[0]
+                    h = _fam_host(u) if u else ""
+                    if not u or not (h == dom or h.endswith("." + dom)) or not _upx.urlparse(u).path.strip("/") \
+                            or _FS_DIRECT_SKIP_RE.search(u):
+                        continue
+                    t_ = re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", it.get("title") or ""))).strip()
+                    found[u] = t_
+                    wp_content[u] = it.get("content") or ""
+                posts = _pick_posts(found)
+                if posts:
+                    logger.info(f"[DIRECT-SITE] {dom}: WP REST ⇒ {len(posts)} پستِ مرتبط")
+                    break
+            st, page = _fam_get(_tpl.replace("{dom}", dom).replace("{q}", _upx.quote_plus(q)), timeout=6, referer=base,
+                                deadline=min(deadline, time.monotonic() + 6), tls=True)
             if st != 200 or not page:
                 continue
             posts = _posts(page, dom, base)
@@ -62983,10 +63257,15 @@ def _direct_fa_sites_fetch(artists, titles, clean_title, tmpd, deadline, ref_dur
         for purl, _pt in posts[:2]:
             if time.monotonic() > deadline - 8 or _stop():
                 return None
-            st, ph = _fam_get(purl, timeout=6, referer=base, deadline=min(deadline, time.monotonic() + 6))
-            if st != 200 or not ph:
-                continue
-            items = _fam_media_links(ph, purl) or []
+            items = _fam_media_links(wp_content[purl], purl) if wp_content.get(purl) else []
+            items = items or []
+            if items:
+                logger.info(f"[DIRECT-SITE] {dom}: {len(items)} لینکِ صوتی از content در WP REST")
+            else:                       # content خالی/بدونِ mp3 (قالب خودش دکمهٔ دانلود را می‌سازد) ⇒ صفحهٔ پست
+                st, ph = _fam_get(purl, timeout=6, referer=base, deadline=min(deadline, time.monotonic() + 6), tls=True)
+                if st != 200 or not ph:
+                    continue
+                items = _fam_media_links(ph, purl) or []
             own = [m for m in items if isinstance(m, dict) and m.get("own")]
             urls = []
             _verd = {}                  # لینک ← "ok" | "unknown" (خواننده در نامِ فایل تأیید شد یا نه)
@@ -63046,10 +63325,13 @@ def _direct_fa_sites_fetch(artists, titles, clean_title, tmpd, deadline, ref_dur
         logger.info(f"[DIRECT-SITE] {dom}: فایلِ قابل‌قبول نبود")
         return None
 
-    _ex = _TPE(max_workers=len(_FS_DIRECT_SITES))
+    _sites = list(_FS_DIRECT_SITES)
+    if want_variant:                      # ریمیکس/کاور/لایو خواسته شده ⇒ گروهِ آرشیوی/ریمیکس هم (بدونِ تکرارِ سایتِ گروهِ اصلی)
+        _sites += [d for d in _FS_DIRECT_ARCHIVE_SITES if d not in _sites]
+    _ex = _TPE(max_workers=len(_sites))
     _weak = None                          # نتیجهٔ «خواننده تأییدنشده»: فقط اگر هیچ سایتی نسخهٔ تأییدشده نداد
     try:
-        futs = {_ex.submit(_site, dom): dom for dom in _FS_DIRECT_SITES}
+        futs = {_ex.submit(_site, dom): dom for dom in _sites}
         _wait = max(6.0, min(_FS_DIRECT_BUDGET_SEC, deadline - time.monotonic() - 6))
         try:
             for f in _as_completed(futs, timeout=_wait):
