@@ -50525,6 +50525,8 @@ def _ig_cookie_path() -> str:
             return out
         except Exception as e:
             logger.warning(f"[INSTAGRAM] فایل کوکی {name} خوانده نشد :: {type(e).__name__}")
+    logger.warning(f"[INSTAGRAM] فایل کوکیِ معتبر پیدا نشد | پوشه={os.path.dirname(os.path.abspath(__file__))} "
+                   "| نام‌های مجاز: coookie, coookie.json, cookie.txt")
     return ""
 
 
@@ -50558,6 +50560,8 @@ def _ig_ytdlp(url: str, playlist: bool = False, timeout: int = 30, cookie: str =
            "--socket-timeout", "15", "--retries", "1"]
     if not playlist:
         cmd.append("--no-playlist")
+    elif cookie:
+        cmd.append("--ignore-no-formats-error")    # استوریِ عکس‌دار کلِ فهرست را خراب نکند
     if cookie:
         cmd += ["--cookies", cookie]          # با کوکی، گواهیِ TLS حتماً بررسی می‌شود
     else:
@@ -50708,6 +50712,16 @@ def _ig_collect_story(info: dict, url: str) -> tuple:
     return items, caption, ""
 
 
+def _ig_pk_shortcode(pk: str) -> str:
+    """شناسهٔ عددیِ رسانه ← کدِ حرفی (همان چیزی که yt-dlp در فیلدِ id برمی‌گرداند)."""
+    abc = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+    n, out = int(pk), ""
+    while n:
+        n, r = divmod(n, 64)
+        out = abc[r] + out
+    return out
+
+
 def _ig_story_cookie_items(info: dict, cookie: str) -> list:
     """استوری / هایلایت با کوکی (yt-dlp)."""
     user = info.get("username") or ""
@@ -50720,7 +50734,10 @@ def _ig_story_cookie_items(info: dict, cookie: str) -> list:
     j = _ig_ytdlp(target, playlist=True, timeout=45, cookie=cookie) if target else None
     items = []
     for en in ((j or {}).get("entries") or []):
-        if not isinstance(en, dict) or (mid and mid not in str(en.get("id") or "")):
+        if not isinstance(en, dict):
+            continue
+        eid = str(en.get("id") or "")
+        if mid and eid != _ig_pk_shortcode(mid) and eid.split("_")[0] != mid:
             continue
         au = _ig_audio_url(en)
         for it in _ig_ytdlp_items(en):
@@ -50731,6 +50748,26 @@ def _ig_story_cookie_items(info: dict, cookie: str) -> list:
         it["name"] = (f"instagram_{info.get('shortcode') or user or 'story'}_{i + 1}."
                       + ("mp4" if it.get("type") == "video" else "jpg"))
         it["page_url"] = target
+        it["cover"] = False
+    return items
+
+
+def _ig_post_cookie_items(info: dict, url: str, cookie: str) -> list:
+    """پستِ /p/ با کوکی: یک درخواستِ متادیتا؛ عکس‌ها و ویدیوهای کاروسل هم برمی‌گردند (yt-dlp عکس را دانلود نمی‌کند)."""
+    j = _ig_ytdlp(url, playlist=True, timeout=45, cookie=cookie)
+    items = []
+    for en in ((j or {}).get("entries") or ([j] if j else [])):
+        if not isinstance(en, dict):
+            continue
+        au = _ig_audio_url(en)
+        for it in _ig_ytdlp_items(en):
+            it["audio_url"] = au
+            items.append(it)
+    items = items[:_IG_MAX_ITEMS]
+    for i, it in enumerate(items):
+        it["name"] = (f"instagram_{info.get('shortcode') or 'post'}_{i + 1}."
+                      + ("mp4" if it.get("type") == "video" else "jpg"))
+        it["page_url"] = _ig_clean_post_url(url)
         it["cover"] = False
     return items
 
@@ -50753,6 +50790,8 @@ def _ig_cookie_fallback(url: str) -> list:
     cookie = _ig_cookie_path()
     if not cookie:
         return []
+    if info.get("kind") == "post":                 # عکس / کاروسل / ویدیو: همه از متادیتای پست
+        return _ig_post_cookie_items(info, url, cookie)
     outdir = _ig_tmpdir()
     full = _ig_ytdlp_download(url, outdir, timeout=max(30, _IG_DL_BUDGET), cookie=cookie) if outdir else None
     if full:
