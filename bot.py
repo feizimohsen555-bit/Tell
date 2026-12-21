@@ -12928,7 +12928,7 @@ TEXT_SETTING_META = {
     },
     "ig_fail_private": {
         "label": "اینستاگرام — پست خصوصی / نیازمند ورود", "vars": "بدون متغیر — خالی = پیش‌فرض", "empty": "default",
-        "default": "این مورد خصوصیه یا اینستاگرام ورود به حساب می‌خواد؛ بدون لاگین نمی‌شه دانلودش کرد.",
+        "default": "اینستاگرام اجازهٔ دیدن این مورد رو به ربات نداد؛ احتمالاً پیج خصوصیه، محدودیت سنی یا منطقه‌ای داره، یا حذف شده.",
     },
     "ig_fail_rate": {
         "label": "اینستاگرام — محدودیت تعداد درخواست", "vars": "بدون متغیر — خالی = پیش‌فرض", "empty": "default",
@@ -33319,6 +33319,56 @@ def _song_caption_clue(url: str) -> str:
         return ""
 
 
+def _ig_music_info(item: dict) -> dict:
+    """آیتمِ API اینستاگرام ← {title, artist, audio_url}؛ {} اگر اطلاعات صدا نداشت."""
+    item = item if isinstance(item, dict) else {}
+    for key in ("clips_metadata", "music_metadata"):
+        md = item.get(key) or {}
+        mus = (md.get("music_info") or {}).get("music_asset_info") or {}
+        if mus.get("title"):
+            return {"title": str(mus["title"])[:120], "artist": str(mus.get("display_artist") or "")[:120],
+                    "audio_url": mus.get("progressive_download_url") or ""}
+        orig = md.get("original_sound_info") or {}
+        if orig.get("progressive_download_url"):
+            return {"title": "", "artist": "", "audio_url": orig["progressive_download_url"]}
+    return {}
+
+
+def _song_ig_music_answer(url: str) -> str:
+    """وقتی ویدیو صدا ندارد یا شناسایی نشد: آهنگِ ثبت‌شده/فایلِ صدای خودِ ریل از API (با کوکی ربات). '' = نشد."""
+    try:
+        code = (_ig_parse(url) or {}).get("shortcode") or ""
+        cookie = _ig_cookie_path() if code else ""
+        mid = _ig_code_to_pk(code) if cookie else ""
+        if not mid:
+            return ""
+        with open(cookie, "r", encoding="utf-8") as fh:
+            netscape = fh.read()
+        if _ig_ck_session(netscape)[0] in _ig_ck_dead():
+            return ""
+        r = _ig_api_get(f"https://www.instagram.com/api/v1/media/{mid}/info/", netscape)
+        if r.status_code != 200:
+            logger.info(f"[SONG-AUDIO] موسیقی ریل: API ← HTTP {r.status_code}")
+            return ""
+        info = _ig_music_info((r.json().get("items") or [{}])[0])
+        logger.info(f"[SONG-AUDIO] موسیقی ریل: title={info.get('title')!r} audio={bool(info.get('audio_url'))}")
+        if info.get("title"):
+            _SONG_AUDIO_CACHE[url] = (info["title"], info["artist"])
+            return _song_head(info["title"], info["artist"]) + "\n(آهنگی که روی خود ریل ثبت شده)"
+        if info.get("audio_url") and _song_audio_backend_ok():
+            import tempfile as _tf
+            with _tf.TemporaryDirectory(prefix="igmusic_") as d:
+                path = os.path.join(d, "a.m4a")
+                size = _ig_download_to_file(info["audio_url"], path, _SONG_AUDIO_MAX_BYTES, time.monotonic() + 30)
+                found = _song_identify_audio_file(path) if size else None
+            if found:
+                _SONG_AUDIO_CACHE[url] = found
+                return _song_audio_reply("ok", found)
+    except Exception as e:
+        logger.warning(f"[SONG-AUDIO] موسیقی ریل ناموفق: {type(e).__name__}")
+    return ""
+
+
 def _song_from_link(url: str) -> str:
     """جوابِ «آهنگ این لینک از کیه؟»؛ همیشه یک متن برمی‌گرداند (هیچ‌وقت حدس نمی‌زند).
 
@@ -33332,6 +33382,10 @@ def _song_from_link(url: str) -> str:
     logger.info(f"[SONG-AUDIO] لینک → {_st}" + (f" {_dt}" if _dt else ""))
     if _st == "ok" and _dt:
         return _song_audio_reply(_st, _dt)
+    if "instagram.com" in url:
+        music = _song_ig_music_answer(url)
+        if music:
+            return music
     _tm = time.monotonic()
     meta = _song_link_meta_answer(url)
     logger.info(f"[SONG] متادیتای صفحه: {'پیدا شد' if meta else 'چیزی ثبت نشده'} ({time.monotonic() - _tm:.1f}s)")
@@ -50877,7 +50931,11 @@ def _ig_story_api_items(mid: str, netscape: str) -> list:
     try:
         r = _ig_api_get(f"https://www.instagram.com/api/v1/media/{mid}/info/", netscape)
         if r.status_code != 200:
-            logger.warning(f"[INSTAGRAM] استوری/API ← HTTP {r.status_code}")
+            try:
+                why_ = str(r.json().get("message") or "")[:120]
+            except Exception:
+                why_ = ""
+            logger.warning(f"[INSTAGRAM] استوری/API ← HTTP {r.status_code} | message={why_!r}")
             return []
         try:
             m = (r.json().get("items") or [{}])[0]
@@ -54641,6 +54699,216 @@ try:
     bot.message_handlers.insert(_last_guard_idx + 1, _h_price_first)
 except Exception as _e_ord:
     logger.warning(f"[PERF] جابه‌جایی هندلر قیمت به‌بعد از محافظ‌ها ناموفق: {_e_ord}")
+
+
+# ============================================================
+# 🔮 فال حافظ: کسی «فال» یا «فال حافظ» بفرستد (گروه یا پیوی)، ربات روی پیامش ریپلای می‌کند و
+# عکسِ یک غزلِ تصادفی را با معنی و شمارهٔ صفحه می‌فرستد.
+# متن و معنی از API گنجور (api.ganjoor.net) خوانده می‌شود؛ رندر عکس با ابزارهای متن فارسیِ روزنامه (_nsvc_*).
+# «صفحه» = صفحهٔ دیوانِ خودِ ربات (هر غزل یک صفحه)، یعنی همان شمارهٔ غزل.
+# ============================================================
+_FAL_CAPTION = "بفرما عزیزم خدمت شما"
+_FAL_WORDS = {"فال", "فال حافظ", "/fal"}
+_FAL_COUNT = 495                      # تعداد غزل‌های حافظ در گنجور
+_FAL_FIRST_ID = 2130                  # شناسهٔ غزل 1 در گنجور؛ بقیه پشت‌سرهم
+_FAL_API = "https://api.ganjoor.net/api/ganjoor/poem/{}"
+_FAL_AI_PREFIX = "هوش مصنوعی:"
+_FAL_W, _FAL_MAX_H = 1440, 2560       # تلگرام عکس بزرگ‌تر از 2560 پیکسل را کوچک می‌کند
+_FAL_CACHE: dict = {}                 # شمارهٔ غزل -> داده (حداکثر 495 مورد)
+_FAL_RNG = random.SystemRandom()
+
+
+def _fal_is_trigger(text: str) -> bool:
+    t = (text or "").replace("\u200c", " ").replace("ـ", "")
+    t = " ".join(t.split()).strip(" .!؟?،").lower()
+    t = re.sub(r"^(/fal)@\w+$", r"\1", t)
+    return t in _FAL_WORDS
+
+
+def _fal_clean_meaning(s):
+    """(متن، آیا نوشتهٔ هوش مصنوعی است)"""
+    s = " ".join(str(s or "").split())
+    is_ai = s.startswith(_FAL_AI_PREFIX)
+    if is_ai:
+        s = s[len(_FAL_AI_PREFIX):].strip()
+    return s, is_ai
+
+
+def _fal_parse(data: dict, num: int) -> dict:
+    url = str(data.get("fullUrl") or "").rstrip("/")
+    if url != f"/hafez/ghazal/sh{num}":
+        raise ValueError(f"unexpected poem {url!r} for ghazal {num}")
+    verses = sorted(data.get("verses") or [], key=lambda v: v.get("vOrder") or 0)
+    lines = [str(v.get("text") or "").strip() for v in verses]
+    lines = [x for x in lines if x]
+    if len(lines) < 2:
+        raise ValueError(f"empty poem for ghazal {num}")
+    meaning, is_ai = _fal_clean_meaning(data.get("poemSummary"))
+    if not meaning:                       # خلاصه نداشت → معنیِ چند بیتِ اول
+        parts = [_fal_clean_meaning(v.get("coupletSummary")) for v in verses]
+        parts = [p for p in parts if p[0]][:4]
+        meaning = " ".join(p[0] for p in parts)
+        is_ai = any(p[1] for p in parts)
+    return {"num": num, "lines": lines, "meaning": meaning,
+            "source": "معنی: گنجور (نوشتهٔ هوش مصنوعی)" if is_ai else "معنی: گنجور"}
+
+
+def _fal_fetch(num: int) -> dict:
+    if num in _FAL_CACHE:
+        return _FAL_CACHE[num]
+    r = requests.get(_FAL_API.format(_FAL_FIRST_ID + num - 1), timeout=(6, 15),
+                     headers={"Accept": "application/json"})
+    r.raise_for_status()
+    poem = _fal_parse(r.json(), num)
+    if not poem["meaning"]:
+        ans = ask_ai_raw([
+            {"role": "system", "content": "تو فال‌گیر حافظ هستی. فقط فارسیِ ساده و بدون قالب‌بندی بنویس."},
+            {"role": "user", "content": "معنی و تعبیر این غزل را در 3 تا 4 جمله بنویس:\n" + "\n".join(poem["lines"])},
+        ])
+        if not ans:
+            raise ValueError(f"no meaning for ghazal {num}")
+        poem["meaning"] = " ".join(re.sub(r"<[^>]*>|[*#`_]", "", ans).split())
+        poem["source"] = "تعبیر: هوش مصنوعی"
+    _FAL_CACHE[num] = poem
+    return poem
+
+
+def _fal_random_poem() -> dict:
+    last = None
+    for num in _FAL_RNG.sample(range(1, _FAL_COUNT + 1), 3):
+        try:
+            return _fal_fetch(num)
+        except Exception as e:
+            last = e
+            logger.warning(f"[FAL] دریافت غزل {num} ناموفق: {_err_cause(e)}")
+    raise RuntimeError(f"fal fetch failed: {_err_cause(last)}")
+
+
+def _fal_render(poem: dict) -> bytes:
+    from PIL import Image, ImageDraw
+    paper, ink = (246, 237, 214), (43, 31, 24)
+    gold, red = (168, 128, 52), (128, 34, 30)
+    w, cx = _FAL_W, _FAL_W // 2
+    text_w = w - 240
+    probe = ImageDraw.Draw(Image.new("RGB", (8, 8)))
+
+    # اگر غزل خیلی بلند بود، اندازه‌ها کمی کوچک می‌شوند تا ارتفاع از سقف تلگرام رد نشود
+    for k in (1.0, 0.9, 0.8, 0.7, 0.62):
+        verse_f = _nsvc_font("bold", int(48 * k))
+        mean_f = _nsvc_font("body", int(42 * k))
+        verse_lh, gap, mean_lh = int(80 * k), int(34 * k), int(72 * k)
+        verses = []
+        for ln in poem["lines"]:
+            verses.append(_nsvc_wrap(probe, ln, verse_f, text_w))
+        verse_h = sum(len(v) * verse_lh for v in verses) + gap * ((len(verses) + 1) // 2)
+        mean_lines = _nsvc_clip(probe, poem["meaning"], mean_f, text_w - 80, 14)
+        box_h = 150 + len(mean_lines) * mean_lh + 30
+        h = 330 + verse_h + 30 + box_h + 370
+        if h <= _FAL_MAX_H:
+            break
+
+    img = Image.new("RGB", (w, h), paper)
+    d = ImageDraw.Draw(img)
+    d.rectangle([30, 30, w - 31, h - 31], outline=gold, width=8)
+    d.rectangle([52, 52, w - 53, h - 53], outline=gold, width=2)
+    for x in (52, w - 53):
+        for y in (52, h - 53):
+            d.polygon([(x, y - 20), (x + 20, y), (x, y + 20), (x - 20, y)], fill=red, outline=gold)
+
+    def divider(y):
+        d.line([(cx - 420, y), (cx - 30, y)], fill=gold, width=3)
+        d.line([(cx + 30, y), (cx + 420, y)], fill=gold, width=3)
+        d.polygon([(cx, y - 14), (cx + 14, y), (cx, y + 14), (cx - 14, y)], fill=red)
+
+    _nsvc_text(d, cx, 80, "فال حافظ", _nsvc_font("title", 92), red, "c")
+    _nsvc_text(d, cx, 215, f"غزل شمارهٔ {_nsvc_fa(poem['num'])}", _nsvc_font("body", 40), gold, "c")
+    divider(295)
+
+    y = 330
+    for i, wrapped in enumerate(verses):
+        for ln in wrapped:
+            _nsvc_text(d, cx, y, ln, verse_f, ink, "c")
+            y += verse_lh
+        if i % 2 == 1 or i == len(verses) - 1:
+            y += gap
+
+    y += 30
+    d.rounded_rectangle([90, y, w - 90, y + box_h], radius=28, fill=(238, 224, 192), outline=gold, width=3)
+    _nsvc_text(d, cx, y + 28, "معنی و تعبیر فال", _nsvc_font("title", 56), red, "c")
+    ty = y + 140
+    for ln in mean_lines:
+        _nsvc_text(d, w - 150, ty, ln, mean_f, ink, "r")
+        ty += mean_lh
+
+    y += box_h + 30
+    _nsvc_text(d, cx, y, f"صفحهٔ {_nsvc_fa(poem['num'])}", _nsvc_font("bold", 44), red, "c")
+    _nsvc_text(d, cx, y + 78, poem["source"], _nsvc_font("body", 28), gold, "c")
+
+    # امضای ربات: «نخود» روی نشانِ زرشکی با قاب طلایی
+    by = y + 138
+    d.rounded_rectangle([cx - 170, by, cx + 170, by + 122], radius=61, fill=red, outline=gold, width=6)
+    d.rounded_rectangle([cx - 158, by + 12, cx + 158, by + 110], radius=49, outline=(222, 188, 112), width=2)
+    name_f = _nsvc_font("title", 62)
+    box = probe.textbbox((0, 0), *_nsvc_prep("نخود", name_f)[:1], font=_nsvc_prep("نخود", name_f)[1],
+                         **_nsvc_prep("نخود", name_f)[3])
+    _nsvc_text(d, cx, by + 61 - (box[1] + box[3]) / 2, "نخود", name_f, (255, 232, 170), "c")
+    for side in (-1, 1):
+        x = cx + side * 215
+        d.line([(x, by + 61), (x + side * 200, by + 61)], fill=gold, width=3)
+        d.polygon([(x, by + 47), (x + 14, by + 61), (x, by + 75), (x - 14, by + 61)], fill=red, outline=gold)
+
+    out = io.BytesIO()
+    img.save(out, "JPEG", quality=95, subsampling=0)
+    return out.getvalue()
+
+
+def _fal_filter(m) -> bool:
+    try:
+        if m.from_user is None or getattr(m.from_user, "is_bot", False) and getattr(m, "sender_chat", None) is None:
+            return False
+        if not _fal_is_trigger(m.text):
+            return False
+        return not (m.chat.type == "private" and _pv_admin_busy(m.from_user))
+    except Exception:
+        return False
+
+
+def handle_fal(msg):
+    try:
+        uid = msg.from_user.id
+        if uid != ADMIN_ID and (_bm_is_muted(uid) or _maint_on()):
+            return
+        if msg.chat.type == "private":
+            if is_spam(msg.chat.id) or _pv_fj_blocked(msg.from_user):
+                return
+        else:
+            if _bg_is_banned(msg.chat.id) or _gr_msg_locked(msg) or fj_group_blocked(msg.chat) or is_spam(msg.chat.id):
+                return
+    except Exception as e:
+        logger.warning(f"[FAL] بررسی محدودیت‌ها ناموفق: {_err_cause(e)}")
+    try:
+        _enf_call(bot.send_chat_action, msg.chat.id, "upload_photo")
+        photo = io.BytesIO(_fal_render(_fal_random_poem()))
+        photo.name = "fal.jpg"
+        bot.send_photo(msg.chat.id, photo, caption=_FAL_CAPTION,
+                       reply_to_message_id=msg.message_id, allow_sending_without_reply=True)
+    except Exception as e:
+        logger.error(f"[FAL] ارسال فال ناموفق: {_err_cause(e)}", exc_info=True)
+        _enf_call(bot.reply_to, msg, "الان نتونستم فالت رو بگیرم عزیزم؛ چند لحظه دیگه دوباره بنویس «فال» 🙏")
+
+
+bot.message_handler(func=_fal_filter, content_types=["text"],
+                    chat_types=["private", "group", "supergroup"])(handle_fal)
+# مثل هندلر قیمت: درست بعد از هندلرهای محافظ و جلوتر از بقیه (تا هوش مصنوعی «فال» را نگیرد)
+try:
+    _fal_h = bot.message_handlers.pop()
+    _fal_at = 0
+    for _fal_i, _fal_other in enumerate(bot.message_handlers):
+        if _fal_other.get("function") in (_bm_ignore_msg, _bg_msg_handler, _maint_msg_handler):
+            _fal_at = _fal_i + 1
+    bot.message_handlers.insert(_fal_at, _fal_h)
+except Exception as _e_fal:
+    logger.warning(f"[FAL] جابه‌جایی هندلر ناموفق: {_e_fal}")
 
 
 @bot.message_handler(
