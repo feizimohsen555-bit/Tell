@@ -5503,6 +5503,7 @@ _FAM__SKIP_HOSTS = (
     "blogspot.com", "wordpress.com", "news", "soroush", "farsnews", "varzesh3", "isna",
     # فروشگاهِ اپ / استریم: فایلِ MP3 ندارند (cafebazaar، soft98، myket، yasdl، tidal، gaana)
     "cafebazaar.ir", "soft98.ir", "myket.ir", "yasdl.com", "tidal.com", "gaana.com",
+    "jiosaavn.com", "wynk.in", "hungama.com", "anghami.com",
 )
 
 
@@ -32765,32 +32766,33 @@ def _song_is_instagram_url(url: str) -> bool:
         return False
 
 
-def _song_ig_cookie_path() -> str:
-    """فایل کوکیِ موجود و غیرخالی برای hear_song/Instagram؛ محتوای فایل هرگز خوانده یا لاگ نمی‌شود."""
-    candidates = (
-        ("COOKIES_PATH", os.environ.get("COOKIES_PATH", "").strip()),
-        ("YTDLP_COOKIES", os.environ.get("YTDLP_COOKIES", "").strip()),
-        ("INSTAGRAM_COOKIES", os.environ.get("INSTAGRAM_COOKIES", "").strip()),
-    )
-    for name, path in candidates:
-        if not path:
-            continue
-        try:
-            valid = os.path.isfile(path) and os.path.getsize(path) > 0
-        except OSError:
-            valid = False
-        if valid:
-            logger.info(f"[SONG-AUDIO] yt-dlp Instagram cookie: {name} موجود/غیرخالی است؛ مسیر={path}")
-            return path
-        if name == "COOKIES_PATH":
-            logger.info(f"[SONG-AUDIO] yt-dlp Instagram cookie: COOKIES_PATH موجود نیست یا خالی است؛ مسیر={path}")
-    logger.info("[SONG-AUDIO] yt-dlp Instagram cookie: فایلِ معتبر/غیرخالی پیدا نشد؛ بدون کوکی")
-    return ""
-
-
 def _song_stderr_short(stderr, limit: int = 320) -> str:
     text = re.sub(r"\s+", " ", str(stderr or "")).strip()
     return text[-limit:] if text else "بدون stderr"
+
+
+def _parse_ytdlp_json(stdout, rc=None, stderr="", context="[YT-DLP]"):
+    """اولین dict معتبرِ JSON را از خطوط stdout (از آخر به اول) برمی‌گرداند؛ خطوط لاگ نادیده گرفته می‌شوند."""
+    if isinstance(stdout, bytes):
+        text = stdout.decode("utf-8", "replace")
+    else:
+        text = str(stdout or "")
+    for line in reversed(text.splitlines()):
+        candidate = line.strip()
+        if not candidate.startswith("{"):
+            continue
+        try:
+            data = _json_loads(candidate)
+        except (TypeError, ValueError):
+            continue
+        if isinstance(data, dict):
+            return data
+    if isinstance(stderr, bytes):
+        stderr = stderr.decode("utf-8", "replace")
+    err = re.sub(r"\s+", " ", str(stderr or "")).strip()
+    logger.warning(f"{context} JSON معتبر پیدا نشد | rc={rc} | stdout={text[:200]!r} | "
+                   f"stderr={err[-320:] if err else 'بدون stderr'}")
+    return None
 
 
 def _song_audio_formats(info: dict) -> list:
@@ -32822,24 +32824,21 @@ def _song_ig_ytdlp_probe(base: list, url: str, cookie_path: str):
         p = subprocess.run(cmd, capture_output=True, text=True, timeout=45)
     except Exception as e:
         logger.info(f"[SONG-AUDIO] yt-dlp Instagram preflight خطا: {_err_cause(e)}")
-        return None, None
-    if p.returncode != 0 or not (p.stdout or "").strip():
+        return None, None, False
+    info = _parse_ytdlp_json(p.stdout, rc=p.returncode, stderr=p.stderr,
+                             context="[SONG-AUDIO] yt-dlp Instagram preflight")
+    if info is None:
+        return None, p, True
+    if p.returncode != 0:
         logger.info(f"[SONG-AUDIO] yt-dlp Instagram preflight rc={p.returncode}: "
-                    f"{_song_stderr_short(p.stderr)} | فرمت‌ها: فرمتی گزارش نشده")
-        return None, p
-    try:
-        info = _json_loads(p.stdout)
-        if not isinstance(info, dict):
-            raise ValueError("metadata is not an object")
-    except Exception as e:
-        logger.info(f"[SONG-AUDIO] yt-dlp Instagram preflight JSON نامعتبر: {_err_cause(e)} | "
-                    f"stderr: {_song_stderr_short(p.stderr)}")
-        return None, p
-    return info, p
+                    f"{_song_stderr_short(p.stderr)}")
+        return None, p, False
+    return info, p, False
 
 
-def _song_ytdlp_fetch(url: str, outdir: str):
+def _song_ytdlp_fetch(url: str, outdir: str, cookie_path: str = ""):
     """صدای لینک با yt-dlp؛ برای Instagram پیش‌خوانِ متادیتا + فقط فرمتِ دارای acodec.
+    cookie_path (فقط Instagram، مرحلهٔ ۲): یک اجرای واحدِ دانلود با کوکی، بدونِ پیش‌خوان.
     خروجی: مسیر فایل، _SONG_NO_AUDIO برای «صدا ندارد»، یا None برای خطای دانلود."""
     import glob as _glob
     import importlib.util as _iu
@@ -32853,13 +32852,19 @@ def _song_ytdlp_fetch(url: str, outdir: str):
         return None
 
     is_ig = _song_is_instagram_url(url)
-    cookie_path = _song_ig_cookie_path() if is_ig else ""
+    cookie_path = cookie_path if is_ig else ""
     info = None
-    if is_ig:
-        info, _probe = _song_ig_ytdlp_probe(base, url, cookie_path)
+    if is_ig and not cookie_path:
+        info, _probe, _probe_parse_error = _song_ig_ytdlp_probe(base, url, "")
         if info is None:
-            return None                       # خطای preflight با stderr لاگ شد؛ دانلودِ کورکورانه نرو
-        if not _song_audio_formats(info):
+            _probe_err = str(_probe.stderr or "") if _probe else ""
+            _auth_error = re.search(r"login[_ -]?required|\bprivate\b|\blog[ -]?in\b|\bsign[ -]?in\b|--cookies",
+                                    _probe_err, re.I)
+            if not _probe_parse_error or _auth_error:
+                return None
+            logger.info("[SONG-AUDIO] yt-dlp Instagram preflight JSON خوانده نشد؛ "
+                        f"دانلود سخت‌گیر با fmt={_SONG_IG_YTDLP_FMT!r} ادامه می‌یابد")
+        elif isinstance(info.get("formats"), list) and not _song_audio_formats(info):
             logger.info("[SONG-AUDIO] yt-dlp Instagram noaudio در preflight؛ دانلود انجام نشد | "
                         f"stderr: {_song_stderr_short(_probe.stderr if _probe else '')} | "
                         f"فرمت‌ها: {_song_formats_brief((info or {}).get('formats'))}")
@@ -32878,7 +32883,8 @@ def _song_ytdlp_fetch(url: str, outdir: str):
     cmd += ["--", url]
     _t0 = time.monotonic()
     try:
-        p = subprocess.run(cmd, capture_output=True, text=True, timeout=80)
+        with (_IG_CK_RUN_LOCK if cookie_path else _nullctx()):
+            p = subprocess.run(cmd, capture_output=True, text=True, timeout=80)
     except Exception as e:
         if is_ig:
             logger.info(f"[SONG-AUDIO] yt-dlp Instagram دانلود خطا: {_err_cause(e)} | "
@@ -32889,12 +32895,15 @@ def _song_ytdlp_fetch(url: str, outdir: str):
     files = sorted([f for f in _glob.glob(os.path.join(outdir, "a.*")) if not f.endswith(".json")],
                    key=os.path.getsize, reverse=True)
     if not files:
-        err = _song_stderr_short(p.stderr)
+        if cookie_path:
+            logger.warning(f"[SONG-AUDIO] yt-dlp با کوکی ناموفق: {_ig_error_lines(p.stderr)}")
+        err = _song_stderr_short(_ig_redact(p.stderr) if cookie_path else p.stderr)
         logger.info(f"[SONG-AUDIO] دانلود نشد ({time.monotonic() - _t0:.1f}s) rc={p.returncode}: {err}")
         if is_ig:
             logger.info(f"[SONG-AUDIO] yt-dlp Instagram stderr خلاصه: {err} | "
                         f"فرمت‌ها: {_song_formats_brief((info or {}).get('formats'))}")
-            if not _song_audio_formats(info):
+            if (info is not None and isinstance(info.get("formats"), list)
+                    and not _song_audio_formats(info)):
                 return _SONG_NO_AUDIO
             return None
         if re.search(r"requested format is not available|no video formats|format.*not available", err, re.I):
@@ -32905,7 +32914,7 @@ def _song_ytdlp_fetch(url: str, outdir: str):
     with_audio = [f for f in files if _song_has_audio(f)]
     if not with_audio:
         _best = max(files, key=os.path.getsize)
-        _err = _song_stderr_short(p.stderr, 200)
+        _err = _song_stderr_short(_ig_redact(p.stderr) if cookie_path else p.stderr, 200)
         _fmt_log = (_song_formats_brief((info or {}).get("formats")) if is_ig
                     else _song_fmt_summary_info(outdir))
         logger.info(f"[SONG-AUDIO] yt-dlp {time.monotonic() - _t0:.1f}s ← {os.path.basename(_best)} "
@@ -32931,6 +32940,22 @@ def _song_download_audio(url: str, outdir: str):
         _h0 = ""
     if not (_h0 in ("instagram.com", "instagr.am") or _h0.endswith(".instagram.com")):
         return _song_ytdlp_fetch(url, outdir)
+    first = _song_download_ig_public(url, outdir)                 # مرحلهٔ ۱: بدون کوکی
+    if first and first is not _SONG_NO_AUDIO and _song_has_audio(first):
+        return first
+    cookie = _ig_cookie_path()                                    # مرحلهٔ ۲: فقط بعد از شکست / noaudio
+    if not cookie:
+        return first
+    ckdir = os.path.join(outdir, "ck")
+    os.makedirs(ckdir, exist_ok=True)
+    second = _song_ytdlp_fetch(url, ckdir, cookie)
+    if second and second is not _SONG_NO_AUDIO:
+        return second
+    return first if first is not None else second
+
+
+def _song_download_ig_public(url: str, outdir: str):
+    """اینستاگرام بدون کوکی: استخراج‌گرِ دانلودر و yt-dlp هم‌زمان."""
     import concurrent.futures as _cf
     igdir = os.path.join(outdir, "ig")
     os.makedirs(igdir, exist_ok=True)
@@ -32992,7 +33017,9 @@ def _song_audio_from_url(url: str):
             return "dlfail", None
         try:                                        # آهنگی که خودِ سازندهٔ ویدیو ثبت کرده (در info.json یوتیوب‌دی‌ال، اگر استخراج‌گر داشته باشد)
             import json as _js
-            _ij = os.path.join(tmpd, "a.info.json")
+            _ij = os.path.join(os.path.dirname(f), "a.info.json")
+            if not os.path.isfile(_ij):
+                _ij = os.path.join(tmpd, "a.info.json")
             if os.path.isfile(_ij):
                 with open(_ij, "r", encoding="utf-8", errors="replace") as _fh:
                     _inf = _js.load(_fh)
@@ -34333,7 +34360,7 @@ def _mlink_resolve(title: str, artist: str, q: str, want):
 
 
 def _mlink_format(links: dict, meta: dict, want, sq: str) -> str:
-    esc = lambda s: html.escape(s or "", quote=False)
+    esc = lambda s: html.escape(html.unescape(s or ""), quote=False)    # ورودیِ از قبل escape‌شده دوباره escape نشود
     names = {k: (e, n) for k, e, n, _ in _MLINK_PLATS}
     head = f"🎧 «{esc(meta.get('title') or sq)}»"
     arts = ", ".join(a for a in (meta.get("artists") or []) if a)
@@ -50400,23 +50427,120 @@ def _ig_caption(sm: dict) -> str:
     return ""
 
 
-def _ig_cookie_path() -> str:
-    """COOKIES_PATH/INSTAGRAM_COOKIES/YTDLP_COOKIES موجود و غیرخالی؛ محتوای کوکی خوانده یا لاگ نمی‌شود."""
-    for name, path in (
-            ("COOKIES_PATH", os.environ.get("COOKIES_PATH", "").strip()),
-            ("INSTAGRAM_COOKIES", os.environ.get("INSTAGRAM_COOKIES", "").strip()),
-            ("YTDLP_COOKIES", os.environ.get("YTDLP_COOKIES", "").strip())):
-        if not path:
-            continue
+from contextlib import nullcontext as _nullctx
+
+_IG_CK_LOCK = threading.Lock()          # ساختِ فایلِ Netscape
+_IG_CK_RUN_LOCK = threading.Lock()      # yt-dlp فایلِ کوکی را در پایان بازنویسی می‌کند ⇒ اجرای هم‌زمان نه
+_IG_CK_STATE = {"sig": "", "count": 0, "values": ()}
+_IG_CK_HEADER = "# Netscape HTTP Cookie File"
+
+
+def _ig_cookie_tmp() -> str:
+    import tempfile
+    return os.path.join("/tmp" if os.path.isdir("/tmp") else tempfile.gettempdir(), "ig_coookie_netscape.txt")
+
+
+def _ig_cookie_sources():
+    """(نام، مسیر، متن) به ترتیبِ اولویت: coookie ← coookie.json ← cookie.txt (کنار bot.py) ← envها."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    for name in ("coookie", "coookie.json", "cookie.txt"):
+        yield name, os.path.join(here, name), None
+    b64 = os.environ.get("IG_COOKIES_B64", "").strip()
+    if b64:
         try:
-            if os.path.isfile(path) and os.path.getsize(path) > 0:
-                logger.info(f"[INSTAGRAM] cookie {name}: موجود/غیرخالی | مسیر={path}")
-                return path
-            if name == "COOKIES_PATH":
-                logger.info(f"[INSTAGRAM] cookie COOKIES_PATH: فایل موجود نیست یا خالی است | مسیر={path}")
-        except OSError:
-            pass
+            yield "IG_COOKIES_B64", None, _b64.b64decode(b64).decode("utf-8-sig", "replace")
+        except Exception:
+            logger.warning("[INSTAGRAM] IG_COOKIES_B64 قابل‌خواندن نیست")
+    for env in ("IG_COOKIES_PATH", "COOKIES_PATH", "INSTAGRAM_COOKIES", "YTDLP_COOKIES"):
+        path = os.environ.get(env, "").strip()
+        if path:
+            yield env, path, None
+
+
+def _ig_cookie_netscape(text: str) -> tuple:
+    """آرایهٔ JSON مرورگر یا متنِ Netscape ← (متنِ Netscape، مقدارها برای پنهان‌سازی در لاگ)؛ نامعتبر ⇒ ('', ())."""
+    t = (text or "").lstrip("\ufeff").strip()
+    rows, values = [], []
+    if t.startswith("["):
+        try:
+            data = json.loads(t)
+        except ValueError:
+            return "", ()
+        future = int(time.time()) + 86400 * 365
+        for c in data if isinstance(data, list) else []:
+            if not isinstance(c, dict):
+                continue
+            domain, name = str(c.get("domain") or ""), str(c.get("name") or "")
+            value, path = str(c.get("value") or ""), str(c.get("path") or "/")
+            if not domain or not name or any(ch in f for f in (domain, name, value, path) for ch in "\t\r\n"):
+                continue
+            exp = c.get("expirationDate") or c.get("expires")
+            if isinstance(exp, bool) or not isinstance(exp, (int, float)) or not exp > 0:
+                exp = future                      # کوکیِ بدونِ تاریخ منقضی/session حساب نشود
+            rows.append("\t".join((domain, "TRUE" if domain.startswith(".") else "FALSE", path,
+                                   "TRUE" if c.get("secure") else "FALSE", str(int(exp)), name, value)))
+            values.append(value)
+        out = "\n".join([_IG_CK_HEADER] + rows) + "\n"
+    else:
+        rows = [ln for ln in t.splitlines()
+                if (not ln.startswith("#") or ln.startswith("#HttpOnly_")) and len(ln.split("\t")) == 7]
+        values = [ln.split("\t")[6] for ln in rows]
+        out = t + "\n"
+        if not t.startswith((_IG_CK_HEADER, "# HTTP Cookie File")):
+            out = _IG_CK_HEADER + "\n" + out
+    if not rows:
+        return "", ()
+    return out, tuple(v for v in values if len(v) >= 4)
+
+
+def _ig_cookie_path() -> str:
+    """مسیرِ فایلِ Netscape برای «مرحلهٔ ۲»؛ نبود/خالی/خراب ⇒ ''. فقط بعد از شکستِ مرحلهٔ بدون کوکی صدا زده شود.
+    مقدارِ کوکی‌ها هیچ‌وقت لاگ نمی‌شود. فایلِ موقت فقط وقتی منبع عوض شود (hash) بازنویسی می‌شود."""
+    import tempfile
+    for name, path, text in _ig_cookie_sources():
+        try:
+            if text is None:
+                if not os.path.isfile(path):
+                    continue
+                with open(path, "r", encoding="utf-8-sig", errors="replace") as fh:
+                    text = fh.read()
+            if not text.strip():
+                continue
+            sig = hashlib.sha256(f"{name}\0{text}".encode("utf-8", "replace")).hexdigest()
+            out = _ig_cookie_tmp()
+            with _IG_CK_LOCK:
+                if sig != _IG_CK_STATE["sig"] or not os.path.isfile(out) or not os.path.getsize(out):
+                    netscape, values = _ig_cookie_netscape(text)
+                    if not netscape:
+                        logger.warning(f"[INSTAGRAM] فایل کوکی {name} فرمتِ معتبر ندارد")
+                        continue
+                    fd, tmp = tempfile.mkstemp(prefix=".igck_", dir=os.path.dirname(out))     # پرمیشن 0600
+                    with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+                        fh.write(netscape)
+                    os.replace(tmp, out)
+                    count = sum(1 for ln in netscape.splitlines() if len(ln.split("\t")) == 7)
+                    _IG_CK_STATE.update(sig=sig, count=count, values=values)
+                count = _IG_CK_STATE["count"]
+            logger.info(f"[INSTAGRAM] fallback با کوکی: {name} ({count} کوکی)")
+            return out
+        except Exception as e:
+            logger.warning(f"[INSTAGRAM] فایل کوکی {name} خوانده نشد :: {type(e).__name__}")
     return ""
+
+
+def _ig_redact(raw) -> str:
+    """stderr/متنِ yt-dlp ← بدونِ مقدارِ هیچ کوکی."""
+    text = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else str(raw or "")
+    for v in sorted(_IG_CK_STATE["values"], key=len, reverse=True):
+        text = text.replace(v, "***")
+    return re.sub(r"(?i)\b(sessionid|csrftoken)\b(\s*[=:\t]\s*|\\t)[^\s;'\"]+", r"\1=***", text)
+
+
+def _ig_error_lines(raw) -> str:
+    """خط‌های «ERROR:» واقعیِ yt-dlp (پنهان‌سازی‌شده)."""
+    text = _ig_redact(raw)
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip().startswith("ERROR:")]
+    return " | ".join(lines[-3:])[-600:] if lines else _ig_stderr_brief(text)
 
 
 def _ig_stderr_brief(raw, limit: int = 320) -> str:
@@ -50426,36 +50550,37 @@ def _ig_stderr_brief(raw, limit: int = 320) -> str:
     return text[-limit:] if text else "بدون stderr"
 
 
-def _ig_ytdlp(url: str, playlist: bool = False, timeout: int = 30) -> dict | None:
+def _ig_ytdlp(url: str, playlist: bool = False, timeout: int = 30, cookie: str = "") -> dict | None:
     """متادیتای رسانه با yt-dlp؛ زمان، نتیجه، reason و stderr کوتاه لاگ می‌شود."""
     t0 = time.monotonic()
     url = _ig_clean_post_url(url)
-    cmd = [sys.executable, "-m", "yt_dlp", "-J", "--no-warnings", "--no-progress",
-           "--socket-timeout", "15", "--retries", "1", "--no-check-certificate"]
+    cmd = [sys.executable, "-m", "yt_dlp", "-J", "--quiet", "--no-warnings", "--no-progress",
+           "--socket-timeout", "15", "--retries", "1"]
     if not playlist:
         cmd.append("--no-playlist")
-    cookie = _ig_cookie_path()
     if cookie:
-        cmd += ["--cookies", cookie]
+        cmd += ["--cookies", cookie]          # با کوکی، گواهیِ TLS حتماً بررسی می‌شود
+    else:
+        cmd.append("--no-check-certificate")
     cmd.append(url)
 
     try:
         if not _ig_mem_ok(120):
             logger.warning("[INSTAGRAM] yt-dlp اجرا نشد | reason=low_memory")
             return None
-        with _IG_HEAVY_SEM:
+        with _IG_HEAVY_SEM, (_IG_CK_RUN_LOCK if cookie else _nullctx()):
             p = subprocess.run(cmd, capture_output=True, timeout=timeout)
-        out = (p.stdout or b"").decode("utf-8", "ignore").strip()
-        if not out:
+        data = _parse_ytdlp_json(p.stdout, rc=p.returncode, stderr=_ig_redact(p.stderr) if cookie else p.stderr,
+                                 context="[INSTAGRAM] yt-dlp/meta")
+        if data is None:
             err = _ig_stderr_brief(p.stderr)
             why = _ig_classify(err) or "no_media"
+            if cookie:
+                logger.warning(f"[INSTAGRAM] yt-dlp/meta با کوکی: {_ig_error_lines(p.stderr)}")
             _ig_note_fail(url, why)
-            logger.warning(f"[INSTAGRAM] yt-dlp/meta {time.monotonic() - t0:.2f}s ← هیچ | rc={p.returncode} "
-                           f"reason={why} | stderr={err}")
+            logger.warning(f"[INSTAGRAM] yt-dlp/meta {time.monotonic() - t0:.2f}s ← خطا | "
+                           f"rc={p.returncode} reason={why}")
             return None
-        data = _json_loads(out)
-        if not isinstance(data, dict):
-            raise ValueError("yt-dlp metadata is not an object")
         logger.info(f"[INSTAGRAM] yt-dlp/meta {time.monotonic() - t0:.2f}s ← formats={len(data.get('formats') or [])} reason=ok")
         return data
     except subprocess.TimeoutExpired:
@@ -50571,45 +50696,69 @@ def _ig_mirror_items(urls: list) -> tuple:
 
 
 def _ig_collect_story(info: dict, url: str) -> tuple:
-    """استوری / هایلایت — با کوکیِ حساب (اختیاری) یا آینهٔ عمومی."""
+    """استوری / هایلایت، مرحلهٔ ۱ (بدون کوکی): فقط آینهٔ عمومی. کوکی در _ig_cookie_fallback است."""
     user = info.get("username") or ""
     mid = str(info.get("media_id") or "")
-    have_ck = bool(_IG_COOKIES and os.path.isfile(_IG_COOKIES))
+    items, caption = [], ""
+    if info.get("kind") != "highlight" and user:
+        items, caption = _ig_mirror_items([f"https://d.dcdn.io/stories/{user}/{mid}/" if mid
+                                           else f"https://d.dcdn.io/stories/{user}/"])
+    if not items:
+        _ig_note_fail(url, "private")          # بدونِ کوکیِ حساب در دسترس نیست
+    return items, caption, ""
+
+
+def _ig_story_cookie_items(info: dict, cookie: str) -> list:
+    """استوری / هایلایت با کوکی (yt-dlp)."""
+    user = info.get("username") or ""
+    mid = str(info.get("media_id") or "")
     if info.get("kind") == "highlight":
         hid = info.get("shortcode") or ""
-        if have_ck and hid:
-            j = _ig_ytdlp(f"https://www.instagram.com/stories/highlights/{hid}/", playlist=True, timeout=45)
-            items = []
-            for en in ((j or {}).get("entries") or []):
-                if isinstance(en, dict):
-                    items.extend(_ig_ytdlp_items(en))
-            if items:
-                return items[:_IG_MAX_ITEMS], "", ""
-        if not have_ck:
-            _ig_note_fail(url, "private")      # هایلایت بدون کوکیِ حساب ممکن نیست
-        return [], "", ""
-    if have_ck and user:
-        target = f"https://www.instagram.com/stories/{user}/"
-        j = _ig_ytdlp(target, playlist=True)
-        if j:
-            items = []
-            for en in (j.get("entries") or []):
-                if not isinstance(en, dict):
-                    continue
-                if mid and mid not in str(en.get("id") or ""):
-                    continue
-                items.extend(_ig_ytdlp_items(en))
-            if items:
-                return items[:_IG_MAX_ITEMS], "", ""
-    elif not have_ck:
-        _ig_note_fail(url, "private")
-    cands = []
-    if user and mid:
-        cands.append(f"https://d.dcdn.io/stories/{user}/{mid}/")
-    if user:
-        cands.append(f"https://d.dcdn.io/stories/{user}/")
-    items, caption = _ig_mirror_items(cands)
-    return items, caption, ""
+        target, mid = (f"https://www.instagram.com/stories/highlights/{hid}/" if hid else ""), ""
+    else:
+        target = f"https://www.instagram.com/stories/{user}/" if user else ""
+    j = _ig_ytdlp(target, playlist=True, timeout=45, cookie=cookie) if target else None
+    items = []
+    for en in ((j or {}).get("entries") or []):
+        if not isinstance(en, dict) or (mid and mid not in str(en.get("id") or "")):
+            continue
+        au = _ig_audio_url(en)
+        for it in _ig_ytdlp_items(en):
+            it["audio_url"] = au
+            items.append(it)
+    items = items[:_IG_MAX_ITEMS]
+    for i, it in enumerate(items):
+        it["name"] = (f"instagram_{info.get('shortcode') or user or 'story'}_{i + 1}."
+                      + ("mp4" if it.get("type") == "video" else "jpg"))
+        it["page_url"] = target
+        it["cover"] = False
+    return items
+
+
+def _ig_cookie_fallback(url: str) -> list:
+    """مرحلهٔ ۲ دانلودر — فقط وقتی مرحلهٔ بدون کوکی مدیای قابل‌استفاده نداد. نبودِ فایل کوکی ⇒ []."""
+    info = _ig_parse(url)
+    if info.get("kind") == "share":
+        url = _ig_expand_share(url) or url
+        info = _ig_parse(url)
+    if info.get("kind") in ("story", "highlight"):
+        cookie = _ig_cookie_path()
+        items = _ig_story_cookie_items(info, cookie) if cookie else []
+        user = info.get("username") or ""
+        if not items and info.get("kind") == "story" and user and info.get("media_id"):   # آخرین راه: آینهٔ کلِ کاربر
+            items, _cap = _ig_mirror_items([f"https://d.dcdn.io/stories/{user}/"])
+        return items
+    if not _IG_HD:
+        return []
+    cookie = _ig_cookie_path()
+    if not cookie:
+        return []
+    outdir = _ig_tmpdir()
+    full = _ig_ytdlp_download(url, outdir, timeout=max(30, _IG_DL_BUDGET), cookie=cookie) if outdir else None
+    if full:
+        return [full]
+    _ig_rmtree(outdir)
+    return []
 
 
 def _ig_reel_image_guard(items: list, cover: list, kind: str) -> tuple:
@@ -50698,7 +50847,7 @@ def _ig_resolve(url: str, cancel=None) -> tuple:
             items, cover = _ig_reel_image_guard(items, cover, kind)
             logger.info(f"[INSTAGRAM] resolve/mirror {time.monotonic() - _t_mirror:.2f}s ← items={len(items)} "
                         f"reason={'ok' if items else _ig_fail_reason(code)}")
-        # ---- yt-dlp کند است ⇒ فقط آخر، و فقط وقتی کوکی داریم یا وقت کافی مانده ----
+        # ---- yt-dlp کند است ⇒ فقط آخر، و فقط وقتی وقت کافی مانده (بدون کوکی؛ کوکی: _ig_cookie_fallback) ----
         if not items and _IG_HD and _left() > 8:        # آخرین راهِ پیدا کردنِ ویدیو؛ بهتر از اینکه فقط کاور بفرستیم
             _t_yt = time.monotonic()
             j = _ig_ytdlp(work_url, False, max(10, min(25, _left())))
@@ -51001,7 +51150,7 @@ def _ig_mux_audio_files(vpath: str, apath: str, outpath: str) -> str:
     return vpath
 
 
-def _ig_ytdlp_download(url: str, outdir: str, timeout: int = 180) -> dict | None:
+def _ig_ytdlp_download(url: str, outdir: str, timeout: int = 180, cookie: str = "") -> dict | None:
     """Fallback واقعی پست/ریل: دانلود فایل کاملِ دارای صدا با yt-dlp، نه فقط لینک/کاور."""
     import glob as _glob
     t0 = time.monotonic()
@@ -51012,20 +51161,21 @@ def _ig_ytdlp_download(url: str, outdir: str, timeout: int = 180) -> dict | None
     fmt = ("bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4][acodec!=none]/b[acodec!=none]" if ff
            else "b[ext=mp4][acodec!=none]/b[acodec!=none]")
     cmd = [sys.executable, "-m", "yt_dlp", "--no-playlist", "--no-warnings", "--no-progress",
-           "--socket-timeout", "15", "--retries", "1", "--no-check-certificate",
+           "--socket-timeout", "15", "--retries", "1",
            "--max-filesize", str(_IG_RAW_MAX), "-f", fmt, "--write-info-json",
            "-o", os.path.join(outdir, "ig_ytdlp.%(ext)s")]
     if ff:
         cmd += ["--ffmpeg-location", ff, "--merge-output-format", "mp4"]
-    cookie = _ig_cookie_path()
     if cookie:
-        cmd += ["--cookies", cookie]
+        cmd += ["--cookies", cookie]          # با کوکی، گواهیِ TLS حتماً بررسی می‌شود
+    else:
+        cmd.append("--no-check-certificate")
     cmd += ["--", url]
     try:
         if not _ig_mem_ok(180):
             logger.warning("[INSTAGRAM] yt-dlp/download اجرا نشد | reason=low_memory")
             return None
-        with _IG_HEAVY_SEM:
+        with _IG_HEAVY_SEM, (_IG_CK_RUN_LOCK if cookie else _nullctx()):
             p = subprocess.run(cmd, capture_output=True, timeout=timeout)
     except subprocess.TimeoutExpired:
         _ig_note_fail(url, "timeout")
@@ -51039,7 +51189,7 @@ def _ig_ytdlp_download(url: str, outdir: str, timeout: int = 180) -> dict | None
 
     files = [f for f in _glob.glob(os.path.join(outdir, "ig_ytdlp.*")) if not f.endswith(".json")]
     if not files:
-        err = _ig_stderr_brief(p.stderr)
+        err = _ig_error_lines(p.stderr) if cookie else _ig_stderr_brief(p.stderr)
         why = _ig_classify(err) or "no_media"
         _ig_note_fail(url, why)
         logger.warning(f"[INSTAGRAM] yt-dlp/download {time.monotonic() - t0:.2f}s ← بدون فایل | "
@@ -51491,7 +51641,7 @@ def _ig_fetch_item(it: dict, audio_url: str, deadline: float) -> dict | None:
                     return None
                 # اگر خودِ ویدیو صدا دارد، هیچ کارِ اضافه‌ای لازم نیست (سریع‌ترین حالت)
                 if not _ig_file_has_audio(vpath):
-                    au = audio_url
+                    au = it.get("audio_url") or audio_url
                     if not au and _IG_HD:
                         j = _ig_ytdlp(it.get("page_url") or "", False, 15)
                         au = _ig_audio_url(j) if j else ""
@@ -51605,6 +51755,13 @@ def _ig_job(msg, url: str, wait_msg) -> None:
                 _IG_SRC[url] = "ytdlp-file"
             else:
                 _ig_rmtree(_fb_dir)
+        ck_tried = False
+        if not items or all(i.get("cover") for i in items):       # مرحلهٔ ۲: کوکی
+            ck_tried = True
+            _ck = _ig_cookie_fallback(url)
+            if _ck:
+                items, audio = _ck, ""
+                _IG_SRC[url] = "cookie"
         if not items:
             _why = _ig_fail_reason(url)
             logger.warning(f"[INSTAGRAM] چیزی پیدا نشد: {url[:80]} | reason={_why} | "
@@ -51616,26 +51773,36 @@ def _ig_job(msg, url: str, wait_msg) -> None:
             logger.warning("[INSTAGRAM] حافظهٔ آزاد کم است؛ دانلود انجام نشد")
             _ig_fail(msg, wait_msg, render_text_or_default("ig_fail_low_mem"))
             return
-        # دانلودِ هم‌زمانِ رسانه‌ها (حداکثر 2 تا هم‌زمان ⇒ فشارِ حافظه کم)
-        # زمانِ دانلود از زمانِ «پیدا کردنِ لینک» جداست؛ وگرنه ویدیوی حجیم وسطِ راه قطع می‌شد
-        dl_deadline = time.monotonic() + _IG_DL_BUDGET
-        ready = []
         _tmpdirs = []
-        with ThreadPoolExecutor(max_workers=min(2, max(1, len(items))), thread_name_prefix="ig-dl") as ex:
-            futs = [ex.submit(_ig_fetch_item, it, audio, dl_deadline) for it in items]
-            for f in futs:
-                try:
-                    r = f.result(timeout=max(5, dl_deadline - time.monotonic()))
-                except Exception:
-                    r = None
-                if r:
-                    ready.append(r)
-                    if r.get("tmpdir"):
-                        _tmpdirs.append(r.get("tmpdir"))
-        for _it in items:                    # آیتم‌هایی که از زمان گذشتند ولی فایل موقت ساخته‌اند
-            _td = _it.get("tmpdir")
-            if _td and _td not in _tmpdirs:
-                _tmpdirs.append(_td)
+
+        def _fetch_all(_items, _audio):
+            # دانلودِ هم‌زمانِ رسانه‌ها (حداکثر 2 تا هم‌زمان ⇒ فشارِ حافظه کم)
+            # زمانِ دانلود از زمانِ «پیدا کردنِ لینک» جداست؛ وگرنه ویدیوی حجیم وسطِ راه قطع می‌شد
+            dl_deadline = time.monotonic() + _IG_DL_BUDGET
+            _ready = []
+            with ThreadPoolExecutor(max_workers=min(2, max(1, len(_items))), thread_name_prefix="ig-dl") as ex:
+                futs = [ex.submit(_ig_fetch_item, it, _audio, dl_deadline) for it in _items]
+                for f in futs:
+                    try:
+                        r = f.result(timeout=max(5, dl_deadline - time.monotonic()))
+                    except Exception:
+                        r = None
+                    if r:
+                        _ready.append(r)
+                        if r.get("tmpdir"):
+                            _tmpdirs.append(r.get("tmpdir"))
+            for _it in _items:               # آیتم‌هایی که از زمان گذشتند ولی فایل موقت ساخته‌اند
+                _td = _it.get("tmpdir")
+                if _td and _td not in _tmpdirs:
+                    _tmpdirs.append(_td)
+            return _ready
+
+        ready = _fetch_all(items, audio)
+        if not ready and not ck_tried:       # مرحلهٔ ۲: لینک پیدا شد ولی دانلودِ قابل‌استفاده‌ای نداد
+            _ck = _ig_cookie_fallback(url)
+            if _ck:
+                ready = _fetch_all(_ck, "")
+                _IG_SRC[url] = "cookie"
         if not ready:
             _why = _ig_fail_reason(url)
             logger.warning(f"[INSTAGRAM] دانلود فایل ناموفق: {url[:80]} | reason={_why} | "
@@ -62108,7 +62275,7 @@ def _agent_t_identify_song(st: "_AgentState", args: dict) -> str:
             _plat_names = " ".join(n.lower() for k, _e, n, _rx in _MLINK_PLATS if k in _q_info["plats"])
             _link_ans = _music_link_request(f"لینک {_plat_names} رو بده".replace("  ", " "), ans, st.uid, None)
             if _link_ans and "http" in _link_ans:
-                ans = ans.rstrip() + "\n\n" + _link_ans
+                ans = ans.rstrip() + "\n\n" + html.unescape(_link_ans)    # _agent_t_finish خودش escape می‌کند
     except Exception as e:
         logger.warning(f"[AGENT] identify_song + link failed: {_err_cause(e)}")
     _agent_t_finish(st, {"text": ans})               # جوابِ تأییدشده عیناً برای کاربر می‌رود (مدل بازنویسی‌اش نمی‌کند)
@@ -62152,6 +62319,21 @@ def _song_artist_match(want_artists, got_artist: str) -> bool:
     return False
 
 
+_SONG_COLLAB_RE = re.compile(r"\s*(?:&|,|،|/|\+|\bfeat\b\.?|\bft\b\.?|\bfeaturing\b|\s(?:x|vs\.?|and|و)\s)\s*", re.I)
+
+
+def _song_is_collab(artist: str) -> bool:
+    """نامِ خواننده چندنفره است؟ («Behrad Aria, Sattar & Hayedeh»)"""
+    return len([x for x in _SONG_COLLAB_RE.split(str(artist or "")) if x.strip()]) > 1
+
+
+def _song_keep_singer(want: str, got: str) -> str:
+    """خوانندهٔ خواسته‌شده تک‌نفره است ولی کاتالوگ نامِ همکاری داده ⇒ همان نامِ خواسته‌شده برای سرچ بماند."""
+    if want and _song_is_collab(got) and not _song_is_collab(want) and _song_artist_match([want], got):
+        return want
+    return got
+
+
 def _songsend_itunes_pick(title: str, artist: str, want_variant=None):
     """(اسم، خواننده) ← بهترین ردیف iTunes (با previewUrl/لینک) یا None؛ امتیازِ عنوان و خواننده جدا حساب می‌شود
     (عنوان ≥ 0.72 یا تطابقِ کاملِ کلمات؛ و اگر خواننده داده شده، شباهتِ خواننده ≥ 0.65).
@@ -62182,6 +62364,8 @@ def _songsend_itunes_pick(title: str, artist: str, want_variant=None):
     except Exception:
         pass
     best, best_s = None, 0.0
+    collab, collab_s = None, 0.0              # نسخهٔ مشترک، وقتی خوانندهٔ خواسته‌شده تک‌نفره است (فقط اگر تک‌خوان نبود)
+    prefer_solo = bool(want_artists) and not any(_song_is_collab(w) for w in want_artists)
     for term, term_artist in terms:
         # اگر جستجو «فقط با عنوان» بوده، خواننده را سخت‌گیرانه نمی‌سنجیم (املا فرق دارد)
         # ولی باز هم کاملاً کنارش نمی‌گذاریم: آستانهٔ نرم‌تر، تا آهنگِ هم‌نامِ خوانندهٔ دیگر نیاید.
@@ -62231,7 +62415,10 @@ def _songsend_itunes_pick(title: str, artist: str, want_variant=None):
                             sc -= 0.04                   # (Remastered)/(Radio Edit): فقط پایین‌تر از نسخهٔ ساده
                     if it.get("previewUrl"):
                         sc += 0.01                       # با برابری، ردیفِ دارای پیش‌نمایش
-                    if sc > best_s:
+                    if prefer_solo and _song_is_collab(it.get("artistName") or ""):
+                        if sc > collab_s:
+                            collab, collab_s = it, sc
+                    elif sc > best_s:
                         best, best_s = it, sc
             except Exception as e:
                 logger.warning(f"[SONG-SEND] iTunes خطا :: {_err_cause(e)}")
@@ -62239,6 +62426,9 @@ def _songsend_itunes_pick(title: str, artist: str, want_variant=None):
                 break
         if best_s >= 0.85:
             break
+    # تک‌خوان مقدم است، مگر تطبیقش خیلی ضعیف‌تر از نسخهٔ مشترک باشد (احتمالاً آهنگِ دیگری است)
+    if collab is not None and (best_s < 0.6 or best_s < collab_s - 0.2):
+        best, best_s = collab, collab_s
     logger.info(f"[SONG-SEND] iTunes {artist!r}/{title!r} ← {best_s:.2f} {(best or {}).get('trackName')!r}")
     return best if best_s >= 0.6 else None
 
@@ -62387,12 +62577,40 @@ RULES
 - Choose by the person's mood / situation / occasion from the request and the chat. If they feel down or want something emotional, pick songs that comfort or move them; if they want energy, pick energetic songs. Never answer with generic party hits when the mood is sad.
 - Only real, officially released songs that you are sure exist. Give the exact title and the main artist in Latin letters as they appear on Apple Music. If you are not sure a song exists, skip it. Never invent a song.
 - Language: if the chat is Persian and the person did not ask for a language, give 3 Persian-language songs and 2 international ones. If they named a language, genre or artist, follow it.
+- SINGER: if the request, the mood note or "Requested singer" names a singer, this overrides the language mix: ALL 5 songs must be that singer's own songs (solo recordings first, no other singers, no covers by others). Put that singer in "singer" (Latin) and "singer_fa" (Persian script, only for Persian-language singers). If no singer is asked for, leave both "".
+- For every Persian-language song also give "title_fa" and "artist_fa": the real, standard Persian-script title and singer name (never a translation by meaning). For other songs, or if unsure, use "".
 - Do NOT repeat these songs that were already sent in this chat: __RECENT__
-- Output ONLY one JSON object, nothing else: {"songs":[{"title":"...","artist":"..."}, ...]} with exactly 5 items, best fit first."""
+- Output ONLY one JSON object, nothing else: {"singer":"","singer_fa":"","songs":[{"title":"...","artist":"...","title_fa":"...","artist_fa":"..."}, ...]} with exactly 5 items, best fit first."""
 
 
-def _song_pick_for_chat(st: "_AgentState", mood: str):
-    """کاربر اسم آهنگ نگفته و می‌خواهد ربات خودش یکی بفرستد ← (اسمِ تأییدشده، خواننده، ردیف iTunes) یا None.
+def _song_pick_singer(want: str, want_fa: str, data: dict, request_text: str, mood: str, cands: list) -> list:
+    """نام‌های خوانندهٔ خواسته‌شده (لاتین/فارسی) یا [] اگر خواننده‌ای مشخص نشده.
+    منبع: args (artist/artist_fa)؛ وگرنه singer مدل (فقط اگر در متنِ کاربر/mood آمده باشد)؛ وگرنه تکه‌ای از mood که
+    با خوانندهٔ یکی از کاندیداها بخواند."""
+    m_lat = re.sub(r"\s+", " ", str(data.get("singer") or "")).strip()[:80]
+    m_fa = re.sub(r"\s+", " ", str(data.get("singer_fa") or "")).strip()[:80]
+    names = [x for x in (want, want_fa) if x]
+    if names:
+        # املای دیگرِ همان خواننده از مدل (مثلاً args فقط «هایده» دارد و iTunes لاتین می‌خواهد)
+        only_fa = not any(re.search(r"[A-Za-z]", x) for x in names)
+        if m_lat and (only_fa or _song_artist_match(names, m_lat)
+                      or (m_fa and _song_norm(m_fa) in [_song_norm(x) for x in names])):
+            names += [x for x in (m_lat, m_fa) if x and x not in names]
+        return names
+    hay = f" {_song_norm(request_text)} {_song_norm(mood)} "
+    if any(x and f" {_song_norm(x)} " in hay for x in (m_lat, m_fa)):
+        return [x for x in (m_lat, m_fa) if x]
+    for seg in re.split(r"[,،;|/]+", mood or ""):
+        seg = seg.strip()
+        if seg and any(_song_norm(seg) == _song_norm(c["artist"]) or _song_norm(seg) == _song_norm(c["artist_fa"])
+                       for c in cands):
+            return [seg]
+    return []
+
+
+def _song_pick_for_chat(st: "_AgentState", mood: str, artist: str = "", artist_fa: str = ""):
+    """کاربر اسم آهنگ نگفته و می‌خواهد ربات خودش یکی بفرستد ← (اسمِ تأییدشده، خواننده، ردیف iTunes، title_fa، artist_fa) یا None.
+    اگر خواننده مشخص شده باشد، فقط آهنگ‌های همان خواننده پذیرفته می‌شوند.
     مدل 5 کاندید پیشنهاد می‌دهد؛ هرکدام در کاتالوگ Apple Music (با پیش‌نمایش) راستی‌آزمایی می‌شود و اسمی که می‌گوییم
     همان آهنگی است که واقعاً فرستاده می‌شود (نه اسمِ حدسیِ مدل)."""
     cid = st.msg.chat.id
@@ -62403,9 +62621,10 @@ def _song_pick_for_chat(st: "_AgentState", mood: str):
         c_ = re.sub(r"\s+", " ", str(m_.get("content") or "")).strip()[:200]
         if c_:
             lines.append(f"{who}: {c_}")
-    user_p = (f"Request: {st.question or ''}\nMood note: {mood or '-'}\nRecent chat:\n" + ("\n".join(lines) or "-"))[:2500]
+    user_p = (f"Request: {st.question or ''}\nMood note: {mood or '-'}\n"
+              f"Requested singer: {' / '.join(x for x in (artist, artist_fa) if x) or '-'}\nRecent chat:\n" + ("\n".join(lines) or "-"))[:2500]
     sys_p = _SONG_PICK_SYS.replace("__RECENT__", "; ".join(recent[-12:]) or "none")
-    cands = []
+    cands, singer = [], []
     for attempt in range(2):
         try:
             out = ask_ai_raw([{"role": "system", "content": sys_p}, {"role": "user", "content": user_p}],
@@ -62422,34 +62641,54 @@ def _song_pick_for_chat(st: "_AgentState", mood: str):
             data = {}
         for it in (data.get("songs") or []):
             if isinstance(it, dict):
-                t = re.sub(r"\s+", " ", str(it.get("title") or "")).strip()[:90]
-                a = re.sub(r"\s+", " ", str(it.get("artist") or "")).strip()[:80]
-                if t and a:
-                    cands.append((t, a))
+                c = {k: re.sub(r"\s+", " ", html.unescape(str(it.get(k) or ""))).strip()[:n]
+                     for k, n in (("title", 90), ("artist", 80), ("title_fa", 90), ("artist_fa", 80))}
+                for k in ("title_fa", "artist_fa"):
+                    if not _SONG_FA_RE.search(c[k]):
+                        c[k] = ""
+                if c["title"] and c["artist"]:
+                    cands.append(c)
+        singer = _song_pick_singer(artist, artist_fa, data, st.question or "", mood, cands) or singer
+        if singer:                                  # خوانندهٔ دیگر قبل از هر انتخابی رد می‌شود
+            _n0 = len(cands)
+            cands = [c for c in cands if _song_artist_match(singer, c["artist"])
+                     or (c["artist_fa"] and _song_artist_match(singer, c["artist_fa"]))]
+            if _n0 != len(cands):
+                logger.info(f"[SONG-PICK] {_n0 - len(cands)} کاندیدِ خوانندهٔ دیگر رد شد (خواسته‌شده: {singer[0]!r})")
         if cands:
             break
     if not cands:
         return None
     logger.info(f"[SONG-PICK] کاندیدها: {cands}")
 
-    def _chk(ta):
+    s_lat = next((x for x in singer if re.search(r"[A-Za-z]", x)), "")
+    s_fa = next((x for x in singer if _SONG_FA_RE.search(x)), "")
+
+    def _chk(c):
         try:
-            return _songsend_itunes_pick(ta[0], ta[1])
+            return _songsend_itunes_pick(c["title"], s_lat or c["artist"])
         except Exception as e:
             logger.info(f"[SONG-PICK] itunes: {_err_cause(e)}")
             return None
     with ThreadPoolExecutor(max_workers=min(5, len(cands))) as ex:
         hits = list(ex.map(_chk, cands[:5]))
-    for (t, a), hit in zip(cands, hits):
+    rows = list(zip(cands, hits))
+    if singer:                                      # اول نسخه‌های تک‌خوان، بعد مشترک‌ها (ترتیبِ مدل حفظ می‌شود)
+        rows.sort(key=lambda r: _song_is_collab((r[1] or {}).get("artistName") or ""))
+    for c, hit in rows:
         if not hit or not hit.get("previewUrl"):
             continue
-        rt, ra = str(hit.get("trackName") or t), str(hit.get("artistName") or a)
+        rt, ra = str(hit.get("trackName") or c["title"]), str(hit.get("artistName") or c["artist"])
+        if singer:
+            if not _song_artist_match(singer, ra):
+                continue
+            ra = _song_keep_singer(s_lat, ra)
         key = _song_norm(f"{ra} {rt}")
         if key in recent:
             continue
         _SONG_PICK_RECENT[cid] = (recent + [key])[-30:]
         logger.info(f"[SONG-PICK] انتخاب‌شده (تأییدشده در کاتالوگ): {ra!r} / {rt!r}")
-        return rt, ra, hit
+        return rt, ra, hit, c["title_fa"], (s_fa or c["artist_fa"])
     return None
 
 
@@ -63163,6 +63402,23 @@ def _fullsong_bad_file(s, want_variant: bool = False) -> bool:
     return bool((_FULLSONG_BAD_FILE_NOVARIANT_RE if want_variant else _FULLSONG_BAD_FILE_RE).search(str(s or "")))
 
 
+def _fs_url_key(url: str) -> str:
+    """کلیدِ نرمال‌شدهٔ صفحه برای حذفِ تکراری‌ها: بدونِ scheme/www/fragment/اسلشِ آخر/پارامترهای ردیابی."""
+    try:
+        p = urllib.parse.urlsplit(str(url or "").strip())
+        host = (p.hostname or "").lower()
+        if host.startswith("www."):
+            host = host[4:]
+        if p.port and p.port not in (80, 443):
+            host += f":{p.port}"
+        path = urllib.parse.unquote(p.path).rstrip("/")
+        qs = sorted((k, v) for k, v in urllib.parse.parse_qsl(p.query, keep_blank_values=True)
+                    if not (k.lower().startswith("utm_") or k.lower() in ("fbclid", "gclid")))
+        return f"{host}{path}?{urllib.parse.urlencode(qs)}" if qs else f"{host}{path}"
+    except Exception:
+        return str(url or "").strip()
+
+
 def _fullsong_web_full(titles, artists, tmpd, deadline, ref_dur: float = 0.0, cancel=None, ref_soft: bool = False,
                        weak_sink=None):
     """«نتیجهٔ اپل/شناسایی را ببر سرچ کن» ← فایلِ کاملِ آهنگ از وب.
@@ -63236,6 +63492,7 @@ def _fullsong_web_full(titles, artists, tmpd, deadline, ref_dur: float = 0.0, ca
         return -_s
 
     urls = []
+    _seen_pg = set()                  # کلیدِ نرمال‌شدهٔ صفحه‌های دیده‌شده (مرتبط و نامربوط)
     _junk_w = []                      # نتیجه‌هایی که عنوان/لینکشان اصلاً به آهنگ اشاره ندارد (Nvidia، پادکست، دیکشنری…)
 
     def _hay_rel(_h):                 # با «هر» عنوان/خوانندهٔ شناخته‌شده (فارسی یا لاتین) بخواند کافی است
@@ -63258,8 +63515,10 @@ def _fullsong_web_full(titles, artists, tmpd, deadline, ref_dur: float = 0.0, ca
                 continue
             if "archive.org" in _fam_host(u):        # آرشیو ⇒ کارِ _fullsong_ia (با چکِ مجوز)
                 continue
-            if u in [x[0] for x in urls] or u in [x[0] for x in _junk_w]:
+            _k = _fs_url_key(u)
+            if _k in _seen_pg:
                 continue
+            _seen_pg.add(_k)
             # ربط (مثل مسیر BROWSER): صفحهٔ نامربوط ۷ثانیهٔ بودجهٔ خواندنِ صفحه‌ها را می‌سوزاند و ۰ لینکِ صوتی می‌دهد
             if _hay_rel(f"{txt} {_fam_up.unquote(u)}"):
                 urls.append((u, str(txt or "")[:200]))
@@ -64449,7 +64708,7 @@ def _agent_t_send_song(st: "_AgentState", args: dict) -> str:
         return "ERROR: send_song is disabled. Use identify_song / answer and tell the user briefly."
 
     def _c(k, n):
-        return re.sub(r"\s+", " ", str(args.get(k) or "")).strip(" \t\n،,:؛;؟?!.-«»\"'")[:n]
+        return re.sub(r"\s+", " ", html.unescape(str(args.get(k) or ""))).strip(" \t\n،,:؛;؟?!.-«»\"'")[:n]
 
     title, artist, phrase = _c("title", 90), _c("artist", 80), (_c("lyric", 300) or _c("line", 300))
     mood = _c("mood", 240)
@@ -64470,7 +64729,7 @@ def _agent_t_send_song(st: "_AgentState", args: dict) -> str:
         # تا نامِ فارسیِ استاندارد ساخته شود و fa-music / DIRECT-SITE / FULLSONG-WEB با کوئریِ فارسی هم بروند
         _fa_req = bool(_SONG_FA_RE.search(str(getattr(st, "question", "") or "")))
     named = bool(title) or len(phrase.split()) >= 2
-    pick = (not named) and (bool(args.get("pick")) or bool(mood))
+    pick = (not named) and (bool(args.get("pick")) or bool(mood) or bool(artist or artist_fa))
     if not named and not pick:
         return ("ERROR: pass `title` (+ `artist`) or the exact lyric line in `lyric` (at least 2 words); "
                 "if the user named NO song and wants you to choose one, pass pick=true and a short `mood`.")
@@ -64479,11 +64738,15 @@ def _agent_t_send_song(st: "_AgentState", args: dict) -> str:
     try:
         if pick:
             _wait_set(st.msg.chat.id, st.wait_msg, _wt("wait_music_choose"))
-            got = _song_pick_for_chat(st, mood)
+            got = _song_pick_for_chat(st, mood, artist, artist_fa)
             if not got:
-                _agent_t_finish(st, {"text": "الان نتونستم آهنگ مناسبی پیدا کنم؛ یه ژانر یا اسم خواننده بگو تا برات بفرستم 🎧"})
+                _who = artist_fa or artist
+                _agent_t_finish(st, {"text": (f"الان از {_who} آهنگ مطمئنی پیدا نکردم؛ دوباره بگو یا اسم آهنگش رو بنویس 🎧" if _who else
+                                              "الان نتونستم آهنگ مناسبی پیدا کنم؛ یه ژانر یا اسم خواننده بگو تا برات بفرستم 🎧")})
                 return "done"
-            title, artist, picked_hit = got
+            title, artist, picked_hit, title_fa, _pick_afa = got
+            artist_fa = artist_fa or _pick_afa
+            _fa_req = _fa_req or bool(title_fa or artist_fa)
         elif not title:                                         # اسم معلوم نیست ← اول با خودِ بیت (اپل‌موزیک ← ...)
             ident = _song_identify_phrase(st.question or phrase, phrase) or ""
             t2, a2 = _lys_parse_answer(ident)
@@ -64525,9 +64788,9 @@ def _agent_t_send_song(st: "_AgentState", args: dict) -> str:
         # نامِ فارسیِ استاندارد کنار لاتین: از خودِ AGENT (title_fa/artist_fa)، وگرنه از کشِ _song_bilingual که _song_head همین حالا پر کرد
         try:
             _tfa, _afa = title_fa, artist_fa
-            if _fa_req and not (_tfa or _afa):
-                _bi0 = _song_bilingual(title, artist, fa_hint=True)
-                _tfa, _afa = (_bi0.get("title_fa") or ""), (_bi0.get("artist_fa") or "")
+            if _fa_req and not (_tfa and _afa):               # هر فیلدِ خالی قبل از FULLSONG تکمیل می‌شود
+                _bi0 = _song_bilingual(title, artist, fa_hint=True, fa_given=(_tfa, _afa))
+                _tfa, _afa = (_tfa or _bi0.get("title_fa") or ""), (_afa or _bi0.get("artist_fa") or "")
             if (_tfa or _afa) and (_tfa, _afa) != (title, artist):
                 _names.append((_tfa, _afa))
         except Exception as _e_fa:
@@ -64558,6 +64821,7 @@ def _agent_t_send_song(st: "_AgentState", args: dict) -> str:
             if _hit:
                 _it_t = str(_hit.get("trackName") or _hit.get("itunes_title") or "").strip()
                 _it_a = str(_hit.get("artistName") or _hit.get("itunes_artist") or "").strip()
+                _it_a = _song_keep_singer(artist, _it_a)        # نامِ همکاری جای خوانندهٔ خواسته‌شده نمی‌نشیند
                 if _it_t and not _want_var_user and _fs_title_variant_kind(_it_t):
                     _ref_soft = (_fs_title_variant_kind(_it_t) == "hard")
                     _it_t_clean = _fs_strip_title_variant(_it_t)
@@ -64615,7 +64879,7 @@ def _agent_t_send_song(st: "_AgentState", args: dict) -> str:
             try:
                 _la = f_lnk.result(timeout=2)
                 if _la and "http" in _la:
-                    _links = _la.strip()
+                    _links = html.unescape(_la.strip())          # escape فقط یک بار، هنگامِ ارسال
             except _FutTimeout:
                 _links_late = True
                 logger.info("[SONG-SEND] links not ready in 2s ← send without buttons, add them later")
@@ -64719,7 +64983,7 @@ def _agent_t_send_song(st: "_AgentState", args: dict) -> str:
                         _la = _f.result(timeout=15)
                         if not (_la and "http" in _la):
                             return
-                        _lt, _kb = link_buttons_for(html.escape(_la.strip(), quote=False))
+                        _lt, _kb = link_buttons_for(html.escape(html.unescape(_la.strip()), quote=False))
                         if _kb:
                             bot.edit_message_reply_markup(chat_id=_cid, message_id=_mid, reply_markup=_kb)
                             _kbh["kb"] = _kb
@@ -73744,6 +74008,8 @@ def _agent_tool_table(st=None) -> dict:
             'The 30-second preview is ONLY for a user who explicitly asks for a preview/sample/demo ("نمونه بفرست", "دمو بفرست", "پیش‌نمایشش رو بفرست"): '
             'pass preview=true ONLY then, and the links come with it. When the user asked for the song itself, send the FULL file; if the full file '
             'cannot be found, say so honestly instead of sending a preview. '
+            'SINGER NAMED: when the user names a singer («یه آهنگ شاد از هایده»), ALWAYS fill `artist` AND `artist_fa` as separate args '
+            '(also with pick=true; never put the singer only inside `mood`). '
             'pick=true: the user named NO song and wants YOU to choose and send one ("یه آهنگ بفرست", "یه آهنگ دلی بفرست", "یه آهنگ خوب بده", '
             '"هرچی خودت دوست داری", "حالم بده یه آهنگ بفرست"). The tool then picks one real song that fits the mood and the chat, verifies it in the '
             'Apple Music catalog and sends it. NEVER answer such a request with a list of suggestions or a question: choose and send. '
