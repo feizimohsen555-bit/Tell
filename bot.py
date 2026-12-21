@@ -50677,12 +50677,29 @@ def _ig_api_get(url: str, netscape: str):
     })
 
 
+def _ig_resp_brief(r) -> str:
+    """مشخصاتِ امنِ پاسخ برای لاگ؛ نه متنِ صفحه و نه مقدارِ کوکی."""
+    headers = getattr(r, "headers", {}) or {}
+    body = getattr(r, "text", "") or ""
+    title = re.search(r"<title[^>]*>([^<]{0,60})", body)
+    return (f"type={str(headers.get('Content-Type') or '?').split(';')[0]} len={len(body)} "
+            f"title={title.group(1).strip() if title else '-'!r} session_cleared={_ig_session_cleared(r)}")
+
+
+def _ig_session_cleared(r) -> bool:
+    """آیا سرور با Set-Cookie نشست را پاک کرده است."""
+    raw = str((getattr(r, "headers", {}) or {}).get("Set-Cookie") or "")
+    return bool(re.search(r'(?<![\w])sessionid=(?:"")?\s*;', raw))
+
+
 def _ig_session_probe(netscape: str) -> str:
     """وضعیتِ نشست از خودِ اینستاگرام: ok | expired | checkpoint | unknown."""
     try:
         r = _ig_api_get("https://www.instagram.com/api/v1/accounts/edit/web_form_data/", netscape)
         status = r.status_code
-        if 300 <= status < 400:
+        if _ig_session_cleared(r):
+            verdict = "expired"
+        elif 300 <= status < 400:
             loc = (r.headers.get("Location") or "").lower()
             verdict = ("checkpoint" if ("challenge" in loc or "checkpoint" in loc)
                        else "expired" if "accounts/login" in loc else "unknown")
@@ -50692,6 +50709,7 @@ def _ig_session_probe(netscape: str) -> str:
             except ValueError:
                 data = {}
             data = data if isinstance(data, dict) else {}
+            ctype = str((getattr(r, "headers", {}) or {}).get("Content-Type") or "").lower()
             msg = str(data.get("message") or "").lower()
             if msg in ("checkpoint_required", "challenge_required") or data.get("checkpoint_url"):
                 verdict = "checkpoint"
@@ -50701,9 +50719,11 @@ def _ig_session_probe(netscape: str) -> str:
                 verdict = "expired"
             elif status == 200 and (data.get("status") == "ok" or data.get("form_data")):
                 verdict = "ok"
+            elif status == 200 and "text/html" in ctype:
+                verdict = "html"
             else:
                 verdict = "unknown"
-        logger.info(f"[INSTAGRAM] بررسی نشست | HTTP {status} | verdict={verdict}")
+        logger.info(f"[INSTAGRAM] بررسی نشست | HTTP {status} | verdict={verdict} | {_ig_resp_brief(r)}")
         return verdict
     except Exception as e:
         logger.warning(f"[INSTAGRAM] بررسی نشست ناموفق: {type(e).__name__}")
@@ -50726,6 +50746,9 @@ def _ig_session_diagnose(netscape: str) -> str:
     if verdict == "checkpoint":
         _ig_ck_notify("checkpoint", "⚠️ <b>اینستاگرام تأیید امنیتی (checkpoint) می‌خواهد.</b>\n"
                       "کوکی حذف نشد. در مرورگر وارد همان اکانت شو و تأیید را انجام بده؛ اگر درست نشد کوکی جدید بفرست.")
+    if verdict == "html":
+        _ig_ck_notify("html", "⚠️ <b>کوکی اینستاگرام احتمالاً کار نمی‌کند.</b>\n"
+                      "اینستاگرام به‌جای داده صفحهٔ وب برگرداند. کوکی را حذف نکردم؛ یک کوکی تازه بفرست.")
     _IG_CK_PROBE.update(sess=sess, ts=time.time(), verdict=verdict)
     return verdict
 
@@ -50750,7 +50773,11 @@ def _ig_story_api_items(mid: str, netscape: str) -> list:
         if r.status_code != 200:
             logger.warning(f"[INSTAGRAM] استوری/API ← HTTP {r.status_code}")
             return []
-        m = (r.json().get("items") or [{}])[0]
+        try:
+            m = (r.json().get("items") or [{}])[0]
+        except ValueError:
+            logger.warning(f"[INSTAGRAM] استوری/API پاسخ JSON نبود | {_ig_resp_brief(r)}")
+            return []
         images = (m.get("image_versions2") or {}).get("candidates") or []
         videos = m.get("video_versions") or []
         thumb = images[0].get("url", "") if images else ""
