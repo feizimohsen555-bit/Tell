@@ -30902,7 +30902,27 @@ def _song_apple_identify(phrase: str):
         return None
     logger.info(f"[APPLE-LYR] نتیجهٔ اول: {hit[1]} - {hit[0]} ← {phrase[:40]!r}")
     # اپل اسم‌ها را لاتین می‌دهد؛ اگر بیت فارسی بوده، نسخهٔ فارسیِ اسم/خواننده هم کنارش می‌ماند (اجباری به لاتین نمی‌شود)
-    return _song_head(hit[0], hit[1], sure=True, fa_hint=bool(_SONG_FA_RE.search(phrase or "")))
+    fa = bool(_SONG_FA_RE.search(phrase or ""))
+    sure = _song_apple_verified(hit[0], hit[1], phrase) if fa else True
+    return _song_head(hit[0], hit[1], sure=sure, fa_hint=fa)
+
+
+def _song_apple_verified(title: str, artist: str, phrase: str) -> bool:
+    """جستجوی اپل برای بیتِ فارسی گاهی آهنگِ بی‌ربط می‌دهد ⇒ بیت باید در متنِ همان آهنگ دیده شود."""
+    if not (_HAS_LYRSVC and _SONG_VERIFY_ON and _ls_scan):
+        return True                                        # ابزارِ تأیید خاموش است ⇒ رفتارِ قبلی
+    try:
+        r = _ls_scan(artist, phrase, titles=[title], name_fn=_lys_artist_names, budget=6.0)
+    except Exception as e:
+        logger.warning(f"[APPLE-LYR] تأیید متن ناموفق :: {_err_cause(e)}")
+        return False
+    best = r.get("best") or {}
+    need = 0.78 if len(_song_norm(phrase).split()) >= 4 else 0.9
+    same = difflib.SequenceMatcher(None, _song_norm(best.get("title") or ""), _song_norm(title)).ratio() >= 0.7
+    ok = bool(same and best.get("score", 0) >= need)
+    logger.info(f"[APPLE-LYR] تأیید متن={ok} | {artist} - {title} | متن‌های بررسی‌شده={r.get('scanned', 0)} "
+                f"امتیاز={best.get('score', 0):.2f}")
+    return ok
 
 
 def _song_lyrics_identify(phrase: str):
@@ -32900,7 +32920,8 @@ def _song_ytdlp_fetch(url: str, outdir: str, cookie_path: str = ""):
     if is_ig:
         if cookie_path:
             cmd += ["--cookies", cookie_path]
-    elif _YTDLP_COOKIES and os.path.isfile(_YTDLP_COOKIES):
+    elif _YTDLP_COOKIES and os.path.isfile(_YTDLP_COOKIES) and not (
+            "instagram.com" in url and get_setting(_IG_CK_ONLY_KEY, "") == "1"):
         cmd += ["--cookies", _YTDLP_COOKIES]
     cmd += ["--", url]
     _t0 = time.monotonic()
@@ -33394,7 +33415,10 @@ def _song_identify_phrase(user_text: str, phrase: str):
     except Exception as _ae:
         logger.warning(f"[APPLE-LYR] identify failed: {_err_cause(_ae)}")
         _apple_ans = None
-    if _apple_ans:
+    weak = ""                                               # نتیجهٔ تأییدنشدهٔ اپل: فقط اگر هیچ روشی جواب نداد
+    if _apple_ans and "مطمئن نیستم" in _apple_ans:
+        weak = _apple_ans
+    elif _apple_ans:
         _SONG_CACHE[ck] = _apple_ans
         return _apple_ans
     try:
@@ -33418,10 +33442,10 @@ def _song_identify_phrase(user_text: str, phrase: str):
         return ans
 
     g = _song_groq_search(user_text, phrase)                # پشتیبان آخر (جستجوی وب گروک)
-    if g is None and not partial:
+    if g is None and not partial and not weak:
         return _SONG_BUSY       # هر دو سرویس در دسترس نبودند؛ به مسیر عادی نرو (آنجا از حافظه حدس می‌زند)
     if g is None or g == _SONG_NOT_FOUND:
-        g = partial or _SONG_NOT_FOUND                      # حداقل چیزی که قطعی بود (خواننده) را بگو
+        g = partial or weak or _SONG_NOT_FOUND              # حداقل چیزی که قطعی بود (خواننده) را بگو
     if g != _SONG_NOT_FOUND:                                # «پیدا نشد» کش نمی‌شود (قبلاً 6 ساعت: ریت‌لیمیت لحظه‌ای = جواب منفیِ 6 ساعته)
         _SONG_CACHE[ck] = g
     return g
@@ -50400,6 +50424,7 @@ _IG_CK_STATE = {"sig": "", "count": 0, "values": ()}
 _IG_CK_HEADER = "# Netscape HTTP Cookie File"
 _IG_CK_DB_KEY = "ig_cookies"            # «cookie» در نام ⇒ در بکاپِ تلگرامی نمی‌رود
 _IG_CK_DB_NAME = "db:ig_cookies"
+_IG_CK_ONLY_KEY = "ig_cookie_panel_only"  # 1 ⇒ فقط کوکیِ پنل؛ فایل‌ها و envهای قدیمی نادیده
 _IG_CK_DEAD_KEY = "ig_cookie_dead"      # فقط هشِ sessionidهای مرده، نه خودِ مقدار
 _IG_CK_DEAD_MEM: set = set()
 _IG_CK_FILES = ("coookie", "coookie.json", "cookie.txt")
@@ -50422,6 +50447,8 @@ def _ig_cookie_sources():
         saved = ""
     if saved:
         yield _IG_CK_DB_NAME, None, saved
+    if get_setting(_IG_CK_ONLY_KEY, "") == "1":
+        return                          # بعد از گذاشتنِ کوکی از پنل، به کوکیِ قدیمی برنمی‌گردیم
     for name in _IG_CK_FILES:
         yield name, os.path.join(here, name), None
     b64 = os.environ.get("IG_COOKIES_B64", "").strip()
@@ -50612,7 +50639,7 @@ def _ig_cookie_path() -> str:
                     fh.write(netscape)
                 os.replace(tmp, out)
                 _IG_CK_STATE.update(count=count, values=values)
-            logger.info(f"[INSTAGRAM] fallback با کوکی: {name} ({count} کوکی)")
+            logger.info(f"[INSTAGRAM] fallback با کوکی: {name} ({count} کوکی) | id={sess[:8] or '-'}")
             return out
         except Exception as e:
             logger.warning(f"[INSTAGRAM] کوکی {name} رد شد | علت: {type(e).__name__} {getattr(e, 'strerror', '') or ''}")
@@ -50793,6 +50820,25 @@ def _ig_story_api_items(mid: str, netscape: str) -> list:
         return []
 
 
+def _ig_cookie_replace_all(raw: str) -> None:
+    """کوکیِ جدیدِ پنل را ذخیره و همهٔ کوکی‌ها و کش‌های قبلی را کنار می‌گذارد."""
+    set_setting(_IG_CK_DB_KEY, raw)
+    set_setting(_IG_CK_ONLY_KEY, "1")
+    here = os.path.dirname(os.path.abspath(__file__))
+    for path in [os.path.join(here, n) for n in _IG_CK_FILES] + [_ig_cookie_tmp()]:
+        try:
+            if not os.path.isfile(path):
+                continue
+            with open(path, "r", encoding="utf-8-sig", errors="replace") as fh:
+                rows = _ig_ck_rows(_ig_cookie_netscape(fh.read())[0])
+            if all(_ig_ck_is_ig(r[0]) for r in rows):     # فایلِ مشترک با سایت‌های دیگر پاک نمی‌شود
+                os.remove(path)
+        except Exception as e:
+            logger.warning(f"[INSTAGRAM] حذف کوکی قدیمی ناموفق: {type(e).__name__}")
+    _IG_META_CACHE.clear()
+    _IG_FAIL_WHY.clear()
+
+
 def _handle_admin_ig_cookies(msg: types.Message):
     """کوکیِ اینستاگرام از ادمین (فایل یا متن): پیام فوراً پاک، نشست تست و در دیتابیس ذخیره می‌شود."""
     raw = (_flow_read_doc_text(msg) if getattr(msg, "document", None) else (msg.text or "")).strip()
@@ -50815,12 +50861,16 @@ def _handle_admin_ig_cookies(msg: types.Message):
         return
     _IG_CK_DEAD_MEM.discard(sess)
     set_setting(_IG_CK_DEAD_KEY, " ".join(h for h in get_setting(_IG_CK_DEAD_KEY, "").split() if h != sess))
-    set_setting(_IG_CK_DB_KEY, raw)
+    prev = _ig_ck_session(_ig_cookie_netscape(get_setting(_IG_CK_DB_KEY, ""))[0])[0]
+    _ig_cookie_replace_all(raw)
     _IG_CK_ALERT.clear()
     _IG_CK_PROBE.update(sess="", ts=0.0, verdict="")
     clear_admin_state()
     state = {"ok": "✅ نشست سالم است.", "checkpoint": "⚠️ ذخیره شد، ولی اینستاگرام تأیید امنیتی می‌خواهد."}.get(
         verdict, "⚠️ ذخیره شد، ولی وضعیت نشست قابل تأیید نبود.")
+    if prev == sess:
+        state += "\n⚠️ این همان نشستِ قبلی است؛ sessionid عوض نشده."
+    state += f"\nشناسهٔ کوکی: <code>{sess[:8]}</code> (قبلی: <code>{prev[:8] or '-'}</code>)"
     bot.send_message(ADMIN_ID, f"🍪 <b>کوکی اینستاگرام ذخیره شد</b> ({len(_ig_ck_rows(netscape))} کوکی)\n{state}",
                      parse_mode="HTML")
 
@@ -62436,26 +62486,6 @@ def _agent_t_answer(st: "_AgentState", args: dict) -> str:
     cities = [str(c).strip()[:40] for c in cities if isinstance(c, (str, int, float)) and str(c).strip()][:2]
     rt = {"market_data": _b("market_data"), "weather": _b("weather"), "cities": cities,
           "weather_future": _b("weather_future"), "web": False, "fresh": False, "web_q": ""}
-    if not st.web_done and not _gm_is_recall(st.question):
-        # شبکهٔ اطمینان (مثل قبل): شناسایی آهنگ/اثر و «آخرین ...»/خبر داغ را مدل نباید از حافظه جواب بدهد
-        # (سؤال حافظه‌ای دربارهٔ حرف‌های گروه مستثناست: جوابش از حافظهٔ گروه می‌آید، نه وب)
-        if _AI_LOOKUP_RE.search(_ai_norm_fa(st.question or "")):
-            rt["web"] = True
-        _ai_force_latest_work(rt, st.question)
-        if not rt["web"]:
-            # (1) مسیریابِ مدلیِ پینترست (همین پیام) قبلاً گفته وب لازم است؟ از همان استفاده کن (تماس اضافه نمی‌زنیم)
-            _ui = st.__dict__.get("uni_intent") or {}
-            if isinstance(_ui, dict) and _ui.get("web"):
-                rt["web"], rt["fresh"] = True, bool(_ui.get("fresh"))
-                rt["web_q"] = str(_ui.get("web_q") or "")[:200]
-            # (2) «فلانی کیه؟ / پروفایل فلانی» ← حتماً وب (جوابِ بدون منبع = «نمی‌شناسمش»)
-            elif _ai_entity_lookup_q(st.question):
-                rt["web"] = True
-        if rt["web"] and not rt["web_q"]:
-            # اسمِ درست‌شدهٔ موضوع (غلط تایپی «تنلو» ← «Amir Tataloo») از عبارت پینترستِ همین پیام؛ کوئری وب با غلط تایپی بی‌نتیجه بود
-            _ps = st.__dict__.get("pic_subject") or ""
-            if _ps and re.search(r"[A-Za-z]{3}", _ps) and _ai_entity_lookup_q(st.question):
-                rt["web_q"] = f"{_ps} biography"[:120]
     intent = _ai_intent_finalize(rt, "unified")
     intent["no_look"] = bool(_b("no_look") and not st.look_done)
     st.intent, st.done, st.handled = intent, True, False
@@ -74247,7 +74277,8 @@ def _agent_tool_table(st=None) -> dict:
     if _AGENT_WEB and _web_search_available():
         t["web_search"] = (_agent_t_web_search, True,
             '{"query": "<3-8 words, subject name kept, Latin spelling next to Persian names>", "fresh": false}  Search the internet '
-            '(news, facts, people, products, anything recent or uncertain). fresh=true for latest/newest/today.')
+            '(news, facts, people, products, anything recent or uncertain, and how apps or services work today, since '
+            'menus and settings change after your training). fresh=true for latest/newest/today.')
     if _HAS_PINTEREST:
         t["find_pictures"] = (_agent_t_find_pictures, True,
             '{"query": "<2-5 English words, subject first; a foreign name written in Persian letters must be restored to its original Latin spelling (full famous name), never translated or re-spelled>", "count": 1}  Find and send REAL existing pictures from Pinterest '
@@ -77709,82 +77740,6 @@ def _agent_t_recall_saved(st: "_AgentState", args: dict) -> str:
     return "done"
 
 
-# ── Fast-Path چتِ ساده: پیامِ کوتاهِ عادی بدون هیچ نشانهٔ ابزار اصلاً وارد [AGENT]/فهمیدن/مسیریابِ نیت نمی‌شود
-#    و مستقیم می‌رود سراغ route=chat (یک تماسِ مدل به‌جای 3 تا). خاموش: AGENT_FASTPATH=0
-_FASTCHAT_ON = os.environ.get("AGENT_FASTPATH", "1").strip().lower() not in ("0", "false", "off", "no")
-_FASTCHAT_MAX_CHARS = int(_agent_num("AGENT_FASTPATH_MAX_CHARS", 90, 20, 400))
-_FASTCHAT_MAX_WORDS = int(_agent_num("AGENT_FASTPATH_MAX_WORDS", 16, 3, 60))
-_FASTCHAT_TOOL_RE = re.compile(
-    r"https?://|www\.|t\.me/|@\w{3,}|`"
-    # عکس/ساخت/ادیت/ری‌اکشن/گیف
-    r"|عکس|تصویر|پینترست|والپیپر|پوستر|لوگو|نقاشی|بساز|درست\s*کن|ادیت|ویرایش|گیف|استیکر|ری\s*اکشن|ریاکشن|ری‌اکشن|react"
-    # آهنگ/صدا/ویدیو
-    r"|آهنگ|اهنگ|موزیک|ترانه|ویس|صدا|شعر|بخون|بخوان|پخش|دانلود|ریل|ویدیو|فیلم|کلیپ|music|song|lyric"
-    # وب/جستجو/لینک
-    r"|سرچ|جستجو|جست\s*و\s*جو|گوگل|اینترنت|پیدا\s*کن|بگرد|بیاب|لینک|سایت|google|search"
-    # بازار/هوا/ورزش/خبر
-    r"|قیمت|دلار|یورو|طلا|سکه|بیت\s*کوین|بیتکوین|اتریوم|تتر|ارز|بورس|نرخ|نفت|برنت|نمودار|تارگت|تحلیل"
-    r"|هوا|دما|بارون|باران|برف|بازی|نتیجه|لیگ|فوتبال|بسکتبال|مسابقه|جام|برنده|جدول|خبر|اخبار"
-    # فایل/کد/محاسبه/ترجمه
-    r"|کد|اسکریپت|پایتون|python|فایل|pdf|پی\s*دی\s*اف|اکسل|ورد|پاورپوینت|اسلاید|زیپ|ترجمه|translate|حل\s*کن|محاسبه|حساب\s*کن|اجرا"
-    # مدیریت گروه/منشن/مکان/یادآوری
-    r"|بن\s*کن|میوت|سکوت|اخراج|پین|آنپین|بلاک|پاک\s*کن|حذف|قفل|ادمین|منشن|تگ\s*کن|کجاست|آدرس|نزدیک|نقشه|لوکیشن|یادآور|یادم\s*بنداز"
-    # ادامهٔ درخواستِ قبلیِ ابزاری («یکی دیگه»، «دوباره»…)
-    r"|یکی\s*دیگه|دیگه‌ای|دوباره|بازم|باز\s*هم|ادامه|همونو|مثل\s*قبل|عوضش\s*کن|بفرست|بفرس|برام\s*بیار"
-    r"|\d\s*[+\-*/×÷^]\s*\d", re.I)
-
-
-# نشانه‌های «خروجیِ ابزار» در متنِ پیامِ خودِ ربات (کارت هوا/قیمت/نتیجهٔ سرچ/نتیجهٔ بازی/آهنگ/مکان…): ریپلای روی این‌ها
-# («این چیه؟»، «یعنی چی؟») باید به عامل برود تا ابزار/زمینه را ببیند، نه Fast-Path.
-_FASTCHAT_BOTTOOL_RE = re.compile(
-    r"https?://|°|\d{1,3}(?:,\d{3})+|\d+\s*(?:تومان|ریال|دلار|درصد|%)|منبع\s*:|[🔎🌤🌡📈📉💰💵🪙🎵🎶📍🗺⚽🏀📊📰]", re.I)
-
-
-def _agent_fast_chat_ok(msg, reply_msg, question) -> bool:
-    """True ⇒ پیام یک چتِ سادهٔ کوتاه است و هیچ ابزاری لازم ندارد (بدون عامل/نیت‌یابی مستقیم به چت می‌رود). محافظه‌کار است."""
-    if not _FASTCHAT_ON:
-        return False
-    q = (question or "").strip()
-    if not q or len(q) > _FASTCHAT_MAX_CHARS or len(q.split()) > _FASTCHAT_MAX_WORDS:
-        return False
-    try:
-        qn = _ai_norm_fa(q)
-    except Exception:
-        qn = q
-    if _FASTCHAT_TOOL_RE.search(qn) or _FASTCHAT_TOOL_RE.search(q):
-        return False
-    # سؤالِ فکتوال/بیوگرافی/وضعیتِ فعلی/دادهٔ متغیر (حتی بعد از «سلام/خوبم/ممنون») ⇒ Fast-Path نه؛ [AGENT] + وب
-    if _fact_q(qn) or _fact_q(q):
-        return False
-    for m_ in (msg, reply_msg):
-        if m_ is None:
-            continue
-        if (getattr(m_, "content_type", "text") or "text") != "text":      # عکس/ویس/فایل/استیکر/… (خودِ پیام یا ریپلای)
-            return False
-        for e_ in (getattr(m_, "entities", None) or []):
-            if getattr(e_, "type", "") in ("url", "text_link", "mention", "text_mention", "code", "pre"):
-                return False
-    # ریپلای روی پیامِ ابزاردارِ خودِ ربات (دکمهٔ شیشه‌ای، یا متنی که شکلِ خروجیِ ابزار دارد) ⇒ Fast-Path نه؛ عامل تصمیم می‌گیرد
-    try:
-        if reply_msg is not None:
-            _rfu = getattr(reply_msg, "from_user", None)
-            _bid = _get_bot_id()
-            if _rfu is not None and _bid and getattr(_rfu, "id", None) == _bid:
-                if getattr(reply_msg, "reply_markup", None):
-                    return False
-                _rtxt = (getattr(reply_msg, "text", None) or getattr(reply_msg, "caption", None) or "")
-                if _rtxt:
-                    try:
-                        _rtn = _ai_norm_fa(_rtxt)
-                    except Exception:
-                        _rtn = _rtxt
-                    if _FASTCHAT_BOTTOOL_RE.search(_rtxt) or _FASTCHAT_TOOL_RE.search(_rtn):
-                        return False
-    except Exception:
-        return False
-    return True
-
-
 _CTX_PREFETCH_POOL = ThreadPoolExecutor(max_workers=6, thread_name_prefix="ctx-prefetch")
 
 
@@ -78145,17 +78100,9 @@ def handle_group_ai(msg: types.Message):
         _agent_note = ""
         _cap_q = (not (use_voice or read_text or ocr_mode or has_img or _own_img)) and _is_capability_question(question)
         if _cap_q:
-            logger.info(f"[CAP] سؤال دربارهٔ توانایی ربات (نه درخواست کار) ← مستقیم جواب متنی، بدون عامل/پینترست | q={question[:80]!r}")
-        _fast_chat = False
-        if not _cap_q and not (use_voice or read_text or ocr_mode or has_img or _own_img or _lr_urls or _slash_req):
-            try:
-                _fast_chat = _agent_fast_chat_ok(msg, reply_msg, question)
-            except Exception:
-                _fast_chat = False
-            if _fast_chat:
-                logger.info(f"[AGENT-FAST] چتِ ساده بدون نشانهٔ ابزار ← مستقیم route=chat (بدون [AGENT]/فهمیدن/نیت) | q={question[:60]!r}")
+            logger.info(f"[CAP] سؤال دربارهٔ توانایی ربات (نه درخواست کار) ← تصمیم با عامل؛ این تشخیص فقط وقتی عامل در دسترس نباشد اثر دارد | q={question[:80]!r}")
         _ag = None
-        if (_AGENT_ON and not _cap_q and not _fast_chat and not (use_voice or read_text or ocr_mode)
+        if (_AGENT_ON and not (use_voice or read_text or ocr_mode)
                 and not (_own_img and question == _IMG_DEFAULT_PROMPT)):
             try:
                 _ag = _agent_run(msg, reply_msg, question, hist, wait_msg, uid, _lr_urls, _lr_fut, has_img, _own_img)
@@ -78178,18 +78125,13 @@ def handle_group_ai(msg: types.Message):
                 _rx_handle_explicit(msg, reply_msg, question)
             except Exception as e:
                 logger.warning(f"[REACT] deferred explicit failed: {_err_cause(e)}")
-        if not _agent_done and not _cap_q and not _fast_chat and not (use_voice or read_text or ocr_mode or _own_img):
+        if not _agent_done and not _cap_q and not (use_voice or read_text or ocr_mode or _own_img):
             try:
                 _handled, _uni_intent, _uni_src = _uni_route(msg, reply_msg, question, hist, wait_msg)
                 if _handled:
                     return
             except Exception as e:
                 logger.warning(f"[INTENT] route failed: {_err_cause(e)}")
-        if _fast_chat and _uni_intent is None:
-            # نیتِ ثابتِ «گپ ساده»: ask_chand_ai دیگر تماسِ مدلِ جداگانه برای تشخیص route نمی‌زند
-            _uni_intent = {"route": "chat", "web": False, "web_asked": False, "market_data": False, "weather": False,
-                           "weather_future": False, "cities": [], "source": "fastchat"}
-            _uni_src = "llm"
         try:
             _intent_wait_txt = _wait_text_from_intent(_uni_intent)
             if _intent_wait_txt:
