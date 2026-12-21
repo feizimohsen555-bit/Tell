@@ -5413,6 +5413,8 @@ _FAM__SKIP_HOSTS = (
     "reddit.com", "quora.com", "wikipedia.org", "google.com", "bing.com", "yandex.com",
     "aparat.com", "pornhub", "xvideos", "pornhub", "linkedin.com", "medium.com",
     "blogspot.com", "wordpress.com", "news", "soroush", "farsnews", "varzesh3", "isna",
+    # فروشگاهِ اپ / استریم: فایلِ MP3 ندارند (cafebazaar، soft98، myket، yasdl، tidal، gaana)
+    "cafebazaar.ir", "soft98.ir", "myket.ir", "yasdl.com", "tidal.com", "gaana.com",
 )
 
 
@@ -5681,6 +5683,14 @@ _DDGS_SEM = threading.Semaphore(_ddgs_envint("DDGS_CONCURRENCY", 2, 1, 8))
 _DDGS_BACKENDS = [b.strip().lower() for b in (os.environ.get("DDGS_BACKENDS", "yahoo") or "yahoo").split(",")
                   if b.strip()] or ["yahoo"]
 _DDGS_REGION = (os.environ.get("DDGS_REGION", "us-en") or "us-en").strip()
+# کوئریِ فارسی/عربی با region=us-en به نتایجِ آمریکایی/نامربوط می‌رفت ⇒ region جدا (پیش‌فرض wt-wt = بدونِ محدودیتِ منطقه)
+_DDGS_REGION_FA = (os.environ.get("DDGS_REGION_FA", "wt-wt") or "wt-wt").strip()
+
+
+def _ddgs_region_for(q: str) -> str:
+    return _DDGS_REGION_FA if re.search(r"[\u0600-\u06FF]", q or "") else _DDGS_REGION
+
+
 _DDGS_RELEVANCE_ON = os.environ.get("DDGS_RELEVANCE", "1").strip().lower() not in ("0", "false", "off", "no")
 _DDGS_INFO_LOGGED = False
 _DDGS_API_WARN: dict = {}
@@ -5834,7 +5844,7 @@ def _ddgs_text(query: str, max_results: int = 5, news: bool = False, tag: str = 
         return []
     if not _DDGS_INFO_LOGGED:
         _DDGS_INFO_LOGGED = True
-        logger.info(f"[WEB-DDG] backends={_DDGS_BACKENDS} region={_DDGS_REGION} concurrency="
+        logger.info(f"[WEB-DDG] backends={_DDGS_BACKENDS} region={_DDGS_REGION} region_fa={_DDGS_REGION_FA} concurrency="
                     f"{_ddgs_envint('DDGS_CONCURRENCY', 2, 1, 8)} relevance={'on' if _DDGS_RELEVANCE_ON else 'off'} "
                     f"api={'on' if _ddgs_api_configured() else 'off'}")
     for be in ([None] if news else _DDGS_BACKENDS):
@@ -5852,7 +5862,7 @@ def _ddgs_text(query: str, max_results: int = 5, news: bool = False, tag: str = 
                         if be:
                             kw["backend"] = be
                         try:
-                            rows = d.text(q, region=_DDGS_REGION, **kw) or []
+                            rows = d.text(q, region=_ddgs_region_for(q), **kw) or []
                         except TypeError:
                             try:
                                 rows = d.text(q, **kw) or []
@@ -6551,12 +6561,30 @@ def _fs_stem(u) -> str:
     return s.strip()
 
 
+# کلمه‌های عمومی/سبک: هیچ‌وقت فازی به نامِ خواننده نمی‌چسبند (shad↔هایده، remix، pop، new، …)؛ فقط تطابقِ دقیق
+_FS_FUZZY_BLOCK = frozenset((
+    "shad", "remix", "mix", "pop", "new", "live", "rock", "rap", "hit", "hits", "best", "top", "love", "slow",
+    "fast", "club", "dance", "party", "radio", "vip", "dj", "edit", "cover", "rmx", "beat", "trap", "lofi",
+    "شاد", "ریمیکس", "میکس", "پاپ", "جدید", "راک", "رپ", "لایو", "عاشقانه", "غمگین", "بیت"))
+
+
 def _fs_same_name(a: str, b: str) -> bool:
-    """دو نام یکی‌اند؟ (فازی روی شکلِ لاتینِ تقریبی؛ بینِ دو خطِ فارسی↔لاتین آستانهٔ نرم‌تر)"""
-    return _fam_name_match(a, [b]) >= (0.8 if _fam_same_script(a, b) else 0.62)
+    """دو نام یکی‌اند؟ (فازی روی شکلِ لاتینِ تقریبی؛ بینِ دو خطِ فارسی↔لاتین آستانهٔ نرم‌تر)
+    • کلمهٔ عمومی (_FS_FUZZY_BLOCK) ⇒ فقط شکلِ لاتینِ یکسان؛ نامِ کوتاه (≤ ۴ حرفِ لاتینِ تقریبی) ⇒ آستانهٔ 0.9"""
+    ta, tb = _fam_translit(a), _fam_translit(b)
+    if not ta or not tb:
+        return False
+    if ta == tb:
+        return True
+    if _fam_norm(a) in _FS_FUZZY_BLOCK or _fam_norm(b) in _FS_FUZZY_BLOCK:
+        return False
+    r = _fam_name_match(a, [b])
+    if min(len(ta), len(tb)) <= 4:
+        return r >= 0.9
+    return r >= (0.8 if _fam_same_script(a, b) else 0.62)
 
 
-def _fs_has_artist(toks, want) -> bool:
+def _fs_has_artist(toks, want, _hit=None) -> bool:
     """توکن‌های نامِ فایل/تگ، یکی از نام‌های خوانندهٔ خواسته‌شده را دارند؟ (بدونِ فاصله/آندرلاین هم: soghati_hayedeh)
 
     • زیررشتهٔ خام (a_flat in flat) فقط برای نام‌های بلند (≥ ۶ حرف)؛ «Mehr» داخلِ «Mehran» و «Sara» داخلِ «Sarab» نیست.
@@ -6570,6 +6598,8 @@ def _fs_has_artist(toks, want) -> bool:
             continue
         a_flat = "".join(at)
         if len(a_flat) >= 6 and a_flat in flat:
+            if _hit is not None:
+                _hit.append(a_flat)
             return True
         # املای دیگرِ لاتین (gogoosh/googoosh، haydeh/hayedeh): شکلِ فشرده، فقط برای نام‌های ≥ ۵ حرف و لاتین
         # (Mehr→«mehr» ۴ حرف است و Mehran با آن یکی نمی‌شود)
@@ -6581,6 +6611,8 @@ def _fs_has_artist(toks, want) -> bool:
                     for i in range(0, len(toks) - k + 1):
                         w_sq = _fs_squeeze_name("".join(toks[i:i + k]))
                         if len(w_sq) >= 5 and (w_sq == a_sq or _dl.SequenceMatcher(None, a_sq, w_sq).ratio() >= 0.88):
+                            if _hit is not None:
+                                _hit.append("".join(toks[i:i + k]))
                             return True
         short = len(a_flat) < 6
         for k in {len(at), len(at) + 1}:
@@ -6588,8 +6620,12 @@ def _fs_has_artist(toks, want) -> bool:
                 cand = " ".join(toks[i:i + k])
                 if short and _fam_same_script(cand, a):
                     if _fam_name_match(cand, [a]) >= 0.9:
+                        if _hit is not None:
+                            _hit.append(cand)
                         return True
                 elif _fs_same_name(cand, a):
+                    if _hit is not None:
+                        _hit.append(cand)
                     return True
     return False
 
@@ -6698,6 +6734,23 @@ def _fs_tag_artist_verdict(path: str, artists) -> str:
     if not toks:
         return "unknown"
     return "ok" if _fs_has_artist(toks, want) else "other"
+
+
+def _fs_confirm_src(media, path, artists) -> str:
+    """منبعِ دقیقِ تأییدِ خواننده برای لاگ: «name:<توکنِ مطابق>» (نامِ فایل) | «id3:<تگِ خواننده>» | ''."""
+    want = [a for a in (artists or []) if _fam_tokens(a)]
+    if not want:
+        return ""
+    hit = []
+    if _fs_has_artist(_fam_tokens(_fs_stem(media)), want, hit):
+        return f"name:{hit[0]}"
+    try:
+        a_c = _fam_clean_tag(_fam_id3_tags(path)[1] or "")
+        if a_c and _fs_has_artist(_fam_tokens(a_c), want):
+            return f"id3:{a_c}"
+    except Exception:
+        pass
+    return ""
 
 
 def _fam_mp3_gate(mp3_url, titles, want_remix, page_sc, html_keys, artists=None):
@@ -29390,6 +29443,27 @@ _WEB_PAGE_DATE_RE = re.compile(
 _WEB_PAGE_DATE_RE2 = re.compile(r"""<time[^>]+datetime=["'](20\d{2}-\d{2}-\d{2})""", re.I)
 
 
+def _web_rel_wrap(fn, query: str, alt=None, news: bool = False):
+    """همان فیلترِ ربطِ _ddgs_text (DDGS_RELEVANCE) روی موتورهای اسکرپ/RSS (yahoo، mojeek، ddg-html، bing) داخلِ [WEB].
+    داخلِ همان ترد و قبل از شمارشِ hit/ادغام/کش اجرا می‌شود؛ alt = نام‌های جایگزینِ فارسی/لاتین (_ddgs_alt_names)."""
+    def _w(*a, **kw):
+        rows = fn(*a, **kw) or []
+        if not rows:
+            return rows
+        try:
+            with _ddgs_alt_names(alt or []):
+                kept = _ddgs_relevant(query, rows, news)
+        except Exception:
+            return rows
+        if len(kept) < len(rows):
+            logger.warning(f"[WEB-{getattr(fn, '__name__', 'ENG').replace('_search_', '').upper()}] "
+                           f"{len(rows) - len(kept)}/{len(rows)} نتیجهٔ نامربوط رد شد (relevance) top: "
+                           + " | ".join((r.get('title') or '')[:35] for r in rows[:2] if r not in kept))
+        return kept
+    _w.__name__ = getattr(fn, "__name__", "eng")
+    return _w
+
+
 def _web_timed(name: str, fn, *a, **kw) -> list:
     """اجرای یک موتور + ثبت تأخیرش (برای لاگ و عیب‌یابی)؛ هر خطا → []."""
     t = time.time()
@@ -29622,6 +29696,8 @@ def _search_web_run(query: str, max_results: int, fresh: bool, event: bool, allo
     if len(qt) < 2:
         qt = None
     fb_allowed = _SEARX_FALLBACK or not _SEARX_URL
+    _alt = list(getattr(_DDGS_CTX, "alt", None) or [])      # نام‌های جایگزینِ همین ترد؛ به تردهای pool منتقل می‌شود
+    _rn = bool(fresh or event)                              # خبر/رویداد: آستانهٔ ربط نرم‌تر (۱ کلمه)
     jobs: dict = {}
     sx_f = None
     use_fb = True
@@ -29645,13 +29721,13 @@ def _search_web_run(query: str, max_results: int, fresh: bool, event: bool, allo
             jobs["ddg-news"] = _WEB_POOL.submit(_web_timed, "ddg-news", _search_ddg, query, max_results, True)
             jobs["gnews"] = _WEB_POOL.submit(_web_timed, "gnews", _search_gnews, qc, max_results)
         jobs["ddg"] = _WEB_POOL.submit(_web_timed, "ddg", _search_ddg, query, fetch_n)
-        jobs["bing"] = _WEB_POOL.submit(_web_timed, "bing", _search_bing_rss, qc, fetch_n)
+        jobs["bing"] = _WEB_POOL.submit(_web_timed, "bing", _web_rel_wrap(_search_bing_rss, qc, _alt, _rn), qc, fetch_n)
         if _WEB_EXTRA_ON:
-            jobs["yahoo"] = _WEB_POOL.submit(_web_timed, "yahoo", _search_yahoo, qc, fetch_n)
+            jobs["yahoo"] = _WEB_POOL.submit(_web_timed, "yahoo", _web_rel_wrap(_search_yahoo, qc, _alt, _rn), qc, fetch_n)
             if not (fresh or event):
-                jobs["mojeek"] = _WEB_POOL.submit(_web_timed, "mojeek", _search_mojeek, qc, fetch_n)
+                jobs["mojeek"] = _WEB_POOL.submit(_web_timed, "mojeek", _web_rel_wrap(_search_mojeek, qc, _alt, _rn), qc, fetch_n)
             if _DDGS is None:                                    # ddgs نصب نیست: نسخهٔ HTML جایگزین است
-                jobs["ddg-html"] = _WEB_POOL.submit(_web_timed, "ddg-html", _search_ddg_html, query, fetch_n)
+                jobs["ddg-html"] = _WEB_POOL.submit(_web_timed, "ddg-html", _web_rel_wrap(_search_ddg_html, query, _alt, _rn), query, fetch_n)
         if event or (fresh and not music_q):         # خبر تازه: بخش لاتینِ کوئری («Binance news») جدا هم سرچ شود
             _lat = re.findall(r"[A-Za-z][A-Za-z.\-']*", query)
             qen = " ".join(_lat)
@@ -29660,7 +29736,7 @@ def _search_web_run(query: str, max_results: int, fresh: bool, event: bool, allo
                 jobs["gnews-en"] = _WEB_POOL.submit(_web_timed, "gnews-en", _search_gnews, qen, max_results)
         if music_q:
             jobs["ddg-music"] = _WEB_POOL.submit(_web_timed, "ddg-music", _search_ddg, music_q, max_results)
-            jobs["bing-music"] = _WEB_POOL.submit(_web_timed, "bing-music", _search_bing_rss, music_q, max_results)
+            jobs["bing-music"] = _WEB_POOL.submit(_web_timed, "bing-music", _web_rel_wrap(_search_bing_rss, music_q, _alt, _rn), music_q, max_results)
     _plain = not (fresh or event)
     _grace = max(_WEB_DDG_GRACE, 2.0) if music_q else (max(_WEB_DDG_GRACE, _WEB_PLAIN_GRACE) if _plain else _WEB_DDG_GRACE)
     _grace2 = 1.0                    # بعد از موتور دوم هم کمی صبر می‌کنیم (موتور سوم ممکن است همان نتیجهٔ مرتبط را داشته باشد)
@@ -29702,7 +29778,7 @@ def _search_web_run(query: str, max_results: int, fresh: bool, event: bool, allo
                 break
             for f in done:
                 if f is jobs.get("ddg") and not _res(f) and _WEB_EXTRA_ON and "ddg-html" not in jobs and _DDG_HTML_ENABLED and _web_eng_ok("ddg-html"):
-                    jobs["ddg-html"] = _WEB_POOL.submit(_web_timed, "ddg-html", _search_ddg_html, query, fetch_n)      # DDG خالی/ریت‌لیمیت ← نسخهٔ HTML
+                    jobs["ddg-html"] = _WEB_POOL.submit(_web_timed, "ddg-html", _web_rel_wrap(_search_ddg_html, query, _alt, _rn), query, fetch_n)      # DDG خالی/ریت‌لیمیت ← نسخهٔ HTML
                     pending.add(jobs["ddg-html"])
                 if _is_hit(_res(f)):
                     hits += 1
@@ -32142,6 +32218,28 @@ def _song_audd(path: str):
     return None
 
 
+async def _song_shazam_close(sh) -> None:
+    """سشنِ aiohttp/RetryClientِ shazamio را صریح می‌بندد (نسخه‌های جدید: sh.close()؛ قدیمی: کلاینتِ داخلی)."""
+    import inspect as _insp
+    try:
+        c = getattr(sh, "close", None)
+        if callable(c):
+            r = c()
+            if _insp.isawaitable(r):
+                await r
+            return
+        hc = getattr(sh, "http_client", None)
+        for nm in ("_retry_client", "retry_client", "_session", "session"):
+            cl = getattr(hc, nm, None) if hc is not None else None
+            cc = getattr(cl, "close", None)
+            if callable(cc):
+                r = cc()
+                if _insp.isawaitable(r):
+                    await r
+    except Exception as e:
+        logger.info(f"[SONG-AUDIO] بستنِ سشنِ shazam: {_err_cause(e)}")
+
+
 def _song_shazam(path: str):
     try:
         from shazamio import Shazam
@@ -32161,8 +32259,11 @@ def _song_shazam(path: str):
 
     async def _run():
         sh = Shazam()
-        fn = getattr(sh, "recognize", None) or getattr(sh, "recognize_song")
-        return await fn(path)
+        try:
+            fn = getattr(sh, "recognize", None) or getattr(sh, "recognize_song")
+            return await fn(path)
+        finally:
+            await _song_shazam_close(sh)          # «Unclosed client session / retry client was not closed»
 
     loop = _aio.new_event_loop()
     try:
@@ -32327,14 +32428,17 @@ def _song_identify_audio_file(path: str):
         _sh.rmtree(tmpd, ignore_errors=True)
 
 
-def _song_ig_fetch_video(url: str, outdir: str) -> str:
+def _song_ig_fetch_video(url: str, outdir: str, cancel=None) -> str:
     """ریل/پست اینستاگرام → فایل ویدیو با همان استخراج‌گرِ دانلودرِ ربات (embed / HTML / yt-dlp)؛ بدون نیاز به کوکی.
     قبلاً آهنگ‌یاب فقط yt-dlp را مستقیم روی لینک اینستا اجرا می‌کرد که بدون کوکی تقریباً همیشه «login required» می‌داد."""
     _t_ig = time.monotonic()
     try:
-        items, _cap, aud = _ig_resolve(url)
+        items, _cap, aud = _ig_resolve(url, cancel)
     except Exception as e:
         logger.info(f"[SONG-AUDIO] _ig_resolve: {_err_cause(e)}")
+        return ""
+    if cancel is not None and cancel.is_set():          # yt-dlp زودتر برد؛ دانلودِ بی‌مصرف نکن
+        logger.info(f"[SONG-AUDIO] _ig_resolve لغو شد ({time.monotonic() - _t_ig:.1f}s)")
         return ""
     try:
         if _cap:
@@ -32424,7 +32528,8 @@ def _song_download_audio(url: str, outdir: str):
     os.makedirs(igdir, exist_ok=True)
     t0 = time.monotonic()
     ex = _cf.ThreadPoolExecutor(max_workers=2)
-    futs = {ex.submit(_song_ig_fetch_video, url, igdir): "extractor", ex.submit(_song_ytdlp_fetch, url, outdir): "yt-dlp"}
+    _cancel = threading.Event()          # با برد/پایانِ رقابت ست می‌شود تا _ig_resolve مرحله‌های بعدی را اجرا نکند
+    futs = {ex.submit(_song_ig_fetch_video, url, igdir, _cancel): "extractor", ex.submit(_song_ytdlp_fetch, url, outdir): "yt-dlp"}
     fallback = None
     try:
         pending = set(futs)
@@ -32447,6 +32552,9 @@ def _song_download_audio(url: str, outdir: str):
                 logger.info(f"[SONG-AUDIO] دانلود/{futs[f]}: فایلِ بی‌صدا داد؛ منتظرِ دیگری ({time.monotonic() - t0:.1f}s)")
                 fallback = fallback or p
     finally:
+        _cancel.set()
+        for _f in futs:
+            _f.cancel()
         ex.shutdown(wait=False)
     return fallback
 
@@ -50013,7 +50121,7 @@ def _ig_reel_image_guard(items: list, cover: list, kind: str) -> tuple:
     return items, cover
 
 
-def _ig_resolve(url: str) -> tuple:
+def _ig_resolve(url: str, cancel=None) -> tuple:
     """لینک اینستاگرام → (رسانه‌ها، کپشن، لینکِ صدای ویدیو).
 
     مسیرها به‌ترتیبِ سرعت: embed → HTML (og:image) → yt-dlp → آینه → (آخرین راه) فقط کاور.
@@ -50029,7 +50137,8 @@ def _ig_resolve(url: str) -> tuple:
     t_end = time.monotonic() + _IG_RESOLVE_BUDGET
 
     def _left() -> int:
-        return int(t_end - time.monotonic())
+        # cancel (threading.Event) ست شد (مثلاً yt-dlp زودتر برد) ⇒ مرحله‌های بعدی اجرا نمی‌شوند
+        return -1 if (cancel is not None and cancel.is_set()) else int(t_end - time.monotonic())
 
     work_url = _ig_clean_post_url(url)      # رهگیرها (?gwpx= / ?igsh=) به yt-dlp و دانلودر نرسد؛ کلیدِ کش همان url اصلی می‌ماند
     info = _ig_parse(url)
@@ -50048,7 +50157,7 @@ def _ig_resolve(url: str) -> tuple:
         items, caption, audio = _ig_collect_story(info, work_url)
         src = "story"
     else:
-        sm = _ig_embed_media(code, kind, t_end)
+        sm = None if (cancel is not None and cancel.is_set()) else _ig_embed_media(code, kind, t_end)
         cover = []
         if sm:
             items = _ig_items_from_media(sm)
@@ -62490,8 +62599,8 @@ def _fullsong_web_full(titles, artists, tmpd, deadline, ref_dur: float = 0.0, ca
     if _junk_w:
         logger.info(f"[FULLSONG-WEB] {len(_junk_w)} نتیجهٔ نامربوط کنار گذاشته شد: "
                     + " | ".join(_fam_host(x[0]) for x in _junk_w[:5]))
-    if not urls and _junk_w:           # هیچ نتیجهٔ مرتبطی نبود ⇒ فقط چند تای اول از بی‌ربط‌ها (آخرین شانس)
-        urls = _junk_w[:4]
+    if not urls and _junk_w:           # هیچ نتیجهٔ مرتبطی نبود ⇒ فقط چند تای اول از بی‌ربط‌ها (آخرین شانس)؛ دامنهٔ بلاک‌شده هرگز
+        urls = [x for x in _junk_w if not _fam_skip_host(x[0]) and not _blocked(x[0])][:4]
     urls.sort(key=_prio)
     if not urls:
         logger.info("[FULLSONG-WEB] هیچ لینکی از سرچ نیامد")
@@ -62923,8 +63032,10 @@ def _direct_fa_sites_fetch(artists, titles, clean_title, tmpd, deadline, ref_dur
                         except OSError:
                             pass
                         continue
+                    _src_g = _fs_confirm_src(mu, dl[0], artists) if _conf in ("confirmed", "dur_mismatch") else ""
+                    _cf_g = f"{_conf}({_src_g})" if _src_g else _conf      # confirmed(name:<توکن>) | confirmed(id3:<تگ>)
                     logger.info(f"[DIRECT-SITE] {'✔' if _conf == 'confirmed' else '≈'} {dom} {mu} {size // 1024}KB "
-                                f"{_dur_g:.0f}s ({_conf})")
+                                f"{_dur_g:.0f}s ({_cf_g})")
                     _dres = (dl[0], _t_out, _a_out, f"وب ({dom})", _conf)
                     if weak_sink is not None and _conf in _FS_FALLBACK_CONFS:
                         try:
@@ -75530,6 +75641,21 @@ _SM_HELP_TXT = (
 )
 
 
+_SM_SILENT = (os.environ.get("SM_SILENT_GROUP", "") or "1").strip().lower() not in ("0", "false", "off", "no")
+
+
+def _sm_react_done(chat_id, message_id) -> bool:
+    """ری‌اکشنِ «انجام شد» روی پیامِ کاربر. ✅ در فهرستِ رسمیِ ری‌اکشن‌های تلگرام نیست (و 👍🏻 با رنگِ پوست هم نه)
+    ⇒ 👍؛ اگر گروه 👍 را نپذیرد 👌. True = ثبت شد."""
+    for emo in ("\U0001F44D", "\U0001F44C"):
+        try:
+            bot.set_message_reaction(chat_id, message_id, [types.ReactionTypeEmoji(emo)])
+            return True
+        except Exception as e:
+            logger.debug(f"[SMEM] reaction {emo} ثبت نشد: {_err_cause(e)}")
+    return False
+
+
 def _sm_do_save(m) -> None:
     target = getattr(m, "reply_to_message", None)
     chat_id = m.chat.id
@@ -75560,10 +75686,13 @@ def _sm_do_save(m) -> None:
     saved_by = ((getattr(fu, "first_name", "") or getattr(fu, "username", "") or "ادمین").strip()
                 if fu else "ادمین ناشناس")
     wait = None
-    try:
-        wait = bot.reply_to(m, "⏳ دارم با هوش مصنوعی تحلیلش می‌کنم (این چیه، برای چیه، کی فرستاده)…")
-    except Exception:
-        pass
+    # گروه + کانالِ ذخیره: بدونِ پیامِ «در حال تحلیل» و بدونِ کارتِ نتیجه؛ بعد از ثبت در کانال فقط ری‌اکشن روی پیامِ کاربر
+    _silent = bool(_SM_SILENT and _sm_channel_id() and getattr(m.chat, "type", "") in ("group", "supergroup"))
+    if not _silent:
+        try:
+            wait = bot.reply_to(m, "⏳ دارم با هوش مصنوعی تحلیلش می‌کنم (این چیه، برای چیه، کی فرستاده)…")
+        except Exception:
+            pass
     vision, transcript = "", ""
     try:
         kind = (mi or {}).get("kind") or ""
@@ -75620,6 +75749,8 @@ def _sm_do_save(m) -> None:
         _sm_ch_delete_bg([(_old_ch[0], _old_ch[1]), (_old_ch[0], _old_ch[2])])
     logger.info(f"[SMEM] saved #{row['id']} chat={chat_id} media={row['media_type'] or 'text'} by={saved_by}"
                 f"{' ch=yes' if row.get('ch_msg_id') else ''}")
+    if _silent and row.get("ch_msg_id") and _sm_react_done(chat_id, m.message_id):
+        return                                       # ثبت در کانال انجام شد و ری‌اکشن خورد؛ پیامِ دیگری لازم نیست
     card = _sm_caption(row)
     try:
         if wait is not None:
