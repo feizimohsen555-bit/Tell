@@ -53,4 +53,7 @@ RUN echo "cachebust=${CACHEBUST}"
 
 COPY . .
 
+# نتیجهٔ کپی شدنِ کوکیِ اینستاگرام در لاگِ بیلد (محتوا چاپ نمی‌شود؛ بیلد متوقف نمی‌شود)
+RUN if [ -s /app/coookie ]; then echo "coookie: OK ($(wc -c < /app/coookie) bytes)"; else echo "WARN: /app/coookie نیست یا خالی است (ریپو، .gitignore و .dockerignore را ببین)"; fi
+
 CMD ["python", "-u", "bot.py"]

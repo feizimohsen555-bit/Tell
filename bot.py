@@ -50503,11 +50503,13 @@ def _ig_cookie_netscape(text: str) -> tuple:
     """آرایهٔ JSON مرورگر یا متنِ Netscape ← (متنِ Netscape، مقدارها برای پنهان‌سازی در لاگ)؛ نامعتبر ⇒ ('', ())."""
     t = (text or "").lstrip("\ufeff").strip()
     rows, values = [], []
-    if t.startswith("["):
+    if t.startswith(("[", "{")):
         try:
             data = json.loads(t)
         except ValueError:
             return "", ()
+        if isinstance(data, dict):          # {"cookies": [...]} یا یک کوکیِ تکی
+            data = data["cookies"] if isinstance(data.get("cookies"), list) else [data]
         future = int(time.time()) + 86400 * 365
         for c in data if isinstance(data, list) else []:
             if not isinstance(c, dict):
@@ -50535,18 +50537,41 @@ def _ig_cookie_netscape(text: str) -> tuple:
     return out, tuple(v for v in values if len(v) >= 4)
 
 
+def _ig_cookie_why(text: str) -> str:
+    """علتِ رد شدنِ محتوای کوکی؛ هیچ مقداری برنمی‌گرداند."""
+    t = (text or "").lstrip("\ufeff").strip()
+    if not t:
+        return "فایل خالی است"
+    if t.startswith(("[", "{")):
+        try:
+            json.loads(t)
+        except json.JSONDecodeError as e:
+            return f"JSON خراب است: {e.msg} (خط {e.lineno}، ستون {e.colno})"
+        return "JSON سالم است ولی هیچ کوکی با domain و name ندارد"
+    return "نه JSON است و نه Netscape (۷ ستون جداشده با Tab)"
+
+
 def _ig_cookie_path() -> str:
     """مسیرِ فایلِ Netscape برای «مرحلهٔ ۲»؛ نبود/خالی/خراب ⇒ ''. فقط بعد از شکستِ مرحلهٔ بدون کوکی صدا زده شود.
     مقدارِ کوکی‌ها هیچ‌وقت لاگ نمی‌شود. فایلِ موقت فقط وقتی منبع عوض شود (hash) بازنویسی می‌شود."""
     import tempfile
+    tried = []
     for name, path, text in _ig_cookie_sources():
+        exists, size = False, 0
         try:
             if text is None:
-                if not os.path.isfile(path):
+                exists = os.path.isfile(path)
+                if not exists:
+                    tried.append(f"{name}: exists=False")
                     continue
+                size = os.path.getsize(path)
                 with open(path, "r", encoding="utf-8-sig", errors="replace") as fh:
                     text = fh.read()
+            else:
+                exists, size = True, len(text.encode("utf-8", "replace"))
             if not text.strip():
+                logger.warning(f"[INSTAGRAM] کوکی {name} رد شد | exists={exists} | bytes={size} | cookies=0 | علت: فایل خالی است")
+                tried.append(f"{name}: خالی")
                 continue
             sig = hashlib.sha256(f"{name}\0{text}".encode("utf-8", "replace")).hexdigest()
             out = _ig_cookie_tmp()
@@ -50554,7 +50579,9 @@ def _ig_cookie_path() -> str:
                 if sig != _IG_CK_STATE["sig"] or not os.path.isfile(out) or not os.path.getsize(out):
                     netscape, values = _ig_cookie_netscape(text)
                     if not netscape:
-                        logger.warning(f"[INSTAGRAM] فایل کوکی {name} فرمتِ معتبر ندارد")
+                        logger.warning(f"[INSTAGRAM] کوکی {name} رد شد | exists={exists} | bytes={size} | cookies=0 | "
+                                       f"علت: {_ig_cookie_why(text)}")
+                        tried.append(f"{name}: نامعتبر")
                         continue
                     fd, tmp = tempfile.mkstemp(prefix=".igck_", dir=os.path.dirname(out))     # پرمیشن 0600
                     with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
@@ -50562,13 +50589,22 @@ def _ig_cookie_path() -> str:
                     os.replace(tmp, out)
                     count = sum(1 for ln in netscape.splitlines() if len(ln.split("\t")) == 7)
                     _IG_CK_STATE.update(sig=sig, count=count, values=values)
+                    if not any(ln.split("\t")[5:6] == ["sessionid"] for ln in netscape.splitlines()):
+                        logger.warning(f"[INSTAGRAM] کوکی {name}: sessionid ندارد؛ لاگین کار نمی‌کند | cookies={count}")
                 count = _IG_CK_STATE["count"]
             logger.info(f"[INSTAGRAM] fallback با کوکی: {name} ({count} کوکی)")
             return out
         except Exception as e:
-            logger.warning(f"[INSTAGRAM] فایل کوکی {name} خوانده نشد :: {type(e).__name__}")
-    logger.warning(f"[INSTAGRAM] فایل کوکیِ معتبر پیدا نشد | پوشه={os.path.dirname(os.path.abspath(__file__))} "
-                   "| نام‌های مجاز: coookie, coookie.json, cookie.txt")
+            logger.warning(f"[INSTAGRAM] کوکی {name} رد شد | exists={exists} | bytes={size} | cookies=0 | "
+                           f"علت: {type(e).__name__} {getattr(e, 'strerror', '') or ''}")
+            tried.append(f"{name}: {type(e).__name__}")
+    here = os.path.dirname(os.path.abspath(__file__))
+    try:
+        similar = sorted(f for f in os.listdir(here) if "cook" in f.lower() or "coook" in f.lower())
+    except OSError:
+        similar = []
+    logger.warning(f"[INSTAGRAM] فایل کوکیِ معتبر پیدا نشد | پوشه={here} | نام‌های مجاز: coookie, coookie.json, cookie.txt "
+                   f"| بررسی‌شده: {'; '.join(tried)} | فایل‌های مشابه در پوشه: {similar or 'هیچ'}")
     return ""
 
 
