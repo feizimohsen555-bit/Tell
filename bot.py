@@ -1421,16 +1421,6 @@ def search_pinterest(query: str, limit: int = 20) -> list:
 _HAS_PINTEREST = True
 
 
-# گوگل فلو (flow.google.com) — ساخت ویدیو با کوکیِ لاگین‌شدهٔ خودِ ادمین (فایل flow_service.py کنار bot.py).
-# ⚠️ غیررسمی: شرایط استفادهٔ گوگل را نقض می‌کند و ممکن است اکانت گوگل را به خطر بیندازد. کوکی/اندپوینت از پنل ادمین.
-try:
-    import flow_service as _flow
-    _HAS_FLOW = True
-except Exception as _flow_err:  # pragma: no cover
-    _flow = None
-    _HAS_FLOW = False
-    _MOD_IMPORT_ERR["flow_service"] = _merr(_flow_err)
-    print(f"[FLOW] ماژول بارگذاری نشد: {_flow_err}", file=sys.stderr)
 
 # قیمت خودرو: دیگر ماژول جدا نیست؛ موتور دادهٔ آن در همین فایل است (بخش «🚗 موتور دادهٔ قیمت خودرو»).
 _HAS_CARS = True
@@ -38052,7 +38042,10 @@ def admin_keyboard() -> InlineKeyboardMarkup:
         btn("📊 مدیریت محدودیت‌ها", callback_data="adm:gl:menu", style="primary"),
     )
     kb.row(
-        btn("🎬 گوگل فلو (ویدیو)", callback_data="adm:flow", style="primary"),
+        btn("🎬 گوگل فلو (عکس)", callback_data="adm:flow", style="primary"),
+    )
+    kb.row(
+        btn("🍪 کوکی اینستاگرام", callback_data="adm:igck:set", style="primary"),
     )
     kb.row(
         btn("◄ بستن", callback_data="adm:close", style="danger"),
@@ -38440,24 +38433,7 @@ def _glim_handle_text(msg: types.Message):
 
 
 # ============================================================
-# گوگل فلو (غیررسمی) — کوکیِ لاگین + اندپوینت در settings ذخیره می‌شوند؛
-# ماژول flow_service.py هدرهای کامل و SAPISIDHASH را می‌سازد.
-# ⚠️ نقض شرایط گوگل؛ ریسکِ اکانت با خودِ ادمین.
-FLOW_COOKIE_KEY = "flow_cookies"
-FLOW_ENDPOINT_KEY = "flow_endpoint"
-FLOW_AUTHUSER_KEY = "flow_authuser"
-
-
-def _flow_cookies_raw() -> str:
-    return get_setting(FLOW_COOKIE_KEY, "") or ""
-
-
-def _flow_endpoint() -> str:
-    return (get_setting(FLOW_ENDPOINT_KEY, "") or "").strip()
-
-
-def _flow_authuser() -> str:
-    return (get_setting(FLOW_AUTHUSER_KEY, "0") or "0").strip() or "0"
+FLOW_COOKIE_KEY = "flow_cookies"      # فقط برای پاک‌کردنِ کوکیِ قدیمیِ ذخیره‌شده؛ دیگر چیزی در آن نوشته نمی‌شود
 
 
 # ============================================================
@@ -38978,14 +38954,14 @@ def _flow_cookie_expired_check(expired) -> None:
             return
         _FLOW_EXP.update(key=key, ts=time.time())
         names = "، ".join(f"<code>{html.escape(x)}</code>" for x in stems)
+        kb = InlineKeyboardMarkup()
+        kb.add(btn("🍪 آپلود کوکی جدید", callback_data="adm:flow:set_cookie", style="primary"))
         bot.send_message(
             ADMIN_ID,
             "🍪⚠️ <b>کوکی‌های Flow منقضی شد</b>\n"
-            f"اکانت: {names}\n"
-            "کوکی‌های قدیمی از حافظهٔ سرویس پاک شدن.\n\n"
-            "👉 کوکی جدید رو از مرورگر export کن، جای <code>cookies.json</code> (یا <code>COOKIES_JSON</code>) بذار و "
-            "سرویس Flow رو دیپلوی/ری‌استارت کن. کوکیِ یکسان با قبلی پذیرفته نمی‌شه.",
-            parse_mode="HTML",
+            f"اکانت: {names}\n\n"
+            "👉 کوکی جدید را از مرورگر export کن و فایل JSON را از دکمهٔ زیر بفرست.",
+            reply_markup=kb, parse_mode="HTML",
         )
     except Exception as e:
         logger.warning(f"[FLOW-KA] هشدار انقضای کوکی ارسال نشد: {_fs_safe_err(e)}")
@@ -39077,57 +39053,26 @@ def flow_service_status_text() -> str:
 
 
 def build_flow_panel_text() -> str:
-    svc_line = flow_service_status_text()
-    if not _HAS_FLOW:
-        return ("🎬 <b>گوگل فلو</b>\n\n"
-                + svc_line + "\n\n"
-                "ℹ️ ماژول قدیمیِ <code>flow_service.py</code> (تستِ مستقیمِ کوکی/ویدیو) کنار ربات نیست. "
-                "این فقط دکمه‌های «تست کوکی» را غیرفعال می‌کند؛ "
-                "<b>ساخت و ادیت عکس</b> فقط به «🖥 سرویس Flow» (همان main.py) نیاز دارد و از این ماژول استفاده نمی‌کند.")
-    ck = _flow_cookies_raw()
-    n = 0
-    if ck:
-        try:
-            n = len(_flow.parse_cookies(ck))
-        except Exception:
-            n = 0
-    ep = _flow_endpoint()
-    lines = [
-        "🎬 <b>گوگل فلو (ویدیو)</b>",
+    return "\n".join([
+        "🎬 <b>گوگل فلو (عکس)</b>",
         "",
-        svc_line,
+        flow_service_status_text(),
         "",
-        f"🍪 کوکی: <b>{'ثبت شده' if ck else 'خالی'}</b>" + (f" ({n} کوکی)" if ck else ""),
-        f"🔗 اندپوینت: <code>{html.escape(ep)}</code>" if ep else "🔗 اندپوینت: <i>تنظیم نشده</i>",
-        f"👤 AuthUser: <code>{html.escape(_flow_authuser())}</code>",
-        "",
-        "🖥 «سرویس Flow» = میکروسرویس <code>main.py</code> (Playwright، استخر چند اکانت،",
-        "چرخش خودکار کوکی) — تنها موتورِ ساخت و ادیت عکسِ ربات (ابزارهای make_image / edit_image).",
-        "کوکیِ قدیمی: از DevTools بگیر و «گذاشتن/به‌روزرسانی کوکی» را بزن.",
-    ]
-    if ck:
-        try:
-            st = _flow.status(ck, authuser=_flow_authuser())
-            ok = "✅" if st.get("ok") else "❌"
-            lines.append("")
-            lines.append(f"{ok} وضعیت کوکی: {html.escape(str(st.get('detail') or ''))} (HTTP {st.get('http')})")
-        except Exception as e:
-            lines.append("")
-            lines.append(f"⚠️ تست کوکی خطا داد: {html.escape(_fs_safe_err(e))}")
-    return "\n".join(lines)
+        "🍪 کوکی جدید را با «آپلود کوکی» به‌صورت فایل JSON بفرست تا مستقیم به سرویس برود.",
+        "کوکی در خودِ ربات ذخیره نمی‌شود.",
+    ])
 
 
 def flow_admin_menu() -> InlineKeyboardMarkup:
     kb = InlineKeyboardMarkup(row_width=1)
-    kb.add(btn("🖥 سرویس Flow (استخر اکانت)", callback_data="adm:flow:set_service", style="primary"))
-    kb.add(btn("🍪 گذاشتن/به‌روزرسانی کوکی", callback_data="adm:flow:set_cookie", style="primary"))
-    kb.add(btn("🔎 تست کوکی (وضعیت)", callback_data="adm:flow:test", style="primary"))
-    kb.add(btn("🩺 تست سرویس Flow", callback_data="adm:flow:test_service", style="primary"))
+    kb.add(btn("🍪 آپلود کوکی (فایل JSON)", callback_data="adm:flow:set_cookie", style="primary"))
+    kb.add(btn("🩺 وضعیت اکانت‌ها", callback_data="adm:flow:test_service", style="primary"))
     kb.add(btn("📸 اسکرین‌شات صفحهٔ Flow", callback_data="adm:flow:shot", style="primary"))
+    kb.add(btn("🖥 آدرس سرویس", callback_data="adm:flow:set_service", style="primary"))
     kb.add(btn(f"📣 لاگ در پیوی: {'روشن ✅' if _flow_admin_log_on() else 'خاموش ⛔'}",
                callback_data="adm:flow:toggle_log", style="primary"))
-    kb.add(btn("🔗 تنظیم اندپوینت", callback_data="adm:flow:set_endpoint", style="primary"))
-    kb.add(btn("🗑 پاک کردن کوکی", callback_data="adm:flow:clear", style="danger"))
+    if get_setting(FLOW_COOKIE_KEY, ""):
+        kb.add(btn("🗑 پاک کردن کوکی قدیمیِ ذخیره‌شده", callback_data="adm:flow:clear", style="danger"))
     kb.add(btn("◄ برگشت", callback_data="adm:main", style="danger"))
     return kb
 
@@ -39154,102 +39099,80 @@ def _flow_read_doc_text(msg: types.Message) -> str:
         return ""
 
 
+def _flow_parse_cookie_json(raw: str) -> list:
+    """خروجی JSON مرورگر ← فقط کوکی‌های گوگل؛ نامعتبر ⇒ ValueError (بدون هیچ مقداری در متن خطا)."""
+    try:
+        data = json.loads((raw or "").lstrip("\ufeff").strip())
+    except ValueError:
+        raise ValueError("JSON خراب یا ناقص است (متن بلند را به‌صورت فایل بفرست)")
+    if isinstance(data, dict):
+        data = data.get("cookies")
+    if not isinstance(data, list):
+        raise ValueError("باید آرایهٔ کوکی باشد")
+    out = []
+    for c in data:
+        if not (isinstance(c, dict) and c.get("name") and c.get("value") is not None):
+            continue
+        d = str(c.get("domain") or "").lstrip(".").lower()
+        if any(d == h or d.endswith("." + h) for h in ("google.com", "youtube.com")):
+            out.append(c)
+    if not {"SID", "__Secure-1PSID", "SAPISID"} & {c["name"] for c in out}:
+        raise ValueError("کوکی لاگین گوگل (SID / __Secure-1PSID / SAPISID) در فایل نیست")
+    return out
+
+
+def _flow_upload_cookies(cookies: list, account: str) -> tuple:
+    """POST {سرویس}/cookies/upload → (ok, پیام)."""
+    base, err = _flow_ready()
+    if not base:
+        return False, f"آدرس سرویس آماده نیست: {err}"
+    try:
+        r = requests.post(f"{base}/cookies/upload", json={"account": account, "cookies": cookies},
+                          headers=_flow_service_headers(), timeout=(10, 120), allow_redirects=False)
+    except Exception as e:
+        return False, f"سرویس جواب نداد: {_fs_safe_err(e)}"
+    if r.status_code in (404, 405):
+        return False, "سرویس هنوز آپلود کوکی ندارد؛ مسیر /cookies/upload باید به main.py اضافه شود."
+    if r.status_code == 401:
+        return False, "توکن رد شد؛ FLOW_API_TOKEN ربات و سرویس باید یکی باشد."
+    try:
+        d = r.json()
+    except ValueError:
+        d = {}
+    if r.status_code == 200 and isinstance(d, dict) and d.get("ok") is True:
+        return True, "سرویس کوکی را پذیرفت."
+    return False, f"سرویس کوکی را نپذیرفت (HTTP {r.status_code})"
+
+
 def _handle_admin_flow_cookies(msg: types.Message):
-    """کوکیِ ارسال‌شده (متن یا فایل flow.json) را می‌گیرد، پیامِ حاوی کوکی را فوراً پاک
-    می‌کند (حساس)، ذخیره و تست می‌کند."""
-    state = get_admin_state()
-    mid = (state.get("data") or {}).get("mid")
-    raw = (msg.text or msg.caption or "").strip()
-    if not raw:
-        raw = (_flow_read_doc_text(msg) or "").strip()
-    # حذف فوری پیامِ حاوی کوکی از چت (محرمانه)
+    """کوکیِ فلو از ادمین (فایل یا متن): پیام فوراً پاک و کوکی به سرویس فرستاده می‌شود."""
+    doc = getattr(msg, "document", None)
+    too_big = bool(doc) and (doc.file_size or 0) > 1024 * 1024
+    raw = "" if too_big else (_flow_read_doc_text(msg) if doc else (msg.text or "")).strip()
     try:
         bot.delete_message(msg.chat.id, msg.message_id)
     except Exception:
         pass
-    if raw in ("/cancel", "لغو", "بازگشت", "انصراف") or not raw:
+    if raw in ("/cancel", "لغو", "بازگشت", "انصراف"):
         clear_admin_state()
-        if mid:
-            try:
-                bot.edit_message_text(build_flow_panel_text(), ADMIN_ID, mid,
-                                      reply_markup=flow_admin_menu(), parse_mode="HTML")
-            except Exception:
-                pass
-        return
-    if not _HAS_FLOW:
-        bot.send_message(ADMIN_ID, "⚠️ ماژول <code>flow_service.py</code> نصب نیست.",
-                         reply_markup=_flow_back_kb(), parse_mode="HTML")
-        clear_admin_state()
-        return
-    # اعتبارسنجی
-    try:
-        parsed = _flow.parse_cookies(raw)
-    except Exception as e:
-        parsed = {}
-        set_admin_state("flow_cookies", {"mid": mid})
-        bot.send_message(ADMIN_ID, f"❌ کوکی پارس نشد: {_fs_safe_err(e)}\nدوباره بفرست.",
-                         reply_markup=_flow_back_kb(), parse_mode="HTML")
-        return
-    if not parsed:
-        set_admin_state("flow_cookies", {"mid": mid})
-        bot.send_message(ADMIN_ID, "❌ کوکی خالی/نامعتبر بود. دوباره بفرست.",
-                         reply_markup=_flow_back_kb(), parse_mode="HTML")
-        return
-    warn = "" if _flow.has_login_cookies(parsed) else "⚠️ کوکیِ لاگین (SID/SAPISID/__Secure-1PSID) دیده نشد — ممکن است کار نکند.\n\n"
-    set_setting(FLOW_COOKIE_KEY, raw)
-    clear_admin_state()
-    # تست زنده
-    try:
-        st = _flow.status(raw, authuser=_flow_authuser())
-        mark = "✅" if st.get("ok") else "❌"
-        res = f"{mark} وضعیت: {html.escape(str(st.get('detail') or ''))} (HTTP {st.get('http')}) — {st.get('count')} کوکی"
-    except Exception as e:
-        res = f"⚠️ ذخیره شد ولی تست خطا داد: {_fs_safe_err(e)}"
-    body = f"🍪 <b>کوکی ذخیره شد.</b>\n{warn}{res}"
-    if mid:
-        try:
-            bot.edit_message_text(build_flow_panel_text(), ADMIN_ID, mid,
-                                  reply_markup=flow_admin_menu(), parse_mode="HTML")
-        except Exception:
-            mid = None
-    if not mid:
         bot.send_message(ADMIN_ID, build_flow_panel_text(), reply_markup=flow_admin_menu(), parse_mode="HTML")
-    else:
-        bot.send_message(ADMIN_ID, body, parse_mode="HTML")
-
-
-def _handle_admin_flow_endpoint(msg: types.Message):
-    state = get_admin_state()
-    mid = (state.get("data") or {}).get("mid")
-    raw = (msg.text or "").strip().splitlines()[0] if (msg.text or "").strip() else ""
+        return
     try:
-        bot.delete_message(msg.chat.id, msg.message_id)
-    except Exception:
-        pass
-    if raw in ("/cancel", "لغو", "بازگشت", "انصراف") or not raw:
-        clear_admin_state()
-        if mid:
-            try:
-                bot.edit_message_text(build_flow_panel_text(), ADMIN_ID, mid,
-                                      reply_markup=flow_admin_menu(), parse_mode="HTML")
-            except Exception:
-                pass
-        return
-    if not raw.startswith("http"):
-        set_admin_state("flow_endpoint", {"mid": mid})
-        bot.send_message(ADMIN_ID, "❌ آدرس باید با http شروع شود. دوباره بفرست.",
+        cookies = _flow_parse_cookie_json(raw)
+    except ValueError as e:
+        why = "فایل بزرگ‌تر از 1MB است" if too_big else str(e)
+        bot.send_message(ADMIN_ID, f"❌ {html.escape(why)}\nدوباره بفرست.",
                          reply_markup=_flow_back_kb(), parse_mode="HTML")
-        return
-    set_setting(FLOW_ENDPOINT_KEY, raw)
-    clear_admin_state()
-    if mid:
-        try:
-            bot.edit_message_text(build_flow_panel_text(), ADMIN_ID, mid,
-                                  reply_markup=flow_admin_menu(), parse_mode="HTML")
-            return
-        except Exception:
-            pass
-    bot.send_message(ADMIN_ID, build_flow_panel_text(), reply_markup=flow_admin_menu(), parse_mode="HTML")
+        return                                      # حالت آپلود باز می‌ماند
+    stem = os.path.splitext(getattr(doc, "file_name", "") or "")[0]
+    account = stem if re.fullmatch(r"[A-Za-z0-9_-]{1,40}", stem) else "cookies"
+    ok, note = _flow_upload_cookies(cookies, account)
+    if ok:
+        clear_admin_state()
+        _FLOW_EXP.update(key="", ts=0.0)
+    bot.send_message(ADMIN_ID, f"{'✅' if ok else '❌'} {html.escape(note)}\n"
+                     f"اکانت: <code>{html.escape(account)}</code> — {len(cookies)} کوکی",
+                     reply_markup=flow_admin_menu() if ok else _flow_back_kb(), parse_mode="HTML")
 
 
 def _handle_admin_flow_service(msg: types.Message):
@@ -50475,6 +50398,14 @@ _IG_CK_LOCK = threading.Lock()          # ساختِ فایلِ Netscape
 _IG_CK_RUN_LOCK = threading.Lock()      # yt-dlp فایلِ کوکی را در پایان بازنویسی می‌کند ⇒ اجرای هم‌زمان نه
 _IG_CK_STATE = {"sig": "", "count": 0, "values": ()}
 _IG_CK_HEADER = "# Netscape HTTP Cookie File"
+_IG_CK_DB_KEY = "ig_cookies"            # «cookie» در نام ⇒ در بکاپِ تلگرامی نمی‌رود
+_IG_CK_DB_NAME = "db:ig_cookies"
+_IG_CK_DEAD_KEY = "ig_cookie_dead"      # فقط هشِ sessionidهای مرده، نه خودِ مقدار
+_IG_CK_DEAD_MEM: set = set()
+_IG_CK_FILES = ("coookie", "coookie.json", "cookie.txt")
+_IG_CK_ALERT: dict = {}                 # نوع هشدار → زمان آخرین ارسال
+_IG_CK_PROBE = {"sess": "", "ts": 0.0, "verdict": ""}
+_IG_STORY_ONE_RE = re.compile(r"instagram\.com/stories/(?!highlights/)[A-Za-z0-9_.]+/\d+", re.I)
 
 
 def _ig_cookie_tmp() -> str:
@@ -50485,7 +50416,13 @@ def _ig_cookie_tmp() -> str:
 def _ig_cookie_sources():
     """(نام، مسیر، متن) به ترتیبِ اولویت: coookie ← coookie.json ← cookie.txt (کنار bot.py) ← envها."""
     here = os.path.dirname(os.path.abspath(__file__))
-    for name in ("coookie", "coookie.json", "cookie.txt"):
+    try:
+        saved = get_setting(_IG_CK_DB_KEY, "")          # کوکیِ ارسال‌شدهٔ ادمین
+    except Exception:
+        saved = ""
+    if saved:
+        yield _IG_CK_DB_NAME, None, saved
+    for name in _IG_CK_FILES:
         yield name, os.path.join(here, name), None
     b64 = os.environ.get("IG_COOKIES_B64", "").strip()
     if b64:
@@ -50551,61 +50488,314 @@ def _ig_cookie_why(text: str) -> str:
     return "نه JSON است و نه Netscape (۷ ستون جداشده با Tab)"
 
 
+def _ig_ck_rows(netscape: str) -> list:
+    rows = []
+    for ln in (netscape or "").splitlines():
+        parts = (ln[10:] if ln.startswith("#HttpOnly_") else ln).split("\t")
+        if len(parts) == 7:
+            rows.append(parts)
+    return rows
+
+
+def _ig_ck_is_ig(domain: str) -> bool:
+    d = domain.lstrip(".").lower()
+    return d == "instagram.com" or d.endswith(".instagram.com")
+
+
+def _ig_ck_session(netscape: str) -> tuple:
+    """(هشِ sessionid اینستاگرام، آیا تاریخش گذشته)؛ بدون sessionid ⇒ ('', False)."""
+    for r in _ig_ck_rows(netscape):
+        if r[5] == "sessionid" and r[6] and _ig_ck_is_ig(r[0]):
+            return (hashlib.sha256(r[6].encode("utf-8", "replace")).hexdigest(),
+                    r[4].isdigit() and 0 < int(r[4]) < time.time())
+    return "", False
+
+
+def _ig_ck_dead() -> set:
+    try:
+        return set(get_setting(_IG_CK_DEAD_KEY, "").split()) | _IG_CK_DEAD_MEM
+    except Exception:
+        return set(_IG_CK_DEAD_MEM)
+
+
+def _ig_ck_notify(kind: str, text: str, every: float = 6 * 3600.0) -> None:
+    """پیام به ادمین با دکمهٔ «کوکی جدید»؛ هر نوع حداکثر هر 6 ساعت یک بار."""
+    if time.time() - _IG_CK_ALERT.get(kind, 0.0) < every:
+        return
+    try:
+        kb = InlineKeyboardMarkup()
+        kb.add(btn("🍪 گذاشتن کوکی جدید اینستاگرام", callback_data="adm:igck:set", style="primary"))
+        bot.send_message(ADMIN_ID, text, reply_markup=kb, parse_mode="HTML")
+        _IG_CK_ALERT[kind] = time.time()
+    except Exception as e:
+        logger.warning(f"[INSTAGRAM] هشدار کوکی به ادمین ارسال نشد: {type(e).__name__}")
+
+
+def _ig_cookie_expire(netscape: str, reason: str) -> None:
+    """نشستِ قطعاً مرده: از دیتابیس و فایل‌ها حذف، هشِ آن ثبت (تا دوباره استفاده نشود) و خبر به ادمین."""
+    sess = _ig_ck_session(netscape)[0]
+    if not sess or sess in _ig_ck_dead():
+        return
+    _IG_CK_DEAD_MEM.add(sess)
+    removed, left = [], []
+    try:
+        old = get_setting(_IG_CK_DEAD_KEY, "").split()
+        set_setting(_IG_CK_DEAD_KEY, " ".join((old + [sess])[-20:]))
+    except Exception as e:
+        logger.warning(f"[INSTAGRAM] ثبت کوکی مرده ناموفق: {type(e).__name__}")
+    for name, path, text in list(_ig_cookie_sources()):
+        try:
+            if text is None:
+                if not os.path.isfile(path):
+                    continue
+                with open(path, "r", encoding="utf-8-sig", errors="replace") as fh:
+                    text = fh.read()
+            other = _ig_cookie_netscape(text)[0]
+            if _ig_ck_session(other)[0] != sess:
+                continue
+            if name == _IG_CK_DB_NAME:
+                set_setting(_IG_CK_DB_KEY, "")
+                removed.append("دیتابیس")
+            elif path and all(_ig_ck_is_ig(r[0]) for r in _ig_ck_rows(other)):
+                os.remove(path)
+                removed.append(name)
+            else:
+                left.append(name)       # متغیر محیطی یا فایلِ مشترک با سایت‌های دیگر
+        except Exception as e:
+            logger.warning(f"[INSTAGRAM] حذف کوکی {name} ناموفق: {type(e).__name__}")
+            left.append(name)
+    try:
+        os.remove(_ig_cookie_tmp())
+    except OSError:
+        pass
+    logger.warning(f"[INSTAGRAM] کوکی منقضی شد | علت={reason} | حذف‌شده={removed} | دستی={left}")
+    _ig_ck_notify("expired", "🍪⚠️ <b>کوکی اینستاگرام منقضی شد</b>\n"
+                  f"علت: {html.escape(reason)}\n"
+                  f"حذف شد از: {html.escape('، '.join(removed) or 'هیچ')}\n"
+                  + (f"خودت پاک کن: {html.escape('، '.join(left))} (دیگر استفاده نمی‌شود)\n" if left else "")
+                  + "\nکوکی جدید را بفرست.", every=0)
+
+
 def _ig_cookie_path() -> str:
-    """مسیرِ فایلِ Netscape برای «مرحلهٔ ۲»؛ نبود/خالی/خراب ⇒ ''. فقط بعد از شکستِ مرحلهٔ بدون کوکی صدا زده شود.
-    مقدارِ کوکی‌ها هیچ‌وقت لاگ نمی‌شود. فایلِ موقت فقط وقتی منبع عوض شود (hash) بازنویسی می‌شود."""
+    """مسیرِ فایلِ Netscape برای «مرحلهٔ ۲»؛ نبود/خالی/خراب/منقضی ⇒ ''. مقدارِ کوکی‌ها هیچ‌وقت لاگ نمی‌شود.
+    هر بار از منبع بازنویسی می‌شود، چون yt-dlp فایلِ کوکی را تغییر می‌دهد."""
     import tempfile
     tried = []
     for name, path, text in _ig_cookie_sources():
-        exists, size = False, 0
         try:
             if text is None:
-                exists = os.path.isfile(path)
-                if not exists:
+                if not os.path.isfile(path):
                     tried.append(f"{name}: exists=False")
                     continue
-                size = os.path.getsize(path)
                 with open(path, "r", encoding="utf-8-sig", errors="replace") as fh:
                     text = fh.read()
-            else:
-                exists, size = True, len(text.encode("utf-8", "replace"))
-            if not text.strip():
-                logger.warning(f"[INSTAGRAM] کوکی {name} رد شد | exists={exists} | bytes={size} | cookies=0 | علت: فایل خالی است")
-                tried.append(f"{name}: خالی")
+            netscape, values = _ig_cookie_netscape(text)
+            if not netscape:
+                logger.warning(f"[INSTAGRAM] کوکی {name} رد شد | علت: {_ig_cookie_why(text)}")
+                tried.append(f"{name}: نامعتبر")
                 continue
-            sig = hashlib.sha256(f"{name}\0{text}".encode("utf-8", "replace")).hexdigest()
+            sess, old = _ig_ck_session(netscape)
+            if sess and sess in _ig_ck_dead():
+                tried.append(f"{name}: منقضیِ قبلی")
+                continue
+            if old:
+                _ig_cookie_expire(netscape, "تاریخ انقضای sessionid گذشته")
+                tried.append(f"{name}: منقضی")
+                continue
+            count = len(_ig_ck_rows(netscape))
+            if not sess:
+                logger.warning(f"[INSTAGRAM] کوکی {name}: sessionid ندارد؛ لاگین کار نمی‌کند | cookies={count}")
             out = _ig_cookie_tmp()
             with _IG_CK_LOCK:
-                if sig != _IG_CK_STATE["sig"] or not os.path.isfile(out) or not os.path.getsize(out):
-                    netscape, values = _ig_cookie_netscape(text)
-                    if not netscape:
-                        logger.warning(f"[INSTAGRAM] کوکی {name} رد شد | exists={exists} | bytes={size} | cookies=0 | "
-                                       f"علت: {_ig_cookie_why(text)}")
-                        tried.append(f"{name}: نامعتبر")
-                        continue
-                    fd, tmp = tempfile.mkstemp(prefix=".igck_", dir=os.path.dirname(out))     # پرمیشن 0600
-                    with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
-                        fh.write(netscape)
-                    os.replace(tmp, out)
-                    count = sum(1 for ln in netscape.splitlines() if len(ln.split("\t")) == 7)
-                    _IG_CK_STATE.update(sig=sig, count=count, values=values)
-                    if not any(ln.split("\t")[5:6] == ["sessionid"] for ln in netscape.splitlines()):
-                        logger.warning(f"[INSTAGRAM] کوکی {name}: sessionid ندارد؛ لاگین کار نمی‌کند | cookies={count}")
-                count = _IG_CK_STATE["count"]
+                fd, tmp = tempfile.mkstemp(prefix=".igck_", dir=os.path.dirname(out))     # پرمیشن 0600
+                with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+                    fh.write(netscape)
+                os.replace(tmp, out)
+                _IG_CK_STATE.update(count=count, values=values)
             logger.info(f"[INSTAGRAM] fallback با کوکی: {name} ({count} کوکی)")
             return out
         except Exception as e:
-            logger.warning(f"[INSTAGRAM] کوکی {name} رد شد | exists={exists} | bytes={size} | cookies=0 | "
-                           f"علت: {type(e).__name__} {getattr(e, 'strerror', '') or ''}")
+            logger.warning(f"[INSTAGRAM] کوکی {name} رد شد | علت: {type(e).__name__} {getattr(e, 'strerror', '') or ''}")
             tried.append(f"{name}: {type(e).__name__}")
-    here = os.path.dirname(os.path.abspath(__file__))
-    try:
-        similar = sorted(f for f in os.listdir(here) if "cook" in f.lower() or "coook" in f.lower())
-    except OSError:
-        similar = []
-    logger.warning(f"[INSTAGRAM] فایل کوکیِ معتبر پیدا نشد | پوشه={here} | نام‌های مجاز: coookie, coookie.json, cookie.txt "
-                   f"| بررسی‌شده: {'; '.join(tried)} | فایل‌های مشابه در پوشه: {similar or 'هیچ'}")
+    logger.warning(f"[INSTAGRAM] کوکیِ معتبر پیدا نشد | بررسی‌شده: {'; '.join(tried)}")
+    if _ig_ck_dead():
+        _ig_ck_notify("missing", "🍪 کوکی معتبر اینستاگرام ندارم. کوکی جدید را بفرست.")
     return ""
+
+
+@contextmanager
+def _ig_cookie_run(master: str):
+    """یک کپیِ خصوصی برای هر اجرای yt-dlp ⇒ (مسیر کپی، متنِ قبل از اجرا)."""
+    import tempfile
+    if not master or not os.path.isfile(master):
+        yield "", ""
+        return
+    with open(master, "r", encoding="utf-8") as fh:
+        netscape = fh.read()
+    fd, run = tempfile.mkstemp(prefix=".igrun_", suffix=".txt")
+    with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write(netscape)
+    try:
+        yield run, netscape
+    finally:
+        try:
+            os.remove(run)
+        except OSError:
+            pass
+
+
+def _ig_cookie_stats(path: str) -> str:
+    """لود با خودِ jar ِ yt-dlp و گزارشِ بولی؛ هیچ مقداری برنمی‌گرداند."""
+    try:
+        try:
+            from yt_dlp.cookies import YoutubeDLCookieJar as jar_cls
+        except ImportError:
+            jar_cls = _cookiejar.MozillaCookieJar
+        jar = jar_cls(path)
+        jar.load(ignore_discard=True, ignore_expires=True)
+        out = [f"loader={jar_cls.__name__}", f"instagram_cookies={sum(1 for c in jar if _ig_ck_is_ig(c.domain))}"]
+        for url in ("https://www.instagram.com/", "https://i.instagram.com/"):
+            req = urllib.request.Request(url)
+            jar.add_cookie_header(req)
+            names = {p.split("=", 1)[0].strip() for p in (req.get_header("Cookie") or "").split(";")}
+            host = url.split("//")[1].split(".")[0]
+            out.append(f"{host}: has_sessionid={'sessionid' in names} has_ds_user_id={'ds_user_id' in names} "
+                       f"has_csrftoken={'csrftoken' in names}")
+        return " | ".join(out)
+    except Exception as e:
+        return f"load_error={type(e).__name__}"
+
+
+def _ig_api_get(url: str, netscape: str):
+    """GET با همان کوکی‌ها، بدون دنبال‌کردنِ ریدایرکت."""
+    pairs = {r[5]: r[6] for r in _ig_ck_rows(netscape) if _ig_ck_is_ig(r[0])}
+    return requests.get(url, timeout=10, allow_redirects=False, headers={
+        "User-Agent": _IG_UA_BROWSER, "Accept": "*/*", "Referer": "https://www.instagram.com/",
+        "X-IG-App-ID": "936619743392459", "X-Requested-With": "XMLHttpRequest",
+        "X-CSRFToken": pairs.get("csrftoken", ""),
+        "Cookie": "; ".join(f"{k}={v}" for k, v in pairs.items()),
+    })
+
+
+def _ig_session_probe(netscape: str) -> str:
+    """وضعیتِ نشست از خودِ اینستاگرام: ok | expired | checkpoint | unknown."""
+    try:
+        r = _ig_api_get("https://www.instagram.com/api/v1/accounts/edit/web_form_data/", netscape)
+        status = r.status_code
+        if 300 <= status < 400:
+            loc = (r.headers.get("Location") or "").lower()
+            verdict = ("checkpoint" if ("challenge" in loc or "checkpoint" in loc)
+                       else "expired" if "accounts/login" in loc else "unknown")
+        else:
+            try:
+                data = r.json()
+            except ValueError:
+                data = {}
+            data = data if isinstance(data, dict) else {}
+            msg = str(data.get("message") or "").lower()
+            if msg in ("checkpoint_required", "challenge_required") or data.get("checkpoint_url"):
+                verdict = "checkpoint"
+            elif status == 429 or "wait a few minutes" in msg:
+                verdict = "unknown"         # محدودیت موقت؛ دلیلِ حذف کوکی نیست
+            elif msg == "login_required":
+                verdict = "expired"
+            elif status == 200 and (data.get("status") == "ok" or data.get("form_data")):
+                verdict = "ok"
+            else:
+                verdict = "unknown"
+        logger.info(f"[INSTAGRAM] بررسی نشست | HTTP {status} | verdict={verdict}")
+        return verdict
+    except Exception as e:
+        logger.warning(f"[INSTAGRAM] بررسی نشست ناموفق: {type(e).__name__}")
+        return "unknown"
+
+
+def _ig_session_diagnose(netscape: str) -> str:
+    """بعد از خطای لاگینِ yt-dlp. فقط دو پاسخِ «expired» پشت‌سرهم کوکی را حذف می‌کند."""
+    sess = _ig_ck_session(netscape)[0]
+    if not sess:
+        return "unknown"
+    if sess == _IG_CK_PROBE["sess"] and time.time() - _IG_CK_PROBE["ts"] < 120:
+        return _IG_CK_PROBE["verdict"]
+    verdict = _ig_session_probe(netscape)
+    if verdict == "expired":
+        time.sleep(2)
+        verdict = _ig_session_probe(netscape)
+        if verdict == "expired":
+            _ig_cookie_expire(netscape, "اینستاگرام login_required داد")
+    if verdict == "checkpoint":
+        _ig_ck_notify("checkpoint", "⚠️ <b>اینستاگرام تأیید امنیتی (checkpoint) می‌خواهد.</b>\n"
+                      "کوکی حذف نشد. در مرورگر وارد همان اکانت شو و تأیید را انجام بده؛ اگر درست نشد کوکی جدید بفرست.")
+    _IG_CK_PROBE.update(sess=sess, ts=time.time(), verdict=verdict)
+    return verdict
+
+
+def _ig_cookie_after_fail(label: str, run: str, netscape: str, stderr, why: str) -> None:
+    text = _ig_redact(stderr)
+    debug = [ln.strip()[:160] for ln in text.splitlines()
+             if ln.strip().startswith(("[instagram", "[Instagram", "[debug] [Instagram", "[debug] Command-line", "WARNING:"))]
+    state = _ig_cookie_stats(run) if run else f"has_sessionid={bool(_ig_ck_session(netscape)[0])}"
+    logger.warning(f"[INSTAGRAM] {label} کوکی بعد از خطا | {state} | log={' || '.join(debug[-8:])}")
+    if why == "private":
+        logger.warning(f"[INSTAGRAM] {label} تشخیص: verdict={_ig_session_diagnose(netscape)} "
+                       "(ok یعنی کوکی سالم است و مشکل از استخراج/دسترسی محتواست)")
+
+
+def _ig_story_api_items(mid: str, netscape: str) -> list:
+    """همان یک استوری مستقیم از API اینستاگرام (وقتی yt-dlp چیزی نداد؛ عکس هم پشتیبانی می‌شود)."""
+    if not mid.isdigit() or not netscape or _ig_ck_session(netscape)[0] in _ig_ck_dead():
+        return []
+    try:
+        r = _ig_api_get(f"https://www.instagram.com/api/v1/media/{mid}/info/", netscape)
+        if r.status_code != 200:
+            logger.warning(f"[INSTAGRAM] استوری/API ← HTTP {r.status_code}")
+            return []
+        m = (r.json().get("items") or [{}])[0]
+        images = (m.get("image_versions2") or {}).get("candidates") or []
+        videos = m.get("video_versions") or []
+        thumb = images[0].get("url", "") if images else ""
+        best = max(videos, key=lambda v: (v.get("width") or 0) * (v.get("height") or 0)) if videos else \
+            (images[0] if images else {})
+        if not best.get("url"):
+            return []
+        return [{"type": "video" if videos else "image", "url": best["url"],
+                 "width": int(best.get("width") or 0), "height": int(best.get("height") or 0),
+                 "duration": float(m.get("video_duration") or 0), "thumbnail": thumb, "audio_url": ""}]
+    except Exception as e:
+        logger.warning(f"[INSTAGRAM] استوری/API ناموفق: {type(e).__name__}")
+        return []
+
+
+def _handle_admin_ig_cookies(msg: types.Message):
+    """کوکیِ اینستاگرام از ادمین (فایل یا متن): پیام فوراً پاک، نشست تست و در دیتابیس ذخیره می‌شود."""
+    raw = (_flow_read_doc_text(msg) if getattr(msg, "document", None) else (msg.text or "")).strip()
+    try:
+        bot.delete_message(msg.chat.id, msg.message_id)
+    except Exception:
+        pass
+    if raw in ("/cancel", "لغو", "بازگشت", "انصراف"):
+        clear_admin_state()
+        bot.send_message(ADMIN_ID, "لغو شد.")
+        return
+    netscape = _ig_cookie_netscape(raw)[0]
+    sess, old = _ig_ck_session(netscape)
+    if not sess or old:
+        bot.send_message(ADMIN_ID, "❌ کوکی نامعتبر است: sessionid اینستاگرام ندارد یا تاریخش گذشته. دوباره بفرست.")
+        return
+    verdict = _ig_session_probe(netscape)
+    if verdict == "expired":
+        bot.send_message(ADMIN_ID, "❌ اینستاگرام این نشست را قبول نکرد (login_required). ذخیره نشد؛ کوکی تازه بفرست.")
+        return
+    _IG_CK_DEAD_MEM.discard(sess)
+    set_setting(_IG_CK_DEAD_KEY, " ".join(h for h in get_setting(_IG_CK_DEAD_KEY, "").split() if h != sess))
+    set_setting(_IG_CK_DB_KEY, raw)
+    _IG_CK_ALERT.clear()
+    _IG_CK_PROBE.update(sess="", ts=0.0, verdict="")
+    clear_admin_state()
+    state = {"ok": "✅ نشست سالم است.", "checkpoint": "⚠️ ذخیره شد، ولی اینستاگرام تأیید امنیتی می‌خواهد."}.get(
+        verdict, "⚠️ ذخیره شد، ولی وضعیت نشست قابل تأیید نبود.")
+    bot.send_message(ADMIN_ID, f"🍪 <b>کوکی اینستاگرام ذخیره شد</b> ({len(_ig_ck_rows(netscape))} کوکی)\n{state}",
+                     parse_mode="HTML")
 
 
 def _ig_redact(raw) -> str:
@@ -50641,21 +50831,28 @@ def _ig_ytdlp(url: str, playlist: bool = False, timeout: int = 30, cookie: str =
     elif cookie:
         cmd.append("--ignore-no-formats-error")    # استوریِ عکس‌دار کلِ فهرست را خراب نکند
     if cookie:
-        cmd += ["--cookies", cookie]          # با کوکی، گواهیِ TLS حتماً بررسی می‌شود
+        # -v به‌جای --quiet تا خط‌های [instagram]/[debug] برای تشخیص خطا در stderr باشد
+        cmd = [a for a in cmd if a not in ("--quiet", "--no-warnings")] + ["-v"]
     else:
         cmd.append("--no-check-certificate")
-    cmd.append(url)
 
     try:
         if not _ig_mem_ok(120):
             logger.warning("[INSTAGRAM] yt-dlp اجرا نشد | reason=low_memory")
             return None
-        with _IG_HEAVY_SEM, (_IG_CK_RUN_LOCK if cookie else _nullctx()):
-            p = subprocess.run(cmd, capture_output=True, timeout=timeout)
+        with _IG_HEAVY_SEM, (_IG_CK_RUN_LOCK if cookie else _nullctx()), _ig_cookie_run(cookie) as (run, netscape):
+            if run:                              # با کوکی، گواهیِ TLS حتماً بررسی می‌شود
+                cmd += ["--cookies", run]
+                logger.info(f"[INSTAGRAM] yt-dlp/meta --cookies=True | {_ig_cookie_stats(run)}")
+            p = subprocess.run(cmd + [url], capture_output=True, timeout=timeout)
+            failed = bool(run) and not any(ln.startswith(b"{") for ln in p.stdout.splitlines())
+        if failed:                                # بیرون از قفل؛ بررسی نشست درخواستِ شبکه دارد
+            _ig_cookie_after_fail("yt-dlp/meta", "", netscape, p.stderr,
+                                  _ig_classify(_ig_error_lines(p.stderr)) or "no_media")
         data = _parse_ytdlp_json(p.stdout, rc=p.returncode, stderr=_ig_redact(p.stderr) if cookie else p.stderr,
                                  context="[INSTAGRAM] yt-dlp/meta")
         if data is None:
-            err = _ig_stderr_brief(p.stderr)
+            err = _ig_error_lines(p.stderr) if cookie else _ig_stderr_brief(p.stderr)
             why = _ig_classify(err) or "no_media"
             if cookie:
                 logger.warning(f"[INSTAGRAM] yt-dlp/meta با کوکی: {_ig_error_lines(p.stderr)}")
@@ -50800,18 +50997,33 @@ def _ig_pk_shortcode(pk: str) -> str:
     return out
 
 
+def _ig_story_target(info: dict) -> str:
+    """لینک تمیزِ استوری/هایلایت؛ آیدیِ استوری حفظ می‌شود."""
+    if info.get("kind") == "highlight":
+        hid = info.get("shortcode") or ""
+        return f"https://www.instagram.com/stories/highlights/{hid}/" if hid else ""
+    user, mid = info.get("username") or "", str(info.get("media_id") or "")
+    if not user:
+        return ""
+    return f"https://www.instagram.com/stories/{user}/" + (f"{mid}/" if mid else "")
+
+
 def _ig_story_cookie_items(info: dict, cookie: str) -> list:
     """استوری / هایلایت با کوکی (yt-dlp)."""
     user = info.get("username") or ""
     mid = str(info.get("media_id") or "")
     if info.get("kind") == "highlight":
-        hid = info.get("shortcode") or ""
-        target, mid = (f"https://www.instagram.com/stories/highlights/{hid}/" if hid else ""), ""
-    else:
-        target = f"https://www.instagram.com/stories/{user}/" if user else ""
+        mid = ""
+    target = _ig_story_target(info)
+    netscape = ""
+    try:
+        with open(cookie, "r", encoding="utf-8") as fh:
+            netscape = fh.read()
+    except OSError:
+        pass
     j = _ig_ytdlp(target, playlist=True, timeout=45, cookie=cookie) if target else None
     items = []
-    for en in ((j or {}).get("entries") or []):
+    for en in ((j or {}).get("entries") or ([j] if j else [])):
         if not isinstance(en, dict):
             continue
         eid = str(en.get("id") or "")
@@ -50821,6 +51033,8 @@ def _ig_story_cookie_items(info: dict, cookie: str) -> list:
         for it in _ig_ytdlp_items(en):
             it["audio_url"] = au
             items.append(it)
+    if not items and mid:
+        items = _ig_story_api_items(mid, netscape)
     items = items[:_IG_MAX_ITEMS]
     for i, it in enumerate(items):
         it["name"] = (f"instagram_{info.get('shortcode') or user or 'story'}_{i + 1}."
@@ -50859,9 +51073,6 @@ def _ig_cookie_fallback(url: str) -> list:
     if info.get("kind") in ("story", "highlight"):
         cookie = _ig_cookie_path()
         items = _ig_story_cookie_items(info, cookie) if cookie else []
-        user = info.get("username") or ""
-        if not items and info.get("kind") == "story" and user and info.get("media_id"):   # آخرین راه: آینهٔ کلِ کاربر
-            items, _cap = _ig_mirror_items([f"https://d.dcdn.io/stories/{user}/"])
         return items
     if not _IG_HD:
         return []
@@ -50935,8 +51146,7 @@ def _ig_resolve(url: str, cancel=None) -> tuple:
             _ig_note_fail(url, "private")
             logger.warning(f"[INSTAGRAM] استوری: فایل کوکی (coookie) موجود/معتبر نیست | reason=private | {work_url[:90]}")
             return [], "", ""
-        target = (f"https://www.instagram.com/stories/highlights/{code}/" if kind == "highlight"
-                  else f"https://www.instagram.com/stories/{info.get('username') or ''}/")
+        target = _ig_story_target(info)
         _IG_FAIL_WHY.pop(target, None)      # دلیلِ اجرای قبلی روی این نتیجه اثر نگذارد
         logger.info(f"[INSTAGRAM] استوری با کوکی (coookie) → yt-dlp --cookies | {work_url[:90]} | target={target}")
         items = _ig_story_cookie_items(info, cookie)
@@ -51301,16 +51511,18 @@ def _ig_ytdlp_download(url: str, outdir: str, timeout: int = 180, cookie: str = 
     if ff:
         cmd += ["--ffmpeg-location", ff, "--merge-output-format", "mp4"]
     if cookie:
-        cmd += ["--cookies", cookie]          # با کوکی، گواهیِ TLS حتماً بررسی می‌شود
+        cmd = [a for a in cmd if a != "--no-warnings"] + ["-v"]
     else:
         cmd.append("--no-check-certificate")
-    cmd += ["--", url]
     try:
         if not _ig_mem_ok(180):
             logger.warning("[INSTAGRAM] yt-dlp/download اجرا نشد | reason=low_memory")
             return None
-        with _IG_HEAVY_SEM, (_IG_CK_RUN_LOCK if cookie else _nullctx()):
-            p = subprocess.run(cmd, capture_output=True, timeout=timeout)
+        with _IG_HEAVY_SEM, (_IG_CK_RUN_LOCK if cookie else _nullctx()), _ig_cookie_run(cookie) as (run, netscape):
+            if run:                              # با کوکی، گواهیِ TLS حتماً بررسی می‌شود
+                cmd += ["--cookies", run]
+                logger.info(f"[INSTAGRAM] yt-dlp/download --cookies=True | {_ig_cookie_stats(run)}")
+            p = subprocess.run(cmd + ["--", url], capture_output=True, timeout=timeout)
     except subprocess.TimeoutExpired:
         _ig_note_fail(url, "timeout")
         logger.warning(f"[INSTAGRAM] yt-dlp/download {time.monotonic() - t0:.2f}s ← خطا | reason=timeout")
@@ -51328,6 +51540,8 @@ def _ig_ytdlp_download(url: str, outdir: str, timeout: int = 180, cookie: str = 
         _ig_note_fail(url, why)
         logger.warning(f"[INSTAGRAM] yt-dlp/download {time.monotonic() - t0:.2f}s ← بدون فایل | "
                        f"rc={p.returncode} reason={why} | stderr={err}")
+        if netscape:
+            _ig_cookie_after_fail("yt-dlp/download", "", netscape, p.stderr, why)
         return None
     path = max(files, key=lambda f: os.path.getsize(f) if os.path.isfile(f) else -1)
     if not _ig_file_has_audio(path):
@@ -51777,7 +51991,8 @@ def _ig_fetch_item(it: dict, audio_url: str, deadline: float) -> dict | None:
                 if not _ig_file_has_audio(vpath):
                     au = it.get("audio_url") or audio_url
                     if not au and _IG_HD:
-                        j = _ig_ytdlp(it.get("page_url") or "", False, 15)
+                        _pu = it.get("page_url") or ""
+                        j = _ig_ytdlp(_pu, False, 15, cookie=_ig_cookie_path() if _IG_STORY_ONE_RE.search(_pu) else "")
                         au = _ig_audio_url(j) if j else ""
                     if au:
                         apath = os.path.join(tmpdir, "ig_audio.m4a")
@@ -51789,7 +52004,9 @@ def _ig_fetch_item(it: dict, audio_url: str, deadline: float) -> dict | None:
                             _ig_rm(apath)
                 # اگر صدا جدا نشد/لینک صدا نبود، yt-dlp خودش فایل کاملِ باصدا می‌گیرد؛ فایل بی‌صدا ارسال نمی‌شود.
                 if not _ig_file_has_audio(vpath) and _IG_HD:
-                    full = _ig_ytdlp_download(it.get("page_url") or "", tmpdir)
+                    _pu = it.get("page_url") or ""
+                    full = _ig_ytdlp_download(_pu, tmpdir,
+                                              cookie=_ig_cookie_path() if _IG_STORY_ONE_RE.search(_pu) else "")
                     if full and full.get("path"):
                         if os.path.abspath(full["path"]) != os.path.abspath(vpath):
                             _ig_rm(vpath)
@@ -52665,6 +52882,16 @@ def handle_flow_cookie_doc(msg: types.Message):
 
 @bot.message_handler(
     chat_types=["private"],
+    content_types=["document"],
+    func=lambda m: bool(m.from_user) and m.from_user.id == ADMIN_ID
+                   and (get_admin_state() or {}).get("state") == "ig_cookies",
+)
+def handle_ig_cookie_doc(msg: types.Message):
+    _handle_admin_ig_cookies(msg)
+
+
+@bot.message_handler(
+    chat_types=["private"],
     func=lambda m: bool(m.from_user) and m.from_user.id == ADMIN_ID,
 )
 def handle_pv_message(msg: types.Message):
@@ -52710,8 +52937,8 @@ def handle_pv_message(msg: types.Message):
     if st == "flow_cookies":
         _handle_admin_flow_cookies(msg)
         return
-    if st == "flow_endpoint":
-        _handle_admin_flow_endpoint(msg)
+    if st == "ig_cookies":
+        _handle_admin_ig_cookies(msg)
         return
     if st == "flow_service":
         _handle_admin_flow_service(msg)
@@ -78261,6 +78488,20 @@ def _build_admin_stats_view() -> tuple:
 def handle_admin_cb(call: types.CallbackQuery):
     data = call.data
 
+    if data == "adm:igck:set":
+        set_admin_state("ig_cookies", {"mid": call.message.message_id})
+        kb = InlineKeyboardMarkup()
+        kb.add(btn("◄ لغو", callback_data="adm:igck:cancel", style="danger"))
+        bot.send_message(call.message.chat.id, "🍪 کوکی اینستاگرام را بفرست: فایل JSON یا Netscape (یا متن آن).",
+                         reply_markup=kb)
+        bot.answer_callback_query(call.id)
+        return
+    if data == "adm:igck:cancel":
+        clear_admin_state()
+        bot.edit_message_text("لغو شد.", call.message.chat.id, call.message.message_id)
+        bot.answer_callback_query(call.id)
+        return
+
     try:
         if _glim_cb(call):               # بخش «مدیریت محدودیت‌ها» (adm:gl:...)
             return
@@ -78412,53 +78653,13 @@ def handle_admin_cb(call: types.CallbackQuery):
         kb = InlineKeyboardMarkup()
         kb.add(btn("◄ بازگشت / لغو", callback_data="adm:flow", style="danger"))
         bot.edit_message_text(
-            "🍪 <b>کوکی گوگل فلو</b>\n\n"
-            "در مرورگر وارد <code>flow.google.com</code> شو، DevTools را باز کن و کوکی‌ها را بگیر.\n"
-            "می‌توانی کوکی را به‌صورت <b>فایل JSON</b> (مثلاً <code>flow.json</code>) آپلود کنی "
-            "یا متنش را بفرستی — هر دو پذیرفته می‌شود:\n"
-            "• JSON آرایه‌ای <code>[{\"name\":..,\"value\":..,\"domain\":..}, ...]</code>\n"
-            "• JSON نقشهٔ ساده <code>{\"SID\":\"..\",\"SAPISID\":\"..\"}</code>\n"
-            "• رشتهٔ سرآیند <code>SID=..; SAPISID=..; __Secure-1PSID=..</code>\n\n"
-            "⚠️ کوکی = دسترسی کامل به اکانت گوگلت. فقط اینجا (پیوی ادمین) بفرست؛ پیام/فایل بعد از خواندن پاک می‌شود.",
+            "🍪 <b>آپلود کوکی گوگل فلو</b>\n\n"
+            "فایل JSON خروجی مرورگر را بفرست. اسم فایل اسم اکانت می‌شود (مثلاً <code>cookies.json</code>).\n\n"
+            "⚠️ کوکی = دسترسی کامل به اکانت گوگل. فقط همین‌جا بفرست؛ پیام بعد از خواندن پاک می‌شود.",
             call.message.chat.id, call.message.message_id,
             reply_markup=kb, parse_mode="HTML",
         )
-
-    elif data == "adm:flow:set_endpoint":
-        set_admin_state("flow_endpoint", {"mid": call.message.message_id})
-        kb = InlineKeyboardMarkup()
-        kb.add(btn("◄ بازگشت / لغو", callback_data="adm:flow", style="danger"))
-        bot.edit_message_text(
-            "🔗 <b>اندپوینت فلو</b>\n\n"
-            "آدرس کاملِ درخواستِ ساخت ویدیو را بفرست — همان URL که در تب Network هنگام ساخت "
-            "یک ویدیو در فلو دیده می‌شود (معمولاً یک POST).\n"
-            "مثال (ساختارش در فلو ممکن است فرق کند):\n"
-            "<code>https://flow.google.com/_/FlowUi/data/batchexecute</code>\n\n"
-            "برای لغو «بازگشت» را بزن.",
-            call.message.chat.id, call.message.message_id,
-            reply_markup=kb, parse_mode="HTML",
-        )
-
-    elif data == "adm:flow:test":
-        clear_admin_state()
-        if not _HAS_FLOW:
-            bot.answer_callback_query(call.id, "ماژول flow_service نصب نیست", show_alert=True)
-            return
-        ck = _flow_cookies_raw()
-        if not ck:
-            bot.answer_callback_query(call.id, "اول کوکی را ثبت کن", show_alert=True)
-            return
-        try:
-            st = _flow.status(ck, authuser=_flow_authuser())
-            ok = bool(st.get("ok"))
-            det = st.get("detail") or ""
-            bot.answer_callback_query(
-                call.id, ("✅ " if ok else "❌ ") + f"{det} (HTTP {st.get('http')}) — {st.get('count')} کوکی",
-                show_alert=True,
-            )
-        except Exception as e:
-            bot.answer_callback_query(call.id, f"❌ خطا: {_fs_safe_err(e)}", show_alert=True)
-        return
+        bot.answer_callback_query(call.id)
 
     elif data == "adm:flow:clear":
         clear_admin_state()
