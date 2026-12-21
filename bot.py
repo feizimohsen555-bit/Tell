@@ -50773,9 +50773,6 @@ def _ig_session_diagnose(netscape: str) -> str:
     if verdict == "checkpoint":
         _ig_ck_notify("checkpoint", "⚠️ <b>اینستاگرام تأیید امنیتی (checkpoint) می‌خواهد.</b>\n"
                       "کوکی حذف نشد. در مرورگر وارد همان اکانت شو و تأیید را انجام بده؛ اگر درست نشد کوکی جدید بفرست.")
-    if verdict == "html":
-        _ig_ck_notify("html", "⚠️ <b>کوکی اینستاگرام احتمالاً کار نمی‌کند.</b>\n"
-                      "اینستاگرام به‌جای داده صفحهٔ وب برگرداند. کوکی را حذف نکردم؛ یک کوکی تازه بفرست.")
     _IG_CK_PROBE.update(sess=sess, ts=time.time(), verdict=verdict)
     return verdict
 
@@ -50789,6 +50786,68 @@ def _ig_cookie_after_fail(label: str, run: str, netscape: str, stderr, why: str)
     if why == "private":
         logger.warning(f"[INSTAGRAM] {label} تشخیص: verdict={_ig_session_diagnose(netscape)} "
                        "(ok یعنی کوکی سالم است و مشکل از استخراج/دسترسی محتواست)")
+
+
+def _ig_media_items(m: dict) -> list:
+    """یک رسانهٔ خامِ اینستاگرام (تکی یا کاروسل) ← فهرستِ آیتمِ قابلِ دانلود."""
+    if m.get("carousel_media"):
+        return [it for child in m["carousel_media"] for it in _ig_media_items(child)]
+    images = (m.get("image_versions2") or {}).get("candidates") or []
+    videos = m.get("video_versions") or []
+    thumb = images[0].get("url", "") if images else ""
+    best = max(videos, key=lambda v: (v.get("width") or 0) * (v.get("height") or 0)) if videos else \
+        (images[0] if images else {})
+    if not best.get("url"):
+        return []
+    return [{"type": "video" if videos else "image", "url": best["url"],
+             "width": int(best.get("width") or 0), "height": int(best.get("height") or 0),
+             "duration": float(m.get("video_duration") or 0), "thumbnail": thumb, "audio_url": ""}]
+
+
+def _ig_find_media(body: str, mid: str) -> dict:
+    """رسانهٔ با شناسهٔ mid را در JSONهای داخلِ HTML پیدا می‌کند؛ نبود ⇒ {}."""
+    for block in re.findall(r'<script type="application/json"[^>]*>(.*?)</script>', body or "", re.S):
+        if mid not in block:
+            continue
+        try:
+            stack = [json.loads(block)]
+        except ValueError:
+            continue
+        while stack:
+            node = stack.pop()
+            if isinstance(node, list):
+                stack.extend(node)
+            elif isinstance(node, dict):
+                if (mid in (str(node.get("pk")), str(node.get("id")).split("_")[0])
+                        and (node.get("video_versions") or node.get("image_versions2")
+                             or node.get("carousel_media"))):
+                    return node
+                stack.extend(node.values())
+    return {}
+
+
+def _ig_story_page_items(url: str, mid: str, netscape: str) -> list:
+    """راهِ جایگزین برای باگِ yt-dlp (#17755): استوری از دادهٔ داخلِ خودِ صفحه خوانده می‌شود."""
+    if not url or not mid.isdigit() or not netscape or _ig_ck_session(netscape)[0] in _ig_ck_dead():
+        return []
+    try:
+        pairs = {r[5]: r[6] for r in _ig_ck_rows(netscape) if _ig_ck_is_ig(r[0])}
+        r = requests.get(url, timeout=15, allow_redirects=False, headers={
+            "User-Agent": _IG_UA_BROWSER, "Accept-Language": "en-US,en;q=0.9",
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Sec-Fetch-Dest": "document", "Sec-Fetch-Mode": "navigate", "Sec-Fetch-Site": "none",
+            "Cookie": "; ".join(f"{k}={v}" for k, v in pairs.items()),
+        })
+        body = r.text or ""
+        media = _ig_find_media(body, mid) if r.status_code == 200 else {}
+        uid = pairs.get("ds_user_id", "")
+        loc = (r.headers.get("Location") or "").split("?")[0]
+        logger.info(f"[INSTAGRAM] استوری/صفحه | HTTP {r.status_code} | len={len(body)} "
+                    f"viewer_in_page={bool(uid) and uid in body} found={bool(media)} redirect={loc[:80] or '-'}")
+        return _ig_media_items(media) if media else []
+    except Exception as e:
+        logger.warning(f"[INSTAGRAM] استوری/صفحه ناموفق: {type(e).__name__}")
+        return []
 
 
 def _ig_story_api_items(mid: str, netscape: str) -> list:
@@ -50805,16 +50864,7 @@ def _ig_story_api_items(mid: str, netscape: str) -> list:
         except ValueError:
             logger.warning(f"[INSTAGRAM] استوری/API پاسخ JSON نبود | {_ig_resp_brief(r)}")
             return []
-        images = (m.get("image_versions2") or {}).get("candidates") or []
-        videos = m.get("video_versions") or []
-        thumb = images[0].get("url", "") if images else ""
-        best = max(videos, key=lambda v: (v.get("width") or 0) * (v.get("height") or 0)) if videos else \
-            (images[0] if images else {})
-        if not best.get("url"):
-            return []
-        return [{"type": "video" if videos else "image", "url": best["url"],
-                 "width": int(best.get("width") or 0), "height": int(best.get("height") or 0),
-                 "duration": float(m.get("video_duration") or 0), "thumbnail": thumb, "audio_url": ""}]
+        return _ig_media_items(m)
     except Exception as e:
         logger.warning(f"[INSTAGRAM] استوری/API ناموفق: {type(e).__name__}")
         return []
@@ -51111,7 +51161,7 @@ def _ig_story_cookie_items(info: dict, cookie: str) -> list:
             it["audio_url"] = au
             items.append(it)
     if not items and mid:
-        items = _ig_story_api_items(mid, netscape)
+        items = _ig_story_api_items(mid, netscape) or _ig_story_page_items(target, mid, netscape)
     items = items[:_IG_MAX_ITEMS]
     for i, it in enumerate(items):
         it["name"] = (f"instagram_{info.get('shortcode') or user or 'story'}_{i + 1}."
@@ -51141,6 +51191,36 @@ def _ig_post_cookie_items(info: dict, url: str, cookie: str) -> list:
     return items
 
 
+def _ig_code_to_pk(code: str) -> str:
+    """کدِ پست/ریل ← شناسهٔ عددی. کدِ پیج‌های خصوصی بلندتر است و 28 حرفِ آخرش جزوِ شناسه نیست."""
+    abc = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+    code = code[:-28] if len(code) > 28 else code
+    n = 0
+    for ch in code:
+        if ch not in abc:
+            return ""
+        n = n * 64 + abc.index(ch)
+    return str(n) if n else ""
+
+
+def _ig_post_direct_items(info: dict, url: str, cookie: str) -> list:
+    """پست/ریل وقتی yt-dlp چیزی نداد: اول API اینستاگرام، بعد دادهٔ داخلِ صفحه."""
+    mid = _ig_code_to_pk(str(info.get("shortcode") or ""))
+    try:
+        with open(cookie, "r", encoding="utf-8") as fh:
+            netscape = fh.read()
+    except OSError:
+        return []
+    page = _ig_clean_post_url(url)
+    items = (_ig_story_api_items(mid, netscape) or _ig_story_page_items(page, mid, netscape))[:_IG_MAX_ITEMS]
+    for i, it in enumerate(items):
+        it["name"] = (f"instagram_{info.get('shortcode') or 'post'}_{i + 1}."
+                      + ("mp4" if it.get("type") == "video" else "jpg"))
+        it["page_url"] = page
+        it["cover"] = False
+    return items
+
+
 def _ig_cookie_fallback(url: str) -> list:
     """مرحلهٔ ۲ دانلودر — فقط وقتی مرحلهٔ بدون کوکی مدیای قابل‌استفاده نداد. نبودِ فایل کوکی ⇒ []."""
     info = _ig_parse(url)
@@ -51157,13 +51237,13 @@ def _ig_cookie_fallback(url: str) -> list:
     if not cookie:
         return []
     if info.get("kind") == "post":                 # عکس / کاروسل / ویدیو: همه از متادیتای پست
-        return _ig_post_cookie_items(info, url, cookie)
+        return _ig_post_cookie_items(info, url, cookie) or _ig_post_direct_items(info, url, cookie)
     outdir = _ig_tmpdir()
     full = _ig_ytdlp_download(url, outdir, timeout=max(30, _IG_DL_BUDGET), cookie=cookie) if outdir else None
     if full:
         return [full]
     _ig_rmtree(outdir)
-    return []
+    return _ig_post_direct_items(info, url, cookie)
 
 
 def _ig_reel_image_guard(items: list, cover: list, kind: str) -> tuple:
