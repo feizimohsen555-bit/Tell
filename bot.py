@@ -30369,6 +30369,33 @@ def _web_query_from(user_text: str, reply_ctx: str = "", history=None) -> str:
     return t[:200]
 
 
+# «میگم سرچ کن مسیر دقیقشو بده»: خودِ پیام موضوعی ندارد؛ موضوع همان سؤالِ قبلیِ کاربر است
+_WEB_AGAIN_RE = re.compile(r"سرچ ?(?:کن|بزن)|گوگل ?کن|برو بگرد")
+_WEB_AGAIN_FILLER = frozenset(
+    "نخود میگم گفتم خو خب سرچ گوگل برو بگرد کن بزن بده بگو مسیر مسیرش مسیرشو دقیق دقیقش دقیقشو دقیقا دوباره باز "
+    "یه یک بار رو را و از تو توی لطفا درست کامل کاملش کاملشو اینو اونو همینو کونی کثافت لعنتی دیگه حالا".split())
+
+
+def _web_again_words(text: str) -> list:
+    return [w for w in re.findall(r"\w+", _ai_norm_fa(text or "")) if len(w) > 1 and w not in _WEB_AGAIN_FILLER]
+
+
+def _web_is_again(text: str) -> bool:
+    return bool(_WEB_AGAIN_RE.search(_ai_norm_fa(text or ""))) and len(_web_again_words(text)) <= 1
+
+
+def _web_prev_question(reply_ctx: str = "", history=None) -> str:
+    """آخرین پیامِ موضوع‌دارِ کاربر در تاریخچه یا زنجیرهٔ ریپلای (پیام‌های خودِ ربات و «سرچ کن»های قبلی نه)."""
+    msgs = [str(h.get("content") or "") for h in (history or []) if isinstance(h, dict) and h.get("role") == "user"]
+    if not msgs:
+        msgs = [m.group(2) for m in re.finditer(r"(?m)^• ([^:\n]*): (.+)$", reply_ctx or "")
+                if not re.search(r"نخود|nokhud|ربات|خودت", m.group(1), re.I)]
+    for c in reversed(msgs):
+        if len(_web_again_words(c)) >= 2 and not _web_is_again(c):
+            return c[:200]
+    return ""
+
+
 def _build_web_context(user_text: str, reply_ctx: str = "", q_hint: str = "", fresh=None, history=None) -> str:
     """نتایج جستجوی وب → بلوک متنی برای پرامپت سیستم (رشتهٔ خالی = چیزی پیدا نشد/خاموش).
     q_hint = کوئریِ جستجوی ساخته‌شده توسط مدل تشخیص نیت (کوتاه و هدفمند؛ بهتر از جملهٔ خام کاربر)،
@@ -30376,6 +30403,11 @@ def _build_web_context(user_text: str, reply_ctx: str = "", q_hint: str = "", fr
     if not (_WEB_DDG_ON and _web_search_available()):
         return ""
     q = re.sub(r"\s+", " ", (q_hint or "")).strip(" \t\n،,:؛;؟?!.-«»\"'")[:160]
+    if _web_is_again(user_text) and len(_web_again_words(q)) < 2:
+        _prev = _web_prev_question(reply_ctx, history)
+        if _prev:
+            q = (_web_query_from(_prev) + " مسیر دقیق").strip()[:160]
+            logger.info(f"[WEB-DDG] درخواست سرچِ دوباره ← موضوع از سؤال قبلی | q={q[:60]!r}")
     if len(q) < 3:
         q = _web_query_from(user_text, reply_ctx, history)
     if len(q) < 3:
@@ -35400,6 +35432,9 @@ def ask_chand_ai(
             system += "\n\n" + (web_ctx[:3500] if compact else web_ctx)
         elif _web_wanted and not sports_ctx:
             system += "\n\n" + _WEB_FAIL_NOTE
+        if _web_wanted and _web_is_again(user_text):
+            system += ("\n\nکاربر جواب قبلی را کافی ندانسته: همان متن را تکرار نکن. مسیر را مرحله‌به‌مرحله و فقط از نتایج "
+                       "همین جستجو بگو؛ اگر نتایج کافی نبود صادقانه بگو پیدا نکردی.")
         _gc_txt = ""
         _GC_MK = "\x00GC\x00"
         if group_ctx:
@@ -50266,6 +50301,10 @@ def _ig_html_items(code: str, kind: str = "post", until: float = 0.0) -> list:
                 _ig_note_fail(code, why)
                 logger.info(f"[INSTAGRAM] html-fallback {full[:70]} → HTTP {getattr(r, 'status_code', 0)} | reason={why}")
                 return None
+            if "/accounts/login" in str(getattr(r, "url", "") or ""):   # صفحهٔ ورود ⇒ رسانه نیست؛ نوبتِ کوکی
+                _ig_note_fail(code, "private")
+                logger.info(f"[INSTAGRAM] html-fallback {full[:70]} → صفحهٔ ورود | reason=private")
+                return None
             t = r.text or ""
             mv = None
             for _pat in (r'<meta[^>]+property=["\']og:video(?::secure_url)?["\'][^>]+content=["\']([^"\']+)',
@@ -50293,6 +50332,9 @@ def _ig_html_items(code: str, kind: str = "post", until: float = 0.0) -> list:
                     or re.search(r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+property=["\']og:image["\']', t, re.I)
                 if mo:
                     imgs.append(_html.unescape(mo.group(1)))
+            # لوگو/فایلِ ثابتِ اینستاگرام و عکسِ پروفایل (-19) خودِ پست نیست؛ اگر قبول شود مرحلهٔ کوکی اجرا نمی‌شود
+            imgs = [u for u in imgs
+                    if not re.search(r"static\.cdninstagram\.com|/rsrc\.php|/static/images/|/t\d+\.\d+-19/", u)]
             if imgs and not state["video_page"]:
                 return [{"type": "image", "url": u, "width": 0, "height": 0, "duration": 0.0, "thumbnail": u}
                         for u in imgs[:_IG_MAX_ITEMS]]
@@ -50849,8 +50891,25 @@ def _ig_resolve(url: str, cancel=None) -> tuple:
     code = info.get("shortcode") or ""
     items, caption, audio, src = [], "", "", ""
     if kind in ("story", "highlight"):
-        items, caption, audio = _ig_collect_story(info, work_url)
-        src = "story"
+        # استوری/هایلایت بدون لاگین در دسترس نیست ⇒ embed/آینه/بدون‌کوکی امتحان نمی‌شود
+        if cancel is not None and cancel.is_set():
+            return [], "", ""
+        cookie = _ig_cookie_path()
+        if not cookie:
+            _ig_note_fail(url, "private")
+            logger.warning(f"[INSTAGRAM] استوری: فایل کوکی (coookie) موجود/معتبر نیست | reason=private | {work_url[:90]}")
+            return [], "", ""
+        target = (f"https://www.instagram.com/stories/highlights/{code}/" if kind == "highlight"
+                  else f"https://www.instagram.com/stories/{info.get('username') or ''}/")
+        _IG_FAIL_WHY.pop(target, None)      # دلیلِ اجرای قبلی روی این نتیجه اثر نگذارد
+        logger.info(f"[INSTAGRAM] استوری با کوکی (coookie) → yt-dlp --cookies | {work_url[:90]} | target={target}")
+        items = _ig_story_cookie_items(info, cookie)
+        src = "cookie"
+        if not items:
+            why = _IG_FAIL_WHY.get(target) or "no_media"
+            _ig_note_fail(url, why)         # reason واقعی yt-dlp به لینکِ اصلی منتقل شود
+            logger.warning(f"[INSTAGRAM] استوری با کوکی دریافت نشد | reason={why} | احتمالاً منقضی (بیش از ۲۴ ساعت) "
+                           f"یا خصوصی؛ اگر yt-dlp خطا داده باشد خط ERROR: آن بالاتر ثبت شده | {work_url[:90]}")
     else:
         _t_embed = time.monotonic()
         sm = None if (cancel is not None and cancel.is_set()) else _ig_embed_media(code, kind, t_end)
@@ -51794,8 +51853,8 @@ def _ig_job(msg, url: str, wait_msg) -> None:
                 _IG_SRC[url] = "ytdlp-file"
             else:
                 _ig_rmtree(_fb_dir)
-        ck_tried = False
-        if not items or all(i.get("cover") for i in items):       # مرحلهٔ ۲: کوکی
+        ck_tried = _ig_parse(url).get("kind") in ("story", "highlight")   # استوری: کوکی داخلِ _ig_resolve اجرا شده
+        if not ck_tried and (not items or all(i.get("cover") for i in items)):       # مرحلهٔ ۲: کوکی
             ck_tried = True
             _ck = _ig_cookie_fallback(url)
             if _ck:
@@ -52139,11 +52198,19 @@ def _webpic_job(question: str, web_q: str, reply_ctx: str, chat_id, hist=None, a
         return None
 
 
+_WEBPIC_HOWTO_RE = re.compile(
+    r"(?:چطور(?:ی)?|چجوری|چه ?جوری)\b.{0,60}?(?:کنم|کنیم|کنی|بشه|میشه|می ?شه|می ?تون)|تنظیمات|مسیر ?دقیق|مسیرش|مراحل|آموزش|"
+    r"how to|settings", re.I)
+
+
 def _webpic_begin(question: str, web_q: str = "", reply_ctx: str = "", hist=None) -> None:
     """هر جا که جوابی با سرچ وب ساخته می‌شود صدا زده می‌شود: سرچ و دانلود عکس هم‌زمان با ساخت جواب شروع می‌شود (هزینهٔ زمانی ≈ صفر).
     فقط داخل کار پاسخ گروه فعال است (ctx در _answer_and_send ساخته می‌شود) و برای هر جواب فقط یک‌بار."""
     ctx = getattr(_WEBPIC_TL, "ctx", None)
     if not _PINWEB_ON or ctx is None or ctx.get("job") is not None or ctx.get("taken"):
+        return
+    # آموزش/تنظیمات/«سرچ کن مسیرش»: عکسِ تصادفیِ پینترست گمراه‌کننده است
+    if _WEBPIC_HOWTO_RE.search(f"{question} {web_q}") or _web_is_again(question):
         return
     try:
         ctx["job"] = _WEBPIC_POOL.submit(_webpic_job, question, web_q, reply_ctx, ctx.get("chat_id"), hist, ctx.get("asker") or "")
