@@ -50795,6 +50795,8 @@ def _ig_http_reason(status) -> str:
 def _ig_classify(text: str) -> str:
     """متن خطای yt-dlp / HTTP → private | rate | http_403 | timeout | gone | no_media | ''."""
     t = (text or "").lower()
+    if "empty media response" in t:      # yt-dlp چیزی نگرفت؛ دلیلش معلوم نیست (الزاماً خصوصی نیست)
+        return "no_media"
     if any(k in t for k in ("login required", "log in", "logged-in", "logged in", "sign in", "private",
                             "empty media response", "restricted", "--cookies", "age-restricted")):
         return "private"
@@ -50909,6 +50911,71 @@ def _ig_find_media_node(obj):
     return None
 
 
+_IG_GQL_DOC_ID = (os.environ.get("INSTAGRAM_GQL_DOC_ID", "") or "27130156389949648").strip()   # اینستاگرام گاهی عوضش می‌کند
+_IG_GQL_STATE = {"lsd": "", "cookies": {}, "ts": 0.0}
+_IG_WALL = TTLCache(maxsize=400, ttl=180)          # کد → صفحه‌های بدون لاگین به صفحهٔ ورود رفتند
+_IG_YTDLP_FAILED = TTLCache(maxsize=400, ttl=180)  # لینک → yt-dlp بدون کوکی همین حالا شکست خورده
+
+
+def _ig_gql_media(code: str) -> dict | None:
+    """پست/ریلِ عمومی با همان کوئری GraphQL مهمانِ yt-dlp، داخلِ همین پروسه (نیازمند curl_cffi)."""
+    pk = _ig_code_to_pk(code) if code else ""
+    if _cffi is None or not pk:
+        return None
+    st = _IG_GQL_STATE
+    try:
+        ses = _cffi.Session(impersonate="chrome")
+        lsd = st["lsd"]
+        if lsd and time.time() - st["ts"] < 1800:
+            ses.cookies.update(st["cookies"])
+        else:
+            page = ses.get("https://www.instagram.com/", timeout=8).text or ""
+            m = (re.search(r'\["LSD",\[\],\{"token":"([^"]+)"', page)
+                 or re.search(r'id="__eqmc"[^>]*>[^<]*?"l":"([^"]+)"', page))
+            if not m:
+                logger.info("[INSTAGRAM] graphql: توکن LSD در صفحهٔ اصلی نبود")
+                return None
+            lsd = m.group(1)
+            st.update(lsd=lsd, cookies=dict(ses.cookies.get_dict()), ts=time.time())
+        headers = {"X-IG-App-ID": "936619743392459", "X-ASBD-ID": "359341", "X-IG-WWW-Claim": "0",
+                   "Origin": "https://www.instagram.com", "Accept": "*/*"}
+        try:
+            ruling = ses.get("https://www.instagram.com/api/v1/web/get_ruling_for_content/",
+                             params={"content_type": "MEDIA", "target_id": pk}, headers=headers, timeout=8).json()
+        except ValueError:
+            ruling = {}
+        ruling = ruling if isinstance(ruling, dict) else {}
+        csrf = ses.cookies.get("csrftoken")
+        if csrf and ruling.get("status") == "ok":
+            headers["X-CSRFToken"] = csrf
+        headers.update({"X-FB-Friendly-Name": "PolarisLoggedOutDesktopWWWPostRootContentQuery",
+                        "X-FB-LSD": lsd, "X-Requested-With": "XMLHttpRequest",
+                        "Referer": f"https://www.instagram.com/p/{code}/"})
+        r = ses.post("https://www.instagram.com/api/graphql", headers=headers, timeout=10, data={
+            "lsd": lsd, "fb_api_caller_class": "RelayModern",
+            "fb_api_req_friendly_name": "PolarisLoggedOutDesktopWWWPostRootContentQuery",
+            "server_timestamps": "true", "variables": json.dumps({"media_id": pk}, separators=(",", ":")),
+            "doc_id": _IG_GQL_DOC_ID})
+        try:
+            body = r.json()
+        except ValueError:
+            body = {}
+        media = (((body.get("data") or {}).get("xig_polaris_media") or {}).get("if_not_gated_logged_out")
+                 if isinstance(body, dict) else None)
+        if isinstance(media, dict) and media:
+            return media
+        why = f"{ruling.get('title') or ''} {ruling.get('description') or ''}".strip()
+        logger.info(f"[INSTAGRAM] graphql ← HTTP {r.status_code} بدون رسانه | ruling={why[:160]!r}")
+        if "Restricted" in why:            # محدودیت سنی/محتوا: بدون لاگین نمی‌شود
+            _ig_note_fail(code, "private")
+        else:
+            st["ts"] = 0.0                 # شاید توکن کهنه است
+    except Exception as e:
+        st["ts"] = 0.0
+        logger.info(f"[INSTAGRAM] graphql ناموفق: {type(e).__name__}")
+    return None
+
+
 def _ig_embed_media(code: str, kind: str = "post", until: float = 0.0) -> dict | None:
     """دادهٔ خامِ پست از صفحهٔ embed اینستاگرام (بدون ورود به حساب). خطای گذرا (429/5xx/قطعی) یک بار دوباره امتحان می‌شود."""
     if not code:
@@ -50946,6 +51013,10 @@ def _ig_embed_media(code: str, kind: str = "post", until: float = 0.0) -> dict |
                     continue
                 if st == 429:
                     _ig_note_fail(code, "rate")
+                if "/accounts/login" in str(getattr(r, "url", "") or ""):   # دیوار ورود: بقیهٔ مسیرها هم همین‌اند
+                    _IG_WALL[code] = True
+                    logger.info(f"[INSTAGRAM] embed {p} → صفحهٔ ورود؛ توقف")
+                    return None
                 if st == 404:
                     n404 += 1
                 if st != 200:
@@ -50990,12 +51061,12 @@ def _ig_html_items(code: str, kind: str = "post", until: float = 0.0) -> list:
     base = "https://www.instagram.com"
     seg = "reel" if kind == "reel" else ("tv" if kind == "tv" else "p")
     pages = [f"/{seg}/{code}/embed/captioned/", f"/{seg}/{code}/embed/", f"/{seg}/{code}/"]
-    mirrors = [f"https://ddinstagram.com/{seg}/{code}/"]
+    mirrors = []     # ddinstagram دیگر DNS ندارد
     state = {"video_page": False}
     keep = []        # ریل/IGTV: اگر فقط عکس (کاور) پیدا شد نگه دار ولی بقیهٔ مسیرها را هم برای ویدیو امتحان کن
 
     def _scan(full: str, ua: str):
-        if until and time.monotonic() > until:
+        if (until and time.monotonic() > until) or _IG_WALL.get(code):
             return None
         try:
             r = _FAST_HTTP.get(full, headers={"User-Agent": ua, "Accept-Language": "en-US,en;q=0.9"},
@@ -51006,8 +51077,8 @@ def _ig_html_items(code: str, kind: str = "post", until: float = 0.0) -> list:
                 logger.info(f"[INSTAGRAM] html-fallback {full[:70]} → HTTP {getattr(r, 'status_code', 0)} | reason={why}")
                 return None
             if "/accounts/login" in str(getattr(r, "url", "") or ""):   # صفحهٔ ورود ⇒ رسانه نیست؛ نوبتِ کوکی
-                _ig_note_fail(code, "private")
-                logger.info(f"[INSTAGRAM] html-fallback {full[:70]} → صفحهٔ ورود | reason=private")
+                _IG_WALL[code] = True          # معمولاً محدودیتِ IP سرور است، نه لزوماً خصوصی بودن پست
+                logger.info(f"[INSTAGRAM] html-fallback {full[:70]} → صفحهٔ ورود")
                 return None
             t = r.text or ""
             mv = None
@@ -51552,7 +51623,7 @@ def _ig_cookie_after_fail(label: str, run: str, netscape: str, stderr, why: str)
              if ln.strip().startswith(("[instagram", "[Instagram", "[debug] [Instagram", "[debug] Command-line", "WARNING:"))]
     state = _ig_cookie_stats(run) if run else f"has_sessionid={bool(_ig_ck_session(netscape)[0])}"
     logger.warning(f"[INSTAGRAM] {label} کوکی بعد از خطا | {state} | log={' || '.join(debug[-8:])}")
-    if why == "private":
+    if why == "private" or "HTTP Error 400" in text:
         logger.warning(f"[INSTAGRAM] {label} تشخیص: verdict={_ig_session_diagnose(netscape)} "
                        "(ok یعنی کوکی سالم است و مشکل از استخراج/دسترسی محتواست)")
 
@@ -52015,12 +52086,15 @@ def _ig_cookie_fallback(url: str) -> list:
         return []
     if info.get("kind") == "post":                 # عکس / کاروسل / ویدیو: همه از متادیتای پست
         return _ig_post_cookie_items(info, url, cookie) or _ig_post_direct_items(info, url, cookie)
+    direct = _ig_post_direct_items(info, url, cookie)
+    if any(i.get("type") == "video" for i in direct):
+        return direct
     outdir = _ig_tmpdir()
     full = _ig_ytdlp_download(url, outdir, timeout=max(30, _IG_DL_BUDGET), cookie=cookie) if outdir else None
     if full:
         return [full]
     _ig_rmtree(outdir)
-    return _ig_post_direct_items(info, url, cookie)
+    return []
 
 
 def _ig_reel_image_guard(items: list, cover: list, kind: str) -> tuple:
@@ -52091,9 +52165,21 @@ def _ig_resolve(url: str, cancel=None) -> tuple:
             logger.warning(f"[INSTAGRAM] استوری با کوکی دریافت نشد | reason={why} | احتمالاً منقضی (بیش از ۲۴ ساعت) "
                            f"یا خصوصی؛ اگر yt-dlp خطا داده باشد خط ERROR: آن بالاتر ثبت شده | {work_url[:90]}")
     else:
-        _t_embed = time.monotonic()
-        sm = None if (cancel is not None and cancel.is_set()) else _ig_embed_media(code, kind, t_end)
+        _IG_WALL.pop(code, None)
+        _IG_YTDLP_FAILED.pop(url, None)
         cover = []
+        _t_gql = time.monotonic()
+        gm = None if (cancel is not None and cancel.is_set()) else _ig_gql_media(code)
+        if gm:
+            items = _ig_media_items(gm)[:_IG_MAX_ITEMS]
+            if gm.get("media_type") == 2 and not gm.get("video_versions"):
+                items = []                  # ویدیو بدون لینک فایل: کاور را به‌جایش نفرست
+            items, cover = _ig_reel_image_guard(items, cover, kind)
+            caption = str((gm.get("caption") or {}).get("text") or "").strip()
+            src = "graphql" if items else src
+        logger.info(f"[INSTAGRAM] resolve/graphql {time.monotonic() - _t_gql:.2f}s ← items={len(items)}")
+        _t_embed = time.monotonic()
+        sm = None if (items or (cancel is not None and cancel.is_set())) else _ig_embed_media(code, kind, t_end)
         if sm:
             items = _ig_items_from_media(sm)
             caption = _ig_caption(sm)
@@ -52102,10 +52188,11 @@ def _ig_resolve(url: str, cancel=None) -> tuple:
                 _cu = _ig_best_image(sm)
                 if _cu:
                     cover = [{"type": "image", "url": _cu, "width": 0, "height": 0, "duration": 0.0, "thumbnail": _cu}]
-        logger.info(f"[INSTAGRAM] resolve/embed {time.monotonic() - _t_embed:.2f}s ← items={len(items)} "
-                    f"reason={'ok' if items else _ig_fail_reason(code)}")
+        if src != "graphql":
+            logger.info(f"[INSTAGRAM] resolve/embed {time.monotonic() - _t_embed:.2f}s ← items={len(items)} "
+                        f"reason={'ok' if items else _ig_fail_reason(code)}")
         # ---- سرعت: مسیرهای سبک و بدون لاگین اول (embed → og:video/آینه) ----
-        if not items and _left() > 4:
+        if not items and not _IG_WALL.get(code) and _left() > 4:
             _t_html = time.monotonic()
             items = _ig_html_items(code, kind, t_end)
             src = "html" if items else src
@@ -52136,6 +52223,8 @@ def _ig_resolve(url: str, cancel=None) -> tuple:
                 items, cover = _ig_reel_image_guard(items, cover, kind)
                 if not caption:
                     caption = str(j.get("description") or "").strip()
+            elif _ig_fail_reason(work_url) != "timeout":
+                _IG_YTDLP_FAILED[url] = True
             logger.info(f"[INSTAGRAM] resolve/yt-dlp {time.monotonic() - _t_yt:.2f}s ← items={len(items)} "
                         f"reason={'ok' if items else _ig_fail_reason(work_url)}")
         if not items and cover:
@@ -53035,7 +53124,7 @@ def _ig_job(msg, url: str, wait_msg) -> None:
         items, caption, audio = _ig_resolve(url)
         t_meta = time.time()
         # اگر همهٔ استخراج‌گرها فقط کاور/هیچ دادند، خود yt-dlp فایل کاملِ باصدا را دانلود می‌کند.
-        if _IG_HD and (not items or all(i.get("cover") for i in items)) and (_ig_parse(url).get("kind") not in ("story", "highlight")):
+        if _IG_HD and not _IG_YTDLP_FAILED.get(url) and (not items or all(i.get("cover") for i in items)) and (_ig_parse(url).get("kind") not in ("story", "highlight")):
             logger.info(f"[INSTAGRAM] fallback فایل کامل yt-dlp شروع شد | {_ig_clean_post_url(url)[:90]}")
             _fb_dir = _ig_tmpdir()
             _fb = _ig_ytdlp_download(url, _fb_dir, timeout=max(30, _IG_DL_BUDGET)) if _fb_dir else None
