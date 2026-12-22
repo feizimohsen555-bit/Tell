@@ -5779,7 +5779,7 @@ def _ddgs_envint(key: str, default: int, lo: int, hi: int) -> int:
 
 _DDGS_CLS = None
 _DDGS_SEM = threading.Semaphore(_ddgs_envint("DDGS_CONCURRENCY", 2, 1, 8))
-_DDGS_BACKENDS = [b.strip().lower() for b in (os.environ.get("DDGS_BACKENDS", "") or "duckduckgo,brave,yahoo").split(",")
+_DDGS_BACKENDS = [b.strip().lower() for b in (os.environ.get("DDGS_BACKENDS", "") or "yahoo,duckduckgo,brave").split(",")
                   if b.strip()] or ["yahoo"]
 _DDGS_REGION = (os.environ.get("DDGS_REGION", "us-en") or "us-en").strip()
 # کوئریِ فارسی/عربی با region=us-en به نتایجِ آمریکایی/نامربوط می‌رفت ⇒ region جدا (پیش‌فرض wt-wt = بدونِ محدودیتِ منطقه)
@@ -9020,7 +9020,9 @@ def _parse_gemini_models_env() -> list:
     نکته: اگر GEMINI_MODEL_FALLBACKS در .env باشد، لیست پیش‌فرض پایین «کاملاً» نادیده گرفته می‌شود و ترتیبِ .env حاکم است؛
     اگر GEMINI_MODEL روی یک مدل lite باشد هم همان در صدر چتِ عادی می‌نشیند. عامل (Agent) به این ترتیب وابسته نیست:
     _agent_gemini_models() همیشه مدل‌های غیر-lite را قطعاً قبل از lite می‌گذارد؛ ولی اینجا برای دیدنِ ریشه یک هشدار می‌دهیم."""
-    models = _parse_model_list(
+    _own = [m.strip().strip('"').strip("'").lower() for m in _split_env_list(_env_get("GEMINI_MODELS") or "")]
+    _own = [m for m in dict.fromkeys(_own) if m.startswith("gemini")]
+    models = _own or _parse_model_list(          # GEMINI_MODELS (لیستِ کامل به ترتیب) بر دو متغیرِ پایین مقدم است
         "GEMINI_MODEL", "GEMINI_MODEL_FALLBACKS",
         # مدل‌های کامل اول (جواب دقیق‌تر)، lite فقط فالبک وقتی مدل اصلی شلوغ/کند بود.
         # 3.6 اول: همان مدلی که در نسخهٔ پایدار (bot22) عامل و پاسخ‌ها را سریع و درست می‌داد (gemini-3.5-flash فقط alias همین 3.6 بود).
@@ -9359,7 +9361,7 @@ def _err_cause(e, n: int = 110) -> str:
 
 from concurrent.futures import TimeoutError as _FutTimeout
 BOT_VERSION = "5.0.8"   # ورژن ربات؛ در پیام «ربات روشن شد» (خط دوم) نمایش داده می‌شود
-AI_BUILD = "2026-12-22-r49-webpic"   # برای اطمینان از اینکه نسخهٔ جدید روی سرور آمده؛ در لاگ [AI] start و [STARTUP] چاپ می‌شود
+AI_BUILD = "2026-12-22-r51-automodel"   # برای اطمینان از اینکه نسخهٔ جدید روی سرور آمده؛ در لاگ [AI] start و [STARTUP] چاپ می‌شود
 _AI_CALL_POOL = ThreadPoolExecutor(max_workers=48, thread_name_prefix="ai-call")
 from concurrent.futures import wait as _fut_wait, FIRST_COMPLETED as _FUT_FIRST
 
@@ -9388,6 +9390,17 @@ def _first_ok_resp(futs: list, hard_deadline: float):
     if last_resp is not None:
         return last_resp
     raise last_exc if last_exc is not None else _FutTimeout()
+
+
+def _img_hedge_model(models, model: str, key: str) -> list:
+    """[(کلید، مدلِ بعدیِ سالم)] برای وقتی مدلِ اصلیِ عکس دیر می‌کند؛ [] اگر نبود."""
+    now = time.time()
+    # اینجا سرعت مهم است: پشتیبان باید مدلِ سریع و سالم (lite) باشد، نه مدلِ کاملِ بعدی که معمولاً همان لحظه شلوغ است
+    ms = sorted((m_ for m_ in models if m_ != model), key=lambda m_: ("lite" not in m_.lower(), "3.1" not in m_))
+    for m_ in _ai_rank_models("gemini-img", ms):
+        if max(_AI_MODEL_COOLDOWN.get(("gemini-img", m_), 0), _AI_MODEL_COOLDOWN.get(("gemini-img", m_, key), 0)) <= now:
+            return [(_img_hedge_key(key, m_) or key, m_)]
+    return []
 
 
 def _img_hedge_key(cur_key: str, model: str):
@@ -9462,28 +9475,33 @@ def _ai_health_note(provider: str, model: str, ok: bool) -> None:
 
 
 def _ai_rank_models(provider: str, models) -> list:
-    """ترتیبِ تنظیم‌شده حفظ می‌شود؛ فقط مدل‌های ناسالم (حداقل ۲ خطا و کمتر از نصف موفق) به ته صف می‌روند."""
+    """ترتیبِ تنظیم‌شده حفظ می‌شود؛ مدلِ لنگ (بیش از یک‌چهارم خطا/کندی) عقب‌تر و مدلِ خراب (بیش از نصف) ته صف می‌رود."""
     now = time.time()
 
     def _sick(m_):
         with _AI_HEALTH_LOCK:
             h = [ok for ts, ok in _AI_HEALTH.get((provider, m_), ()) if now - ts < _AI_HEALTH_WIN]
         bad = h.count(False)
-        return bad >= 2 and bad * 2 > len(h)
+        return 0 if bad < 2 or bad * 4 <= len(h) else (2 if bad * 2 > len(h) else 1)
     return sorted(models, key=_sick)
 
 
+_AI_SLOW_SEC, _IMG_SLOW_SEC = 6.0, 15.0      # جوابِ درست ولی دیرتر از این هم برای رتبه‌بندی «بد» حساب می‌شود
+
+
 def _ai_raw_tracked(provider, key, model, messages, *args):
-    """_ai_http_post_raw + ثبتِ سلامتِ مدل (فقط خطاهای خودِ سرویس، نه خطای درخواستِ ما)."""
+    """_ai_http_post_raw + ثبتِ سلامتِ مدل (فقط خطا/کندیِ خودِ سرویس، نه خطای درخواستِ ما). عکس کارنامهٔ جدا دارد."""
+    vis = bool(args[3]) if len(args) > 3 else False
+    who, slow, t0 = (f"{provider}-img" if vis else provider), (_IMG_SLOW_SEC if vis else _AI_SLOW_SEC), time.time()
     try:
         r = _ai_http_post_raw(provider, key, model, messages, *args)
     except requests.exceptions.Timeout:
-        _ai_health_note(provider, model, False)
+        _ai_health_note(who, model, False)
         raise
     if r.status_code == 200:
-        _ai_health_note(provider, model, True)
+        _ai_health_note(who, model, time.time() - t0 <= slow)
     elif r.status_code in (429, 500, 502, 503, 504):
-        _ai_health_note(provider, model, False)
+        _ai_health_note(who, model, False)
     return r
 
 
@@ -9562,11 +9580,11 @@ def _ai_http_post(provider, key, model, messages, max_tokens, temperature, timeo
             _think += "(forced)"
     else:
         _think = "-"
-    fut = _AI_CALL_POOL.submit(_ai_http_post_raw if vision else _ai_raw_tracked, provider, key, model, messages, max_tokens, temperature,
+    fut = _AI_CALL_POOL.submit(_ai_raw_tracked, provider, key, model, messages, max_tokens, temperature,
                                timeout, vision, search_web, think, img_think)
     # --- درخواست پوششی (hedge) برای تحلیل عکس: اگر جواب تا IMG_HEDGE_SEC نیامد، همان مدل با یک کلید دیگر هم‌زمان
     # امتحان می‌شود و اولین جواب موفق برنده است. مدل عوض نمی‌شود، پس دقت همان است؛ فقط دُمِ تأخیر (کلید کند/صف) کوتاه می‌شود.
-    _hedge = None
+    _hedge = _hedge2 = None
     try:
         _hs = IMG_HEDGE_SEC
     except NameError:
@@ -9577,9 +9595,17 @@ def _ai_http_post(provider, key, model, messages, max_tokens, temperature, timeo
             if not _done:
                 _alt = _img_hedge_key(key, model)
                 if _alt:
-                    _hedge = _AI_CALL_POOL.submit(_ai_http_post_raw, provider, _alt, model, messages, max_tokens,
+                    _hedge = _AI_CALL_POOL.submit(_ai_raw_tracked, provider, _alt, model, messages, max_tokens,
                                                   temperature, timeout, vision, search_web, think, img_think)
                     logger.info(f"[IMG-PERF] hedge started for gemini/{model} after {time.time() - _t0:.1f}s")
+                # هنوز خبری نیست ⇒ مدلِ بعدیِ همان لیست هم شروع می‌شود (قبلاً یک جوابِ عکس تا ۳۲ ثانیه معطلِ مدلِ شلوغ می‌ماند)
+                if hedge:
+                    _done, _ = _fut_wait([x for x in (fut, _hedge) if x is not None], timeout=4.0, return_when=_FUT_FIRST)
+                    if not any(not x.exception() and x.result().status_code == 200 for x in _done):
+                        _alt_model = hedge[0][1]
+                        _hedge2 = _AI_CALL_POOL.submit(_ai_raw_tracked, provider, hedge[0][0], _alt_model, messages, max_tokens,
+                                                       temperature, timeout, vision, search_web, think, img_think)
+                        logger.info(f"[IMG-PERF] {_alt_model} هم‌زمان شروع شد ({time.time() - _t0:.1f}s)")
         except Exception as _he:
             logger.warning(f"[IMG-PERF] hedge setup failed: {type(_he).__name__}")
             _hedge = None
@@ -9587,10 +9613,12 @@ def _ai_http_post(provider, key, model, messages, max_tokens, temperature, timeo
         if hedge and not vision and cap > _AI_TEXT_HEDGE_SEC + 1.5:
             r = _text_hedge_race(fut, provider, model, hedge, cap,
                                  (messages, max_tokens, temperature, timeout, False, search_web, think, img_think))
-        elif _hedge is None:
+        elif _hedge is None and _hedge2 is None:
             r = fut.result(timeout=max(0.5, cap - (time.time() - _t0)))
         else:
-            r = _first_ok_resp([fut, _hedge], _t0 + cap)
+            r = _first_ok_resp([x for x in (fut, _hedge, _hedge2) if x is not None], _t0 + cap)
+            if _hedge2 is not None and _hedge2.done() and not _hedge2.exception() and _hedge2.result() is r:
+                r.via_model = _alt_model
     except _FutTimeout:
         logger.warning(f"[AI-CALL] {provider}/{model} HARD-CAP after {time.time() - _t0:.1f}s (cap={cap:.0f}s "
                        f"timeout={timeout} think={_think})")
@@ -36144,7 +36172,8 @@ def ask_chand_ai(
                         vision=bool(images),
                         search_web=bool(_gem_native and (provider == "gemini" or (provider == "groq" and model in GROQ_WEB_MODELS))),
                         think=("minimal" if _compact_on else None),
-                        hedge=(None if (images or _gem_native) else _text_hedge_pick(provider, models, model, key)),
+                        hedge=(None if _gem_native else _img_hedge_model(models, model, key) if images and provider == "gemini"
+                               else None if images else _text_hedge_pick(provider, models, model, key)),
                     )
                     if r.status_code == 200:
                         model = getattr(r, "via_model", None) or model
@@ -58092,10 +58121,10 @@ if IMG_THINK_LEVEL not in ("off", "minimal", "low", "medium", "high"):
     IMG_THINK_LEVEL = "medium"
 _IMG_OK_MIMES = ("image/jpeg", "image/png", "image/webp", "image/heic", "image/heif")
 # --- سرعت تحلیل عکس (بدون کم‌کردن دقت) ---
-#   IMG_HEDGE_SEC=9        اگر جمینی تا این ثانیه جواب نداد، همان مدل با کلید دیگر هم‌زمان امتحان می‌شود (0 = خاموش)
+#   IMG_HEDGE_SEC=6        اگر جمینی تا این ثانیه جواب نداد، همان مدل با کلید دیگر هم‌زمان امتحان می‌شود (0 = خاموش)
 #   IMG_FAST_MAX_SIDE=2560 عکسِ بزرگ‌تر از این (ضلع بلند) قبل از ارسال به مدل کوچک می‌شود (جمینی خودش هم همین‌قدر می‌بیند)
 #   IMG_FAST_MIN_KB=700    عکس‌های کوچک‌تر از این حجم اصلاً دست نمی‌خورند
-IMG_HEDGE_SEC = max(0.0, float(os.environ.get("IMG_HEDGE_SEC", "") or 9))
+IMG_HEDGE_SEC = max(0.0, float(os.environ.get("IMG_HEDGE_SEC", "") or 6))
 IMG_FAST_MAX_SIDE = max(1024, int(float(os.environ.get("IMG_FAST_MAX_SIDE", "") or 2560)))
 IMG_FAST_MIN_BYTES = int(float(os.environ.get("IMG_FAST_MIN_KB", "") or 700) * 1024)
 _IMG_DL_POOL = ThreadPoolExecutor(max_workers=8, thread_name_prefix="img-dl")        # دانلودِ موازیِ عکس‌های یک درخواست
@@ -58366,10 +58395,10 @@ def _img_models() -> list:
         ms = [m.strip().strip('"').strip("'") for m in _split_env_list(raw)]
         ms = [m for m in ms if m]
         if ms:
-            return ms
+            return _ai_rank_models("gemini-img", ms)
     ms = list(GEMINI_MODELS)
     ms.sort(key=lambda m: "lite" in m.lower())
-    return ms
+    return _ai_rank_models("gemini-img", ms)       # مدلِ کامل اول، مگر همین دقایق خطا/کندی داشته باشد
 
 
 def _img_of_message(m) -> list:
@@ -63210,26 +63239,16 @@ _AGENT_WARNED: set = set()
 
 
 def _agent_gemini_models() -> list:
-    """ترتیبِ مدل‌های جمینی برای عامل/ابزار: مدل‌های کامل (غیر-lite) قطعاً اول، به همان ترتیبِ GEMINI_MODELS
-    (پیش‌فرض: 3.6 بعد 3.8)؛ مدل‌های lite فقط آخرین فالبک. اگر در لیست هیچ مدلِ کاملی نبود، همان دو مدلِ کامل
-    جلوی lite گذاشته می‌شوند. چتِ عادی (بدون ابزار) به این تابع وابسته نیست."""
-    # مدلِ مخصوص عامل: AGENT_GEMINI_MODELS؛ وقتی عامل از zai جدا شده پیش‌فرض = lite سریع اول (gemini-3.5-flash-lite) و مدل کامل فالبک
-    _ov = (os.environ.get("AGENT_GEMINI_MODELS", "") or "").strip()
-    if not _ov and _ai_agent_decoupled():
-        _ov = "gemini-3.5-flash-lite,gemini-3.1-flash-lite,gemini-3.6-flash"
-    if _ov:
-        _oms = [m_.strip().lower() for m_ in _split_env_list(_ov) if m_.strip()]
-        if _oms:
-            return _oms
+    """ترتیبِ مدل‌های جمینی برای عامل/ابزار: AGENT_GEMINI_MODELS، وگرنه مدل‌های liteِ سریع اول و مدل‌های کامل پشتیبان.
+    در لاگِ سرور gemini-3.1-flash-lite ۶۸ از ۶۸ بار با میانهٔ ۰٫۷ ثانیه جواب داد و مدل‌های کامل بیشتر خطا می‌دادند.
+    ترتیبِ لحظه‌ای را _ai_rank_models از روی کارنامهٔ ۱۰ دقیقهٔ اخیر اصلاح می‌کند."""
+    _oms = [m_.strip().lower() for m_ in _split_env_list(os.environ.get("AGENT_GEMINI_MODELS", "") or "") if m_.strip()]
+    if _oms:
+        return _oms
     ms = [m for m in list(GEMINI_MODELS) if m]
-    full = [m for m in ms if "lite" not in m.lower()]
-    lite = [m for m in ms if "lite" in m.lower()]
-    if not full:
-        full = [m for m in _AGENT_FULL_DEFAULT if m not in lite]
-        if "nofull" not in _AGENT_WARNED:
-            _AGENT_WARNED.add("nofull")
-            logger.warning(f"[AGENT-MODEL] در GEMINI_MODELS مدلِ کامل نبود ({ms}) ← {full} قبل از lite امتحان می‌شوند")
-    return full + lite
+    lite = [m for m in ms if "lite" in m.lower()] or ["gemini-3.1-flash-lite", "gemini-3.5-flash-lite"]
+    lite.sort(key=lambda m: "3.1" not in m)
+    return lite + ([m for m in ms if m not in lite] or [m for m in _AGENT_FULL_DEFAULT if m not in lite])
 
 
 def _ai_light_json(system_prompt: str, user_block: str, timeout: float, max_tokens: int = 250, think: str = "minimal",
@@ -63379,9 +63398,9 @@ def _ai_light_json(system_prompt: str, user_block: str, timeout: float, max_toke
                     content = _ai_strip_think(content or "")
                     d = _light_json_extract(content)
                     if d is not None:
-                        if _agent_gem and "lite" in model.lower() and (_why or not (_ai_agent_decoupled() or (os.environ.get("AGENT_GEMINI_MODELS", "") or "").strip())):
-                            (logger.warning if _why else logger.info)(f"[AGENT-LITE] تصمیمِ عامل روی {model} (آخرین فالبک) گرفته شد؛ مدل‌های کامل چرا کنار رفتند: "
-                                           f"{' | '.join(_why) or 'در لیست مدلِ کامل نبود'}")
+                        if _agent_gem and "lite" in model.lower() and _why:
+                            logger.info(f"[AGENT-LITE] تصمیمِ عامل روی {model} گرفته شد؛ مدل‌های قبلی چرا کنار رفتند: "
+                                           f"{' | '.join(_why)}")
                         return d
                     _why.append(f"{provider}/{model}: خروجی JSON معتبر نداشت")
                     continue
@@ -66825,6 +66844,9 @@ def _song_canon_pick(rows, titles, tag_title: str = "", dur: float = 0.0, want_v
         return None
     scored.sort(key=lambda x: -x[0])
     top_sc, top = scored[0]
+    # تگِ خودِ فایل همان اسمِ درخواستی را تأیید می‌کند («Balance») ⇒ ردیفی با نامِ دیگر و مدتِ اتفاقاً نزدیک («Baazi») این فایل نیست
+    if tag_title and _song_name_sim(titles, tag_title) >= 0.85 and _song_name_sim([tag_title, *titles], top["title"]) < 0.85:
+        return None
     if dur and max(_song_name_sim(titles, top["title"]), _song_name_sim([tag_title], top["title"]) if tag_title else 0.0) < 0.85             and abs(top["dur"] - dur) > 1.0 and any(
             abs(r["dur"] - dur) <= 1.0 and _song_name_sim([top["title"]], r["title"]) < 0.85 for _s, r in scored):
         return None                                   # مدتِ فایل به آهنگِ دیگری نزدیک‌تر است
@@ -78752,7 +78774,9 @@ def _agent_cue_text(st) -> str:
     rm = getattr(st, "reply_msg", None)
     if rm is not None:
         parts.append((getattr(rm, "text", None) or getattr(rm, "caption", None) or "")[:600])
-    for m_ in list(getattr(st, "hist", None) or [])[-2:]:
+    # پیامِ کوتاه («بیشتر»، «دومی»، «همون») موضوعش در حرف‌های قبلی است ⇒ عقب‌تر هم نگاه کن
+    _back = 6 if len(str(st.question or "").split()) <= 4 else 3
+    for m_ in list(getattr(st, "hist", None) or [])[-_back:]:
         if isinstance(m_, dict):
             parts.append(str(m_.get("content") or "")[:200])
     return _ai_norm_fa(" \n".join(parts))
@@ -80288,35 +80312,14 @@ _AGENT_FAST_CHAT_ON = (os.environ.get("AGENT_FAST_CHAT", "") or "1").strip().low
 _AGENT_FAST_CHAT_RE = re.compile(
     r"(?:(?:سلام|درود|سلامی|علیک|علیک سلام|های|هی|hi|hello|hey|salam|خوبی|خوبید|خوبین|چطوری|چطورین|چطورید|چه خبر|چخبر|چه خبرا|چخبرا|"
     r"حالت چطوره|حالت خوبه|احوالت چطوره|حال و احوال|صبح بخیر|ظهر بخیر|عصر بخیر|عصرت بخیر|صبحت بخیر|روز بخیر|روزت بخیر|"
+    r"مرسی|ممنون|ممنونم|دمت گرم|شب بخیر|شبت بخیر|خدافظ|خداحافظ|"
     r"نخود|عزیزم|عزیز|جان|جون|داداش|رفیق|دوست من)(?:\s+|$))+", re.I)
-
-
-# جملهٔ خبری/احساسی یا «نظرت چیه؟» دربارهٔ متنِ ریپلای‌شده: نه ابزار می‌خواهد نه سرچ ⇒ مستقیم نویسنده (که گفتگو و ریپلای را می‌بیند)
-_AGENT_ORDER_RE = re.compile(
-    r"بفرست|فرستاد|(?<!\w)(?:بده|بدین|بدید|بدی|کن|کنش|کنید|کنین|بکن|بیار|بذار|بزار|بزن|بنویس|بگیر|بخون|ببین|بگرد|نشون|سرچ|ترجمه|معرفی|پیدا|"
-    r"دوباره|یکی ?دیگه|بعدی|ادامه|آره|اره|باشه|اوکی|بله|همون|قبلی|یادت|یادته|گفتم|گفتی|گفت|میخوام|می ?خوام|لازم|کمک|میتونی|می ?تونی|بلدی|ok|yes)(?!\w)|http|@|/", re.I)
-_AGENT_OPINION_RE = re.compile(r"(?:به )?نظرت(?: (?:چیه|چی|چیست|چی هست))?(?: (?:در ?باره|در ?مورد|راجع به)(?:ی|ش| این| همین)?)?(?: (?:چیه|چی))?")
-
-
-def _agent_plain_chat(st) -> bool:
-    q = _ai_norm_fa(st.question or "")
-    words = re.sub(r"[^\w\s]+", " ", q).split()
-    if not 1 <= len(words) <= 14 or st.has_img or st.urls or getattr(st, "allowed_urls", None) or st.__dict__.get("own_img"):
-        return False
-    rm = st.reply_msg
-    if rm is not None and (getattr(rm, "content_type", "text") or "text") != "text":
-        return False
-    if rm is not None and _AGENT_OPINION_RE.fullmatch(" ".join(words)):
-        return True
-    if _AGENT_FACTCUE_RE.search(q) or _AGENT_ORDER_RE.search(q):
-        return False
-    return not any(rx.search(q) for _n, rx in _AGENT_TOPICS)
 
 
 def _agent_fast_chat(st) -> bool:
     try:
-        if _AGENT_FAST_CHAT_ON and _agent_plain_chat(st):
-            return True
+        # عمداً فقط «فهرستِ مجاز» (سلام/احوال‌پرسی/تشکرِ خالص). r46 هر جملهٔ بدونِ کلمهٔ کلیدی را گپ حساب می‌کرد و «تتلو زندانه» یا
+        # «نفهمیدی» بدونِ فکر و سرچ جواب می‌گرفت.
         if not _AGENT_FAST_CHAT_ON or st.has_img or st.urls or st.__dict__.get("own_img"):
             return False
         if st.reply_msg is not None:
