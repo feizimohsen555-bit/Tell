@@ -5794,10 +5794,11 @@ _DDGS_RELEVANCE_ON = os.environ.get("DDGS_RELEVANCE", "1").strip().lower() not i
 _DDGS_INFO_LOGGED = False
 _DDGS_API_WARN: dict = {}
 # cooldownِ backendهای DDGS: backendی که پیاپی خطا/صفر نتیجهٔ مرتبط داد موقتاً کنار می‌رود تا اولویت به backendِ بعدی برسد
-_DDGS_BE_FAILS = _ddgs_envint("DDGS_BACKEND_FAILS", 3, 1, 20)
+_DDGS_BE_FAILS = _ddgs_envint("DDGS_BACKEND_FAILS", 2, 1, 20)
 _DDGS_BE_COOLDOWN = _ddgs_envint("DDGS_BACKEND_COOLDOWN_SEC", 300, 5, 86400)
 _DDGS_BE_STATE: dict = {}                  # backend -> {"fails": پیاپی, "until": زمانِ پایانِ cooldown}
 _DDGS_BE_LOCK = threading.Lock()
+_DDGS_PROBE_AT = [0.0, -1]                 # [زمانِ مجازِ آزمایشِ بعدی وقتی همه خراب‌اند، شمارندهٔ چرخش]
 
 
 def _ddgs_backends_active() -> list:
@@ -5805,7 +5806,14 @@ def _ddgs_backends_active() -> list:
     now = time.time()
     with _DDGS_BE_LOCK:
         act = [b for b in _DDGS_BACKENDS if _DDGS_BE_STATE.get(b, {}).get("until", 0.0) <= now]
-    return act or list(_DDGS_BACKENDS)
+        if act:
+            return act
+        # r54: همه خراب‌اند ⇒ قبلاً هر جستجو دوباره همه را امتحان می‌کرد (۵ تا ۱۵ ثانیه هدر). حالا هر ۶۰ ثانیه فقط «یک» آزمایش
+        if now < _DDGS_PROBE_AT[0]:
+            return []
+        _DDGS_PROBE_AT[0] = now + 60
+        _DDGS_PROBE_AT[1] += 1
+        return [_DDGS_BACKENDS[int(_DDGS_PROBE_AT[1]) % len(_DDGS_BACKENDS)]]
 
 
 def _ddgs_be_report(be: str, ok: bool, why: str = "") -> None:
@@ -5823,7 +5831,7 @@ def _ddgs_be_report(be: str, ok: bool, why: str = "") -> None:
         st["fails"], st["until"] = 0, time.time() + _DDGS_BE_COOLDOWN
         nxt = [b for b in _DDGS_BACKENDS if b != be and _DDGS_BE_STATE.get(b, {}).get("until", 0.0) <= time.time()]
     logger.warning(f"[WEB-DDG] backend={be} {_DDGS_BE_FAILS} بار پشت‌سرهم شکست خورد ({why}) ⇒ {_DDGS_BE_COOLDOWN}s کنار گذاشته شد"
-                   + (f"؛ اولویت با «{nxt[0]}»" if nxt else "؛ backend جایگزینی نیست (cooldown نادیده گرفته می‌شود)"))
+                   + (f"؛ اولویت با «{nxt[0]}»" if nxt else "؛ همه خراب‌اند ⇒ هر ۶۰ ثانیه فقط یک آزمایش"))
 # کلمه‌های عمومیِ آهنگ که ربط را نمی‌سنجند (نرمال‌شده: «آ»→«ا»)
 _DDGS_BOILER = frozenset(
     "دانلود اهنگ mp3 320 128 download music song songs musics موزیک میوزیک متن ترانه lyrics official audio video "
@@ -5977,7 +5985,12 @@ def _ddgs_text(query: str, max_results: int = 5, news: bool = False, tag: str = 
         logger.info(f"[WEB-DDG] backends={_DDGS_BACKENDS} region={_DDGS_REGION} region_fa={_DDGS_REGION_FA} concurrency="
                     f"{_ddgs_envint('DDGS_CONCURRENCY', 2, 1, 8)} relevance={'on' if _DDGS_RELEVANCE_ON else 'off'} "
                     f"api={'on' if _ddgs_api_configured() else 'off'} be_cooldown={_DDGS_BE_FAILS}x→{_DDGS_BE_COOLDOWN}s")
-    for be in ([None] if news else _ddgs_backends_active()):      # backendهای در cooldown کنار می‌روند
+    if news and _DDGS_BE_STATE.get("news", {}).get("until", 0.0) > time.time():
+        return []
+    _t0 = time.time()
+    for be in ([None] if news else _ddgs_backends_active()):
+        if time.time() - _t0 > 5.0:                # جستجوی کل ۵ ثانیه است؛ backendِ بعدی دیگر به کسی نمی‌رسد
+            break      # backendهای در cooldown کنار می‌روند
         _bad = ""                                  # دلیلِ شکستِ این backend در همین فراخوانی (خالی = موفق)
         for attempt in (0, 1):
             rows, err = [], None
@@ -5985,7 +5998,7 @@ def _ddgs_text(query: str, max_results: int = 5, news: bool = False, tag: str = 
                 logger.info(f"{lbl} صف انتظار DDGS پر است ⇒ رد شد q={q[:40]!r}")
                 return []
             try:
-                with cls(timeout=6) as d:            # نمونهٔ ایزوله برای همین فراخوانی
+                with cls(timeout=4) as d:            # نمونهٔ ایزوله برای همین فراخوانی
                     if news:
                         rows = d.news(q, max_results=max_results) or []
                     else:
@@ -6011,8 +6024,7 @@ def _ddgs_text(query: str, max_results: int = 5, news: bool = False, tag: str = 
             kept = _ddgs_relevant(q, rows, news)
             logger.info(f"{lbl} backend={be or 'news'} rows={len(rows)} kept={len(kept)} q={q[:50]!r}")
             if kept:
-                if be and not news:
-                    _ddgs_be_report(be, True)
+                _ddgs_be_report("news" if news else be, True)
                 return kept
             if rows and attempt == 0:                # همه نامربوط ⇒ مسمومیت؛ یک بار با نمونهٔ تازه
                 logger.warning(f"{lbl} {len(rows)} نتیجهٔ نامربوط رد شد (backend={be or 'news'}) top: "
@@ -6021,6 +6033,8 @@ def _ddgs_text(query: str, max_results: int = 5, news: bool = False, tag: str = 
                 continue
             _bad = "همه نامربوط" if rows else "صفر نتیجه"
             break
+        if news and _bad.startswith("خطا"):
+            _ddgs_be_report("news", False, _bad)
         if be and not news and _bad:                 # شکستِ پیاپی ⇒ cooldown ⇒ فراخوانی‌های بعدی مستقیم سراغ backendِ بعدی می‌روند
             _ddgs_be_report(be, False, _bad)
     return []
@@ -9361,7 +9375,7 @@ def _err_cause(e, n: int = 110) -> str:
 
 from concurrent.futures import TimeoutError as _FutTimeout
 BOT_VERSION = "5.0.8"   # ورژن ربات؛ در پیام «ربات روشن شد» (خط دوم) نمایش داده می‌شود
-AI_BUILD = "2026-12-22-r53-onemsg"   # برای اطمینان از اینکه نسخهٔ جدید روی سرور آمده؛ در لاگ [AI] start و [STARTUP] چاپ می‌شود
+AI_BUILD = "2026-12-22-r56-insta"   # برای اطمینان از اینکه نسخهٔ جدید روی سرور آمده؛ در لاگ [AI] start و [STARTUP] چاپ می‌شود
 _AI_CALL_POOL = ThreadPoolExecutor(max_workers=48, thread_name_prefix="ai-call")
 from concurrent.futures import wait as _fut_wait, FIRST_COMPLETED as _FUT_FIRST
 
@@ -15036,6 +15050,8 @@ _ICON_REPO_DEFAULT = "https://cdn.jsdelivr.net/gh/feizimohsen555-bit/iconn@main"
 ICON_REPO_BASE_URL = (os.environ.get("ICON_REPO_BASE_URL") or _ICON_REPO_DEFAULT).strip().rstrip("/")
 if ICON_REPO_BASE_URL == "-":
     ICON_REPO_BASE_URL = ""
+# r55: اسمِ فایلِ آیکون توی ریپوی خودِ کاربر با کُدِ داخلیِ ربات یکی نیست (half/quarter ← azadi_half/azadi_quarter)
+_ICON_FILE_ALIAS = {"half": "azadi_half", "quarter": "azadi_quarter"}
 
 
 def _wsrv_url(src_url: str, size: int, fmt: str = "png") -> str:
@@ -15074,7 +15090,7 @@ def _fetch_icon_from_url(ab: str, size: int):
         return ImageOps.fit(img, (size, size), Image.Resampling.LANCZOS)
 
     if ICON_REPO_BASE_URL:
-        svg_url = f"{ICON_REPO_BASE_URL}/{ab}.svg"
+        svg_url = f"{ICON_REPO_BASE_URL}/{_ICON_FILE_ALIAS.get(ab, ab)}.svg"
         if _HAS_CAIROSVG:
             try:
                 import tempfile
@@ -30008,6 +30024,132 @@ def _search_news_feeds(query: str, max_results: int = 5) -> list:
     return out
 
 
+_GSEARCH_ON = os.environ.get("WEB_GEMINI_SEARCH", "1").strip().lower() not in ("0", "false", "off", "no")
+_GSEARCH_MODELS = [m.strip() for m in (os.environ.get("WEB_GEMINI_MODELS", "") or
+                                       "gemini-3.1-flash-lite,gemini-3.5-flash-lite").split(",") if m.strip()]
+
+
+def _gsearch_rows(cand: dict, max_results: int) -> list:
+    """groundingMetadata جمینی → [{title, body, href, date, src}]؛ بدونِ منبع ⇒ [] (جوابِ حافظه‌ای پذیرفته نمی‌شود)."""
+    gm = (cand or {}).get("groundingMetadata") or {}
+    chunks = [((c or {}).get("web") or {}) for c in (gm.get("groundingChunks") or [])]
+    bodies: dict = {}
+    for sp in gm.get("groundingSupports") or []:
+        txt = re.sub(r"\s+", " ", str(((sp or {}).get("segment") or {}).get("text") or "")).strip(" *-•")
+        for i in (sp or {}).get("groundingChunkIndices") or []:
+            if txt and txt not in bodies.setdefault(i, []):
+                bodies[i].append(txt)
+    out = []
+    for i, w in enumerate(chunks):
+        body = " ".join(bodies.get(i) or [])[:700]
+        if not body or not w.get("uri"):
+            continue                                   # منبعی که هیچ جمله‌ای به آن تکیه نکرده چیزی به جواب نمی‌دهد
+        dom = str(w.get("title") or "").strip()
+        out.append({"title": body[:90], "body": body, "href": w["uri"], "date": "", "src": dom or "google"})
+    out = out[:max_results]
+    if out:                                            # لینکِ واسطهٔ گوگل ⇒ آدرسِ واقعیِ صفحه (وگرنه صفحهٔ اولِ همان سایت)
+        futs = [_WEB_ENRICH_POOL.submit(_gsearch_real_url, r["href"], r["src"]) for r in out]
+        end = time.time() + 2.0
+        for r, f in zip(out, futs):
+            try:
+                r["href"] = f.result(timeout=max(0.05, end - time.time()))
+            except Exception:
+                r["href"] = _gsearch_home(r["src"])
+    return out
+
+
+def _gsearch_home(dom: str) -> str:
+    return f"https://{dom}" if re.fullmatch(r"[\w-]+(?:\.[\w-]+)+", dom or "") else ""
+
+
+def _gsearch_real_url(uri: str, dom: str) -> str:
+    if "vertexaisearch.cloud.google.com" not in uri:
+        return uri
+    try:
+        r = requests.get(uri, allow_redirects=False, stream=True, timeout=(1.5, 1.5))
+        loc = r.headers.get("Location") or ""
+        r.close()
+        if loc.startswith("http"):
+            return loc
+    except Exception:
+        pass
+    return _gsearch_home(dom)
+
+
+def _search_gemini(query: str, max_results: int = 5, stop=None, delay: float = 0.0) -> list:
+    """جستجوی گوگل از داخلِ API جمینی (بی‌نیاز به کلیدِ جدا). فقط اگر موتورهای دیگر تا delay ثانیه چیزی نیاوردند اجرا می‌شود
+    تا سهمیه الکی خرج نشود. رد شدنِ سهمیه/پلن ⇒ ۳۰ دقیقه کنار.   .env: WEB_GEMINI_SEARCH=0 خاموش | WEB_GEMINI_MODELS=…"""
+    if not _GSEARCH_ON or not _web_eng_ok("gemini") or not _ai_keys_of("gemini"):
+        return []
+    if stop is not None and stop.wait(max(0.0, delay)):
+        return []
+    try:
+        today = calendar_today_line()
+    except Exception:
+        today = ""
+    ask = (f"{today}\nUse Google Search for this query and report what the pages say, in the language of the query. "
+           f"Give 4 to 8 short factual sentences with exact names, numbers and dates. Query: {query[:300]}")
+    quota = 0
+    for model in _GSEARCH_MODELS[:2]:
+        slot = _next_ai_slot("gemini")
+        if not slot:
+            break
+        if stop is not None and stop.is_set():
+            return []
+        try:
+            r = requests.post(AI_PROVIDERS["gemini"]["url"].format(model=model),
+                              headers={"x-goog-api-key": slot[1], "Content-Type": "application/json"},
+                              json={"contents": [{"role": "user", "parts": [{"text": ask}]}],
+                                    "tools": [{"google_search": {}}],
+                                    "generationConfig": {"maxOutputTokens": 900, "temperature": 0.1}}, timeout=(3, 7))
+        except Exception as e:
+            logger.info(f"[WEB-GEMINI] {model} خطا: {type(e).__name__}")
+            continue
+        if r.status_code != 200:
+            logger.info(f"[WEB-GEMINI] {model} status={r.status_code} :: {_err_brief(r.text)[:120]}")
+            quota += r.status_code in (400, 403, 429)
+            continue
+        try:
+            rows = _gsearch_rows(((r.json() or {}).get("candidates") or [{}])[0], max_results)
+        except Exception as e:
+            logger.info(f"[WEB-GEMINI] پاسخِ ناخوانا: {type(e).__name__}")
+            rows = []
+        logger.info(f"[WEB-GEMINI] {model} ← {len(rows)} منبع q={query[:50]!r}")
+        if rows:
+            _web_eng_report("gemini", True)
+            return rows
+        break                                          # جواب داد ولی منبعی نبود؛ مدلِ دوم هم معمولاً همین است
+    if quota >= 2:
+        with _WEB_ENG_LOCK:
+            _WEB_ENG_STATE["gemini"] = {"fails": 0, "until": time.time() + 1800}
+        logger.warning("[WEB-GEMINI] سهمیه/پلنِ جستجو اجازه نداد ⇒ ۳۰ دقیقه کنار گذاشته شد")
+    else:
+        _web_eng_report("gemini", False, "بی‌نتیجه")
+    return []
+
+
+def _search_wiki(query: str, max_results: int = 3) -> list:
+    """ویکی‌پدیا (API رسمی و بی‌کلید) → خلاصهٔ مقاله‌های مرتبط."""
+    if not _web_eng_ok("wiki"):
+        return []
+    lang = "fa" if re.search(r"[\u0600-\u06FF]", query or "") else "en"
+    try:
+        r = requests.get(f"https://{lang}.wikipedia.org/w/api.php", timeout=(2, 3), headers={"User-Agent": "TelegramBot/1.0"},
+                         params={"action": "query", "format": "json", "generator": "search", "gsrsearch": query[:250],
+                                 "gsrlimit": 3, "prop": "extracts|info", "exintro": 1, "explaintext": 1, "exchars": 500,
+                                 "exlimit": 3, "inprop": "url"})
+        if r.status_code != 200:
+            _web_eng_report("wiki", False, f"HTTP {r.status_code}")
+            return []
+        pages = sorted((((r.json() or {}).get("query") or {}).get("pages") or {}).values(), key=lambda p: p.get("index", 99))
+        _web_eng_report("wiki", True)
+        return [{"title": p.get("title") or "", "body": re.sub(r"\s+", " ", p.get("extract") or "")[:500],
+                 "href": p.get("fullurl") or "", "date": "", "src": "wikipedia"} for p in pages if p.get("extract")][:max_results]
+    except Exception as e:
+        _web_eng_report("wiki", False, type(e).__name__)
+        return []
+
+
 def _search_bing_reader(query: str, max_results: int = 5) -> list:
     """جستجوی بینگ از راهِ خواننده (r.jina.ai) — برای سرورهایی که موتورهای جستجو را بلاک می‌کنند.
 
@@ -30015,8 +30157,11 @@ def _search_bing_reader(query: str, max_results: int = 5) -> list:
     import base64
     try:
         url = "https://www.bing.com/search?adlt=strict&q=" + urllib.parse.quote(query)
-        txt = _reader_get(url, timeout=16)
+        if not _web_eng_ok("bing-reader"):
+            return []
+        txt = _reader_get(url, timeout=8)
         if not txt:
+            _web_eng_report("bing-reader", False, "خالی")
             return []
         out, seen = [], set()
         for m in re.finditer(r"\[([^\]]{2,140})\]\((https?://[^)\s]+)\)", txt):
@@ -30042,6 +30187,8 @@ def _search_bing_reader(query: str, max_results: int = 5) -> list:
                         "href": real, "date": "", "src": "bing-reader"})
             if len(out) >= max_results + 3:
                 break
+        out = _ddgs_relevant(query, out)
+        _web_eng_report("bing-reader", bool(out), "نامربوط/خالی")
         return out
     except Exception as e:
         logger.info(f"[WEB] بینگ(خواننده) خطا: {_err_cause(e)}")
@@ -30094,7 +30241,7 @@ _WEB_ENG_LAT: dict = {}                                 # نام موتور -> �
 # وزن هر موتور در ادغام RRF (SearXNG خودش چند موتور است؛ بینگ-RSS برای فارسی اغلب ضعیف‌تر است)
 _WEB_ENG_W = {"searxng": 1.6, "feeds": 1.5, "ddg": 1.0, "ddg-news": 1.0, "gnews": 1.0, "gnews-en": 1.0,
               "ddg-html": 0.9, "yahoo": 0.8, "mojeek": 0.8, "bing": 0.7, "bing-en": 0.7, "bing-music": 0.8,
-              "bing-html": 0.7, "bing-reader": 0.6}
+              "bing-html": 0.7, "bing-reader": 0.6, "gemini": 1.4, "wiki": 0.6}
 _WEB_RRF_K = 60.0
 # سؤال‌های پرنوسان (قیمت، نتیجهٔ بازی، آب‌وهوا، …) حتی بدون کلمهٔ «الان» با TTL کوتاه کش می‌شوند
 _WEB_VOLATILE_RE = re.compile(r"قیمت|نرخ|چنده|چند ?(?:تومن|تومان|دلار)|نتیجه|امتیاز|جدول|آب ?و ?هوا|هوای|وضعیت|زنده|\b(?:price|score|live|weather)\b", re.I)
@@ -30102,7 +30249,7 @@ _WEB_VOLATILE_RE = re.compile(r"قیمت|نرخ|چنده|چند ?(?:تومن|ت�
 _WEB_SOFT_DOMAINS = ("pinterest.com", "pin.it", "instagram.com", "facebook.com", "tiktok.com", "twitter.com", "x.com",
                      "youtube.com", "youtu.be", "aparat.com", "linkedin.com")
 # این‌ها در غنی‌سازی باز نمی‌شوند (لاگین/جاوااسکریپت/ریدایرکتِ خبر)
-_WEB_NOFETCH_DOMAINS = _WEB_SOFT_DOMAINS + ("news.google.com", "t.me", "telegram.me", "reddit.com")
+_WEB_NOFETCH_DOMAINS = _WEB_SOFT_DOMAINS + ("news.google.com", "vertexaisearch.cloud.google.com", "t.me", "telegram.me", "reddit.com")
 _WEB_NOFETCH_EXT = (".pdf", ".zip", ".rar", ".7z", ".mp3", ".mp4", ".mkv", ".jpg", ".jpeg", ".png", ".gif", ".webp",
                     ".apk", ".exe", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx")
 _WEB_SENT_SPLIT_RE = re.compile(r"(?<=[.!?؟۔…])\s+|\n+")
@@ -30372,6 +30519,8 @@ def _search_web_run(query: str, max_results: int, fresh: bool, event: bool, allo
     _alt = list(getattr(_DDGS_CTX, "alt", None) or [])      # نام‌های جایگزینِ همین ترد؛ به تردهای pool منتقل می‌شود
     _rn = bool(fresh or event)                              # خبر/رویداد: آستانهٔ ربط نرم‌تر (۱ کلمه)
     jobs: dict = {}
+    _plain = not (fresh or event)
+    _gstop = threading.Event()                              # موتورهای عادی جواب دادند ⇒ جستجوی جمینی اصلاً شروع نشود
     sx_f = None
     use_fb = True
     if _searx_on():
@@ -30407,10 +30556,16 @@ def _search_web_run(query: str, max_results: int, fresh: bool, event: bool, allo
             if len(_lat) >= 2 and qen.lower() != qc.lower() and re.search(r"[\u0600-\u06FF]", qc):
                 jobs["bing-en"] = _WEB_POOL.submit(_web_timed, "bing-en", _search_bing_rss, qen, max_results)
                 jobs["gnews-en"] = _WEB_POOL.submit(_web_timed, "gnews-en", _search_gnews, qen, max_results)
+        # r54: site: و جستجوهای پشت‌صحنهٔ آهنگ (allow_fallback=False) سهمیهٔ جمینی را خرج نمی‌کنند
+        if allow_fallback and not re.search(r"(?i)\bsite:", query):
+            if _plain:
+                jobs["wiki"] = _WEB_POOL.submit(_web_timed, "wiki", _web_rel_wrap(_search_wiki, qc, _alt, _rn), qc, 3)
+            if _GSEARCH_ON and _web_eng_ok("gemini") and _ai_keys_of("gemini"):
+                jobs["gemini"] = _WEB_POOL.submit(_web_timed, "gemini", _search_gemini, qc, max(5, max_results), _gstop,
+                                                 1.2 if any(_DDGS_BE_STATE.get(b, {}).get("until", 0.0) <= time.time() for b in _DDGS_BACKENDS) else 0.3)
         if music_q:
             jobs["ddg-music"] = _WEB_POOL.submit(_web_timed, "ddg-music", _search_ddg, music_q, max_results)
             jobs["bing-music"] = _WEB_POOL.submit(_web_timed, "bing-music", _web_rel_wrap(_search_bing_rss, music_q, _alt, _rn), music_q, max_results)
-    _plain = not (fresh or event)
     _grace = max(_WEB_DDG_GRACE, 2.0) if music_q else (max(_WEB_DDG_GRACE, _WEB_PLAIN_GRACE) if _plain else _WEB_DDG_GRACE)
     _grace2 = 1.0                    # بعد از موتور دوم هم کمی صبر می‌کنیم (موتور سوم ممکن است همان نتیجهٔ مرتبط را داشته باشد)
     _total = _WEB_TOTAL_TIMEOUT      # سقفِ کلِ جستجو (از لحظهٔ شروع؛ زمانِ SearXNG هم حساب می‌شود)
@@ -30431,6 +30586,8 @@ def _search_web_run(query: str, max_results: int, fresh: bool, event: bool, allo
         while pending:
             now = time.time()
             left = _total - (now - t0)
+            if not hits and jobs.get("gemini") in pending:
+                left = max(left, _total + 5.0 - (now - t0))      # هیچ موتوری نتیجه نداده: برای جستجوی گوگل کمی بیشتر صبر می‌ارزد
             if second_hit is not None and _plain:
                 left = min(left, _grace2 - (now - second_hit))
             elif first_hit is not None:
@@ -30453,18 +30610,22 @@ def _search_web_run(query: str, max_results: int, fresh: bool, event: bool, allo
                 if f is jobs.get("ddg") and not _res(f) and _WEB_EXTRA_ON and "ddg-html" not in jobs and _DDG_HTML_ENABLED and _web_eng_ok("ddg-html"):
                     jobs["ddg-html"] = _WEB_POOL.submit(_web_timed, "ddg-html", _web_rel_wrap(_search_ddg_html, query, _alt, _rn), query, fetch_n)      # DDG خالی/ریت‌لیمیت ← نسخهٔ HTML
                     pending.add(jobs["ddg-html"])
+                if f is jobs.get("wiki"):
+                    continue                     # فقط مکمل است؛ نباید جلوی منبعِ تازه‌تر را بگیرد
                 if _is_hit(_res(f)):
                     hits += 1
+                    _gstop.set()
                     if first_hit is None:
                         first_hit = time.time()
                     if hits >= 2 and second_hit is None:
                         second_hit = time.time()
             if use_fb and sx_f is not None and sx_f.done() and _searx_enough(_res(sx_f), event, qc):
                 break                # SearXNG (که دیر رسید) نتیجهٔ کافی و مرتبط داد؛ منتظر فالبک‌ها نمی‌مانیم
-            if _plain and pending and _web_good_count(qc, [r for ff in jobs.values() for r in _res(ff)]) >= 3:
+            if _plain and pending and _web_good_count(qc, [r for kk, ff in jobs.items() if kk != "wiki" for r in _res(ff)]) >= 3:
                 break                # ≥3 نتیجهٔ واقعاً مرتبط رسید؛ منتظر بقیه نمی‌مانیم
     except Exception as e:
         logger.warning(f"[WEB] خطا در انتظار نتایج: {_err_cause(e)}")
+    _gstop.set()
     named = [(k, l) for k, f in jobs.items() for l in [_res(f)] if l]
     if fresh:
         # تازه‌ترین تاریخ اول (نتایج بی‌تاریخ آخر). نتایج بی‌تاریخ از روی متنشان تاریخ می‌گیرند (شمسی هم). ادغام با سهمیهٔ
@@ -51675,7 +51836,8 @@ def _ig_media_items(m: dict) -> list:
         return []
     return [{"type": "video" if videos else "image", "url": best["url"],
              "width": int(best.get("width") or 0), "height": int(best.get("height") or 0),
-             "duration": float(m.get("video_duration") or 0), "thumbnail": thumb, "audio_url": ""}]
+             "duration": float(m.get("video_duration") or 0), "thumbnail": thumb, "audio_url": "",
+             "silent": bool(videos) and m.get("has_audio") is False}]
 
 
 def _ig_find_media(body: str, mid: str) -> dict:
@@ -51912,6 +52074,17 @@ def _ig_ytdlp_items(info: dict) -> list:
                 items.extend(_ig_ytdlp_items(en))
         return items
     fmts = [f for f in (info.get("formats") or []) if isinstance(f, dict)]
+    # r56: اینستاگرام فایلِ آمادهٔ H.264 را «بدون نام کدک» می‌دهد (vcodec=None). قبلاً نادیده گرفته می‌شد ⇒ VP9 انتخاب و
+    # ۱۲ تا ۳۲ ثانیه تبدیل + دانلودِ جدای صدا. حالا اول همان می‌رود.   INSTAGRAM_FULLHD=1 ⇒ رفتارِ قبلی
+    silent = bool(fmts) and all(f.get("acodec") == "none" for f in fmts)
+    ready = [f for f in fmts if f.get("vcodec") is None and f.get("url") and str(f.get("ext") or "").lower() == "mp4"
+             and (silent or f.get("acodec") != "none")]
+    if (os.environ.get("INSTAGRAM_FULLHD") or "").strip().lower() in ("1", "true", "on", "yes"):
+        ready = []
+    if ready:
+        return [{"type": "video", "url": ready[0]["url"], "width": int(ready[0].get("width") or 0),
+                 "height": int(ready[0].get("height") or 0), "duration": float(info.get("duration") or 0),
+                 "thumbnail": info.get("thumbnail") or "", "silent": silent}]
     vids = [f for f in fmts if (f.get("vcodec") or "none") != "none" and f.get("url")]
     if vids:
         best, best_score = None, (False, -1.0, -1.0)
@@ -51933,7 +52106,7 @@ def _ig_ytdlp_items(info: dict) -> list:
             items.append({"type": "video", "url": best.get("url"),
                           "width": int(best.get("width") or 0), "height": int(best.get("height") or 0),
                           "duration": float(info.get("duration") or 0),
-                          "thumbnail": info.get("thumbnail") or ""})
+                          "thumbnail": info.get("thumbnail") or "", "silent": silent})
         return items
     thumb = info.get("thumbnail") or ""
     if not thumb:
@@ -52559,8 +52732,8 @@ def _ig_ytdlp_download(url: str, outdir: str, timeout: int = 180, cookie: str = 
     os.makedirs(outdir, exist_ok=True)
     ff = _ig_ffmpeg_bin()
     # هیچ شاخه‌ای عمداً فقط‌تصویر انتخاب نمی‌کند؛ خروجی نهایی دوباره با خود فایل هم چک می‌شود.
-    fmt = ("bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4][acodec!=none]/b[acodec!=none]" if ff
-           else "b[ext=mp4][acodec!=none]/b[acodec!=none]")
+    fmt = ("b[ext=mp4][vcodec!*=?vp]/bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/b" if ff
+           else "b[ext=mp4]/b")
     cmd = [sys.executable, "-m", "yt_dlp", "--no-playlist", "--no-warnings", "--no-progress",
            "--socket-timeout", "15", "--retries", "1",
            "--max-filesize", str(_IG_RAW_MAX), "-f", fmt, "--write-info-json",
@@ -52933,6 +53106,8 @@ def _ig_send_items(msg, ready: list, caption: str, fid_sink: list | None = None)
     if any(it.get("cover") for it in ready):
         # فقط کاورِ ویدیو بود ⇒ صادقانه بگو، و کاور را به‌صورت عکس بفرست (نه فایلِ .jpg گمراه‌کننده)
         cap = ((cap + "\n") if cap else "") + "⚠️ فایلِ ویدیو در دسترس نبود؛ فقط کاورش فرستاده شد."
+    elif any(it.get("silent") for it in ready):
+        cap = ((cap + "\n") if cap else "") + "🔇 این ویدیو خودش توی اینستاگرام صدا ندارد."
     sent = 0
     for i, it in enumerate(ready):
         _m = None
@@ -53049,12 +53224,15 @@ def _ig_fetch_item(it: dict, audio_url: str, deadline: float) -> dict | None:
                     _ig_rmtree(tmpdir)
                     return None
                 # اگر خودِ ویدیو صدا دارد، هیچ کارِ اضافه‌ای لازم نیست (سریع‌ترین حالت)
-                if not _ig_file_has_audio(vpath):
+                if not it.get("silent") and not _ig_file_has_audio(vpath):
                     au = it.get("audio_url") or audio_url
                     if not au and _IG_HD:
                         _pu = it.get("page_url") or ""
                         j = _ig_ytdlp(_pu, False, 15, cookie=_ig_cookie_path() if _IG_STORY_ONE_RE.search(_pu) else "")
                         au = _ig_audio_url(j) if j else ""
+                        _jf = [f for f in ((j or {}).get("formats") or []) if isinstance(f, dict)]
+                        if _jf and all(f.get("acodec") == "none" for f in _jf):
+                            it["silent"] = True            # خودِ اینستاگرام می‌گوید هیچ صدایی ندارد
                     if au:
                         apath = os.path.join(tmpdir, "ig_audio.m4a")
                         if _ig_download_to_file(au, apath, 12 * 1024 * 1024, deadline):
@@ -53064,7 +53242,7 @@ def _ig_fetch_item(it: dict, audio_url: str, deadline: float) -> dict | None:
                                 vpath = out
                             _ig_rm(apath)
                 # اگر صدا جدا نشد/لینک صدا نبود، yt-dlp خودش فایل کاملِ باصدا می‌گیرد؛ فایل بی‌صدا ارسال نمی‌شود.
-                if not _ig_file_has_audio(vpath) and _IG_HD:
+                if not it.get("silent") and not _ig_file_has_audio(vpath) and _IG_HD:
                     _pu = it.get("page_url") or ""
                     full = _ig_ytdlp_download(_pu, tmpdir,
                                               cookie=_ig_cookie_path() if _IG_STORY_ONE_RE.search(_pu) else "")
@@ -53076,7 +53254,7 @@ def _ig_fetch_item(it: dict, audio_url: str, deadline: float) -> dict | None:
                                   height=int(full.get("height") or it.get("height") or 0),
                                   duration=float(full.get("duration") or it.get("duration") or 0),
                                   name=full.get("name") or name)
-                if not _ig_file_has_audio(vpath):
+                if not it.get("silent") and not _ig_file_has_audio(vpath):
                     _ig_note_fail(it.get("page_url") or "", "no_media")
                     logger.warning("[INSTAGRAM] ویدیو بعد از fallback هم صدا ندارد | reason=no_media")
                     _ig_rmtree(tmpdir)
