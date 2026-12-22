@@ -9347,7 +9347,7 @@ def _err_cause(e, n: int = 110) -> str:
 
 from concurrent.futures import TimeoutError as _FutTimeout
 BOT_VERSION = "5.0.8"   # ورژن ربات؛ در پیام «ربات روشن شد» (خط دوم) نمایش داده می‌شود
-AI_BUILD = "2026-12-22-r47-modelpick"   # برای اطمینان از اینکه نسخهٔ جدید روی سرور آمده؛ در لاگ [AI] start و [STARTUP] چاپ می‌شود
+AI_BUILD = "2026-12-22-r48-freshimg"   # برای اطمینان از اینکه نسخهٔ جدید روی سرور آمده؛ در لاگ [AI] start و [STARTUP] چاپ می‌شود
 _AI_CALL_POOL = ThreadPoolExecutor(max_workers=48, thread_name_prefix="ai-call")
 from concurrent.futures import wait as _fut_wait, FIRST_COMPLETED as _FUT_FIRST
 
@@ -42423,7 +42423,121 @@ def _face_lock(prompt: str) -> str:
     return (prompt.rstrip(" .") + ". " + _FACE_LOCK_NOTE)[:1800]
 
 
+# ---- «عکسِ تازه، نه عکسِ قبلی» ----
+# سرویسِ Flow گاهی به‌جای ساختن، نتیجهٔ قبلی را برمی‌گرداند (کشِ پرامپتِ تکراری، یا برداشتنِ آخرین عکسِ گالری). اثرِ انگشتِ
+# عکس‌های تحویل‌شده در دیتابیس می‌ماند؛ عکسِ تکراری هرگز به‌جای عکسِ تازه فرستاده نمی‌شود. IMG_FRESH_CHECK=0 خاموش.
+_IMG_FRESH_ON = (os.environ.get("IMG_FRESH_CHECK", "") or "1").strip().lower() not in ("0", "false", "off", "no")
+_IMG_SEEN_KEY = "flow_seen_images"
+_IMG_SEEN_MAX = 200
+_IMG_SEEN: list = []                  # ["sha16:dhash256hex", …] قدیمی → جدید
+_IMG_SEEN_LOADED = [False]
+_IMG_SEEN_LOCK = threading.Lock()
+_IMG_PROMPT_SEEN = _LockedTTLCache(maxsize=2000, ttl=48 * 3600)     # پرامپتِ نرمال‌شده → True
+
+
+def _img_fingerprint(data: bytes) -> str:
+    """«sha16:dhash» — هشِ بایت‌ها + هشِ ظاهریِ ۲۵۶ بیتی (همان عکس با فشرده‌سازی یا اندازهٔ دیگر هم شناخته می‌شود)."""
+    sha = hashlib.sha256(data).hexdigest()[:16]
+    try:
+        from PIL import Image as _PImg
+        with _PImg.open(io.BytesIO(data)) as im:
+            px = list(im.convert("L").resize((17, 16), _PImg.BILINEAR).getdata())
+        bits = 0
+        for y in range(16):
+            for x in range(16):
+                bits = (bits << 1) | (1 if px[y * 17 + x] > px[y * 17 + x + 1] else 0)
+        return f"{sha}:{bits:064x}"
+    except Exception:
+        return sha + ":"
+
+
+def _img_seen_load() -> None:
+    if _IMG_SEEN_LOADED[0]:
+        return
+    try:
+        old = [x for x in (get_setting(_IMG_SEEN_KEY, "") or "").split(",") if x]
+    except Exception:
+        return
+    with _IMG_SEEN_LOCK:
+        if not _IMG_SEEN_LOADED[0]:
+            _IMG_SEEN[:0] = old[-_IMG_SEEN_MAX:]
+            _IMG_SEEN_LOADED[0] = True
+
+
+def _img_is_repeat(fp: str, exact_only: bool = False) -> bool:
+    """این عکس قبلاً تحویل شده؟ exact_only (ادیت): فقط بایت‌به‌بایت؛ ادیتِ جزئی ظاهراً شبیهِ عکسِ قبلی است و نباید رد شود."""
+    _img_seen_load()
+    sha, _, dh = fp.partition(":")
+    val = int(dh, 16) if dh else None
+    with _IMG_SEEN_LOCK:
+        for x in _IMG_SEEN:
+            s2, _, d2 = x.partition(":")
+            if s2 == sha:
+                return True
+            if not exact_only and val and d2 and bin(val ^ int(d2, 16)).count("1") <= 4:
+                return True
+    return False
+
+
+def _img_remember(fp: str) -> None:
+    _img_seen_load()
+    with _IMG_SEEN_LOCK:
+        _IMG_SEEN.append(fp)
+        del _IMG_SEEN[:-_IMG_SEEN_MAX]
+        blob = ",".join(_IMG_SEEN)
+    try:
+        set_setting(_IMG_SEEN_KEY, blob)
+    except Exception as e:
+        logger.debug(f"[IMG-FRESH] save failed: {_err_cause(e)}")
+
+
+def _img_prompt_varied(prompt: str) -> str:
+    """همان درخواست با متنی یکتا ⇒ سرویس نتیجهٔ کش‌شده را برنمی‌گرداند. موضوعِ عکس عوض نمی‌شود."""
+    return (prompt[:1380].rstrip(" .") + f". Make a brand-new original image with a fresh composition (variation {_img_nonce()}); "
+            "do not write this instruction in the image.")
+
+
+def _img_nonce() -> str:
+    return hashlib.sha1(os.urandom(12)).hexdigest()[:6]
+
+
 def flow_generate_image(prompt: str, size=None, refs=None, progress=None, face: bool = False):
+    """_flow_generate_once + تضمینِ تازگی: عکسی که قبلاً تحویل شده فرستاده نمی‌شود؛ یک بار با پرامپتِ یکتا از نو ساخته می‌شود.
+    دلیلِ «stale» = سرویس دو بار پشتِ هم عکسِ قدیمی داد."""
+    if not _IMG_FRESH_ON:
+        return _flow_generate_once(prompt, size=size, refs=refs, progress=progress, face=face)
+    pkey = ""
+    p_now = prompt
+    if not refs:
+        pkey = hashlib.sha1((re.sub(r"\s+", " ", prompt or "").strip().lower() + f"|{size}").encode("utf-8")).hexdigest()
+        if pkey in _IMG_PROMPT_SEEN:
+            p_now = _img_prompt_varied(prompt)            # همین متن قبلاً ساخته شده ⇒ از همان اول یکتا
+            logger.info("[IMG-FRESH] پرامپتِ تکراری ⇒ با متنِ یکتا فرستاده شد")
+    for attempt in (1, 2):
+        data, mime, info = _flow_generate_once(p_now, size=size, refs=refs, progress=progress, face=face)
+        if not data:
+            return data, mime, info
+        fp = _img_fingerprint(data)
+        same_as_input = False
+        for r in refs or []:
+            try:
+                same_as_input = same_as_input or hashlib.sha256(_b64.b64decode(r["b64"])).hexdigest()[:16] == fp[:16]
+            except Exception:
+                pass
+        if not (same_as_input or _img_is_repeat(fp, exact_only=bool(refs))):
+            if pkey:
+                _IMG_PROMPT_SEEN[pkey] = True
+            _img_remember(fp)
+            return data, mime, info
+        logger.warning(f"[IMG-FRESH] سرویس عکسِ قبلی را برگرداند (تلاش {attempt}/2) — {'ساختِ دوباره' if attempt == 1 else 'ارسال نشد'}")
+        _flow_admin_log(f"🎨 <b>Flow</b> ⚠️ به‌جای عکسِ تازه، عکسِ قبلی را برگرداند (تلاش {attempt} از 2)")
+        if progress is not None and attempt == 1:
+            progress.step("model", "عکس تکراری بود؛ دارم یکی تازه می‌سازم")
+        p_now = _img_prompt_varied(prompt)
+    return None, None, "stale"
+
+
+def _flow_generate_once(prompt: str, size=None, refs=None, progress=None, face: bool = False):
     """ساخت/ادیت عکس فقط با Google Flow (میکروسرویس main.py).
     refs = [{"b64", "mime"}, ...] (خالی = ساخت با /generate؛ پر = ادیت با /edit، حداکثر 4 عکس).
     برمی‌گرداند (بایت عکس، mime، \"google-flow\") یا (None, None, دلیل)؛ دلیل یکی از:
@@ -64665,6 +64779,8 @@ def _agent_gen_and_send(st: "_AgentState", prompt: str, size, refs=None, edit: b
             _msg = "ساخت عکس بیشتر از حد معمول طول کشید و آماده نشد. یه دقیقه دیگه دوباره بگو."
         elif info == "busy":
             _msg = "صف ساخت عکس الان پره. یه دقیقه دیگه دوباره بگو."
+        elif info == "stale":
+            _msg = "سرویس عکس به‌جای عکس تازه، یه عکس قبلی رو برگردوند؛ برای همین نفرستادمش. یه دقیقه دیگه دوباره بگو."
         elif info == "toolarge":
             _msg = "عکس خیلی بزرگه. یه نسخهٔ کوچیک‌تر بفرست."
         elif info == "nokey":
