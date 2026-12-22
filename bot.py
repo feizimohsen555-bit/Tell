@@ -2503,10 +2503,13 @@ _pl_REL_STOP = frozenset("the a an of and in on for to with at by from or is are
                       "pinterest ideas idea aesthetic style design".split())
 
 
+_pl_BAD_TOKENS = frozenset(("scam", "gift", "giftcard", "verification", "verify", "virus", "hacked", "phishing", "prank"))
+
+
 def _pl_rel_tokens(text: str) -> set:
     """کلمه‌های مهمِ لاتین/عددیِ یک متن (کوچک‌شده، بدون کلمه‌های رایج)؛ «s» جمع هم نادیده گرفته می‌شود."""
     out = set()
-    for w in re.findall(r"[a-z0-9]+", str(text or "").lower()):
+    for w in re.findall(r"[a-z0-9]+", re.sub(r"(?<=[a-z]{3})(?=\d)", " ", str(text or "").lower())):
         if w in _pl_REL_STOP or len(w) < 2:
             continue
         out.add(w[:-1] if len(w) > 3 and w.endswith("s") else w)
@@ -2534,7 +2537,7 @@ def _pl_relevance_filter(query: str, pins: List[Dict]) -> List[Dict]:
 
 
 def _pl_fetch_image(query: str, exclude: Any = None, max_bytes: int = 9 * 1024 * 1024,
-                    pool: int = 12, max_tries: int = 3) -> Optional[Dict]:
+                    pool: int = 12, max_tries: int = 3, must: Any = None) -> Optional[Dict]:
     """برای عبارت query در پینترست سرچ می‌کند و اولین عکسِ مناسب (ثابت، غیرتکراری) را دانلود می‌کند.
     exclude: مجموعهٔ image_url / source_url هایی که نباید دوباره برگردند. max_bytes: سقف حجم (sendPhoto تلگرام 10MB)؛
     اگر originals از آن بزرگ‌تر بود نسخهٔ 1200x امتحان می‌شود.
@@ -2554,6 +2557,15 @@ def _pl_fetch_image(query: str, exclude: Any = None, max_bytes: int = 9 * 1024 *
     # ربط موضوعی: اگر پین متن دارد (عنوان/توضیح/alt) و هیچ‌کدام از کلمه‌های مهمِ عبارت در آن نیست، عکس بی‌ربط است ← رد.
     # پین بدون هیچ متنی قابل‌قضاوت نیست؛ فقط بعد از پین‌های تأییدشده می‌آید. بهتر است عکس نرود تا عکس بی‌ربط برود.
     pins = _pl_relevance_filter(q, pins)
+    # عکس کلاهبرداری/پاپ‌آپ جعلی هیچ‌وقت؛ و با must فقط پینی که متنش همهٔ کلمه‌ها (مثلاً ios و 27) را دارد
+    need = _pl_rel_tokens(must) if must else set()
+
+    def _ok(p):
+        txt = " ".join(str(p.get(k) or "") for k in ("title", "description", "alt_text"))
+        toks = _pl_rel_tokens(txt)
+        return need <= toks and not (toks & _pl_BAD_TOKENS)
+
+    pins = [p for p in pins if _ok(p)]
     if not pins:
         _pl_logger.info(f"[PINTEREST-IMG] q={q!r}: هیچ پینِ مرتبطی (از نظر متن) پیدا نشد ← بدون عکس")
         return None
@@ -5767,7 +5779,7 @@ def _ddgs_envint(key: str, default: int, lo: int, hi: int) -> int:
 
 _DDGS_CLS = None
 _DDGS_SEM = threading.Semaphore(_ddgs_envint("DDGS_CONCURRENCY", 2, 1, 8))
-_DDGS_BACKENDS = [b.strip().lower() for b in (os.environ.get("DDGS_BACKENDS", "yahoo") or "yahoo").split(",")
+_DDGS_BACKENDS = [b.strip().lower() for b in (os.environ.get("DDGS_BACKENDS", "") or "duckduckgo,brave,yahoo").split(",")
                   if b.strip()] or ["yahoo"]
 _DDGS_REGION = (os.environ.get("DDGS_REGION", "us-en") or "us-en").strip()
 # کوئریِ فارسی/عربی با region=us-en به نتایجِ آمریکایی/نامربوط می‌رفت ⇒ region جدا (پیش‌فرض wt-wt = بدونِ محدودیتِ منطقه)
@@ -9347,7 +9359,7 @@ def _err_cause(e, n: int = 110) -> str:
 
 from concurrent.futures import TimeoutError as _FutTimeout
 BOT_VERSION = "5.0.8"   # ورژن ربات؛ در پیام «ربات روشن شد» (خط دوم) نمایش داده می‌شود
-AI_BUILD = "2026-12-22-r48-freshimg"   # برای اطمینان از اینکه نسخهٔ جدید روی سرور آمده؛ در لاگ [AI] start و [STARTUP] چاپ می‌شود
+AI_BUILD = "2026-12-22-r49-webpic"   # برای اطمینان از اینکه نسخهٔ جدید روی سرور آمده؛ در لاگ [AI] start و [STARTUP] چاپ می‌شود
 _AI_CALL_POOL = ThreadPoolExecutor(max_workers=48, thread_name_prefix="ai-call")
 from concurrent.futures import wait as _fut_wait, FIRST_COMPLETED as _FUT_FIRST
 
@@ -10712,6 +10724,12 @@ logger.info(f"[LOG] لاگ روی فایل هم نوشته می‌شود: {_LOG_
 # ============================================================
 class ChandBotExceptionHandler(telebot.ExceptionHandler):
     def handle(self, exception):
+        # خطاهای گذرای getUpdates (نمونهٔ همپوشان هنگام دیپلوی / خطای سمت تلگرام): یک خط هشدار و مکث کوتاه
+        code = getattr(exception, "error_code", None)
+        if getattr(exception, "function_name", "") == "getUpdates" and code in (409, 502, 503, 504):
+            logger.warning(f"[POLL] getUpdates {code}؛ 3 ثانیه بعد دوباره تلاش می‌شود")
+            time.sleep(3)
+            return True
         logger.error("[HANDLER] unhandled exception in a message/callback handler", exc_info=exception)
         return True
 
@@ -13858,6 +13876,10 @@ def _load_price_file(force: bool = False) -> list:
             except Exception as e:
                 last_err = e
                 break
+
+        if isinstance(last_err, FileNotFoundError) and not _price_items:
+            logger.info(f"[PRICE] {path} هنوز ساخته نشده؛ بعد از اولین دریافت از API خوانده می‌شود")
+            return []
 
         logger.error(f"[PRICE] load failed from {path}: {last_err} — نگه‌داشتن آخرین دادهٔ سالم در حافظه")
         return _price_items or []
@@ -28210,6 +28232,9 @@ def _ai_rl_sec(provider: str, r=None) -> float:
     """مدتِ کول‌داونِ یک 429. بقیهٔ سرویس‌ها: همان 60 ثانیه. Z.AI: overload/concurrency ⇒ چند ثانیه؛ سهمیه ⇒ 60 ثانیه."""
     base = float(min(_AI_RATELIMIT_SEC, 60))
     if provider != "zai":
+        # سهمیهٔ «روزانه» با یک دقیقه صبر برنمی‌گردد ⇒ 30 دقیقه کنار برود
+        if provider == "gemini" and "perday" in (getattr(r, "text", "") or "").lower():
+            return 1800.0
         return base
     try:
         body = (getattr(r, "text", "") or "").lower()
@@ -29266,10 +29291,15 @@ def _search_ddg(query: str, max_results: int = 5, news: bool = False) -> list:
     return out
 
 
+_GNEWS_PAUSE_UNTIL = [0.0]     # بعد از 429 تا این زمان سراغ Google News نمی‌رویم
+
+
 def _search_gnews(query: str, max_results: int = 5) -> list:
     """Google News RSS (رایگان، بی‌کلید، به‌روز) → [{title, body, href, date, src}] مرتب از تازه به قدیمی.
     برای سؤال‌های «آخرین/جدیدترین/خبر» که موتورهای عادی نتایج قدیمی می‌دهند."""
     results = []
+    if time.time() < _GNEWS_PAUSE_UNTIL[0]:
+        return results
     try:
         latin = not re.search(r"[؀-ۿ]", query)
         params = ({"q": query, "hl": "en-US", "gl": "US", "ceid": "US:en"} if latin
@@ -29277,6 +29307,8 @@ def _search_gnews(query: str, max_results: int = 5) -> list:
         r = _web_session.get("https://news.google.com/rss/search", params=params, headers=_BING_HEADERS,
                             timeout=_WEB_HTTP_TIMEOUT)
         if r.status_code != 200 or not r.content:
+            if r.status_code == 429:
+                _GNEWS_PAUSE_UNTIL[0] = time.time() + 600
             logger.warning(f"[WEB-GNEWS] status={r.status_code}")
             return []
         channel = ET.fromstring(r.content[:900_000]).find("channel")
@@ -42441,7 +42473,7 @@ def _img_fingerprint(data: bytes) -> str:
     try:
         from PIL import Image as _PImg
         with _PImg.open(io.BytesIO(data)) as im:
-            px = list(im.convert("L").resize((17, 16), _PImg.BILINEAR).getdata())
+            px = list(im.convert("L").resize((17, 16), _PImg.BILINEAR).tobytes())
         bits = 0
         for y in range(16):
             for x in range(16):
@@ -51777,7 +51809,7 @@ def _ig_ytdlp_items(info: dict) -> list:
     fmts = [f for f in (info.get("formats") or []) if isinstance(f, dict)]
     vids = [f for f in fmts if (f.get("vcodec") or "none") != "none" and f.get("url")]
     if vids:
-        best, best_score = None, (-1.0, -1.0)
+        best, best_score = None, (False, -1.0, -1.0)
         for f in vids:
             try:
                 h = int(f.get("height") or 0)
@@ -51787,7 +51819,9 @@ def _ig_ytdlp_items(info: dict) -> list:
                 tbr = float(f.get("tbr") or 0)
             except (TypeError, ValueError):
                 tbr = 0.0
-            score = (h, tbr)
+            # H.264 (≥720p) مقدم است: VP9/AV1 باید دوباره رمزگذاری شود و روی سرور ده‌ها ثانیه طول می‌کشد
+            h264 = str(f.get("vcodec") or "").lower().startswith(("avc", "h264")) and int(f.get("width") or h) >= 720 and h >= 720
+            score = (h264, h, tbr)
             if score > best_score:
                 best, best_score = f, score
         if best is not None:
@@ -52636,7 +52670,9 @@ def _ig_prepare_video_file(path: str, w: int, h: int, out_dir: str) -> tuple:
     ff = _ig_ffmpeg_bin()
     if not ff:
         return (path, w, h) if not too_big else ("", w, h)
+    _t_tc = time.monotonic()
     out = _ig_transcode(path, out_dir, nw, nh, fix_sar=bool(_pr.get("sar") and abs(_pr["sar"] - 1.0) > 0.01))
+    logger.info(f"[INSTAGRAM] تبدیل ویدیو {time.monotonic() - _t_tc:.1f}s | کدک={vcodec}/{acodec} too_big={too_big} fix={_need_fix} ok={bool(out)}")
     if out:
         return out, nw, nh
     # تبدیل نشد: اگر فقط مسئلهٔ حجم بود و کدک مشکلی نداشت، همان فایل را بفرست
@@ -52869,7 +52905,9 @@ def _ig_fetch_item(it: dict, audio_url: str, deadline: float) -> dict | None:
                 vpath = it.get("path") or os.path.join(tmpdir, name)
                 size = os.path.getsize(vpath) if os.path.isfile(vpath) else 0
                 if not size:
+                    _t_dl = time.monotonic()
                     size = _ig_download_to_file(it.get("url") or "", vpath, _IG_RAW_MAX, deadline)
+                    logger.info(f"[INSTAGRAM] دانلود ویدیو {time.monotonic() - _t_dl:.1f}s ← {size // 1024}KB")
                 if not size:
                     # لینکِ CDN ممکن است منقضی شده باشد ⇒ یک بار لینکِ تازه می‌گیریم و دوباره تلاش می‌کنیم
                     _pu = it.get("page_url") or ""
@@ -53333,6 +53371,47 @@ def _webpic_query(question: str, web_q: str = "", reply_ctx: str = "", hist=None
     return q
 
 
+# (الگوی تشخیص در سؤال/عبارت، اسم انگلیسی محصول، عبارت عکس کلی)
+_WEBPIC_BRANDS = (
+    (r"\bios\b|آی\s*او\s*اس", "iOS", "Apple logo"),
+    (r"\bipados\b", "iPadOS", "Apple logo"),
+    (r"\bmac\s?os\b", "macOS", "Apple logo"),
+    (r"\bwatch\s?os\b", "watchOS", "Apple logo"),
+    (r"\biphone\b|آیفون|ایفون", "iPhone", "Apple logo"),
+    (r"\bandroid\b|اندروید", "Android", "Android logo"),
+    (r"\bwindows\b|ویندوز", "Windows", "Windows logo"),
+    (r"\bone\s?ui\b", "One UI", "Samsung logo"),
+)
+_WEBPIC_LATEST_RE = re.compile(r"[آا]خرین|جدید[\s\u200c]*ترین|تازه[\s\u200c]*ترین|\blatest\b|\bnewest\b", re.I)
+
+
+def _webpic_brand(text: str):
+    for pat, name, generic in _WEBPIC_BRANDS:
+        if re.search(pat, text or "", re.I):
+            return pat, name, generic
+    return None
+
+
+def _webpic_version(reply: str, pat: str) -> str:
+    """بزرگ‌ترین شمارهٔ نسخه‌ای که جواب کنار اسم محصول آورده (27.3.1 ← 27)؛ '' = پیدا نشد."""
+    txt = _force_latin_digits(re.sub(r"<[^>]+>", " ", reply or ""))
+    nums = re.findall(rf"(?:{pat})[\s\u200c:]*(?:نسخه[ٔی]?\s*)?(\d{{1,3}})(?!\d)", txt, re.I)
+    return str(max(map(int, nums))) if nums else ""
+
+
+def _webpic_latest_image(brand, reply: str, chat_id) -> "dict | None":
+    """سؤالِ «آخرین نسخه»: عکس را از روی خود جواب انتخاب کن؛ اگر عکس همان نسخه نبود، لوگوی کلی."""
+    pat, name, generic = brand
+    with _WEBPIC_LOCK:
+        ex = set(_WEBPIC_RECENT.get(chat_id) or ())
+    ver = _webpic_version(reply, pat)
+    res = None
+    if ver:
+        res = _pl_fetch_image(f"{name} {ver}", exclude=ex, pool=20, must=f"{name} {ver}")
+    # لوگو می‌تواند تکراری باشد، پس exclude ندارد
+    return res or _pl_fetch_image(generic, must="logo")
+
+
 def _webpic_job(question: str, web_q: str, reply_ctx: str, chat_id, hist=None, asker: str = "") -> "dict | None":
     t0 = time.time()
     try:
@@ -53343,6 +53422,9 @@ def _webpic_job(question: str, web_q: str, reply_ctx: str, chat_id, hist=None, a
         with _WEBPIC_LOCK:
             ex = set(_WEBPIC_RECENT.get(chat_id) or ())
         res = _pl_fetch_image(q, exclude=ex)
+        brand = _webpic_brand(q)
+        if not res and brand:                       # عکس خود موضوع نبود ← عکس کلی
+            res = _pl_fetch_image(brand[2], must="logo")
         logger.info(f"[WEBPIC] q={q!r} → {'عکس آماده شد (' + str(len(res['data']) // 1024) + 'KB)' if res else 'عکسی پیدا نشد'} "
                     f"| {time.time() - t0:.1f}s")
         return res
@@ -53365,18 +53447,28 @@ def _webpic_begin(question: str, web_q: str = "", reply_ctx: str = "", hist=None
     # آموزش/تنظیمات/«سرچ کن مسیرش»: عکسِ تصادفیِ پینترست گمراه‌کننده است
     if _WEBPIC_HOWTO_RE.search(f"{question} {web_q}") or _web_is_again(question):
         return
+    brand = _webpic_brand(f"{question} {web_q}")
+    if brand and _WEBPIC_LATEST_RE.search(question or ""):
+        ctx["latest"] = brand                        # بعد از آماده‌شدن جواب انتخاب می‌شود
+        return
     try:
         ctx["job"] = _WEBPIC_POOL.submit(_webpic_job, question, web_q, reply_ctx, ctx.get("chat_id"), hist, ctx.get("asker") or "")
     except Exception as e:
         logger.warning(f"[WEBPIC] شروع کار ناموفق: {_err_cause(e)}")
 
 
-def _webpic_take(timeout: "float | None" = None) -> "dict | None":
+def _webpic_take(timeout: "float | None" = None, reply: str = "") -> "dict | None":
     """نتیجهٔ عکسِ این جواب (یا None). بعد از آماده‌شدن جواب صدا زده می‌شود؛ حداکثر _WEBPIC_WAIT_SEC صبر می‌کند."""
     ctx = getattr(_WEBPIC_TL, "ctx", None)
     if not ctx:
         return None
+    brand = ctx.pop("latest", None)
     fut = ctx.pop("job", None)
+    if brand and not ctx.get("taken"):
+        try:
+            fut = _WEBPIC_POOL.submit(_webpic_latest_image, brand, reply, ctx.get("chat_id"))
+        except Exception as e:
+            logger.warning(f"[WEBPIC] شروع کار ناموفق: {_err_cause(e)}")
     if fut is None:
         return None
     ctx["taken"] = True
@@ -63128,8 +63220,11 @@ def _ai_light_json(system_prompt: str, user_block: str, timeout: float, max_toke
                 _cdv = [(max(_AI_MODEL_COOLDOWN.get((provider, m_), 0), _AI_MODEL_COOLDOWN.get((provider, m_, key), 0)), m_)
                         for m_ in models[:_lim] if not _ai_cd_is_gone(provider, m_)]
                 if _cdv and all(c_ > _nf for c_, _m in _cdv) and len(_cdv) == len(models[:_lim]):
-                    _lt = [x_ for x_ in _cdv if "lite" in str(x_[1]).lower()]
-                    _force_m = min(_lt)[1] if _lt else min(_cdv)[1]
+                    # اولویت با مدلی که روی همین کلید 429 نخورده (کول‌داونِ مخصوصِ کلید)
+                    _pool = [x_ for x_ in _cdv
+                             if _AI_MODEL_COOLDOWN.get((provider, x_[1], key), 0) <= _nf] or _cdv
+                    _lt = [x_ for x_ in _pool if "lite" in str(x_[1]).lower()]
+                    _force_m = min(_lt)[1] if _lt else min(_pool)[1]
                     _why.append(f"{provider}: همهٔ مدل‌ها در کول‌داون ⇒ {_force_m} اجباری امتحان می‌شود")
                     logger.warning(f"[AGENT] همهٔ مدل‌های {provider} در کول‌داون ⇒ {_force_m} اجباری (ربات قفل نکند)")
             for _mi, model in enumerate(models[:_lim]):
@@ -63196,7 +63291,7 @@ def _ai_light_json(system_prompt: str, user_block: str, timeout: float, max_toke
                     d = _light_json_extract(content)
                     if d is not None:
                         if _agent_gem and "lite" in model.lower() and (_why or not (_ai_agent_decoupled() or (os.environ.get("AGENT_GEMINI_MODELS", "") or "").strip())):
-                            logger.warning(f"[AGENT-LITE] تصمیمِ عامل روی {model} (آخرین فالبک) گرفته شد؛ مدل‌های کامل چرا کنار رفتند: "
+                            (logger.warning if _why else logger.info)(f"[AGENT-LITE] تصمیمِ عامل روی {model} (آخرین فالبک) گرفته شد؛ مدل‌های کامل چرا کنار رفتند: "
                                            f"{' | '.join(_why) or 'در لیست مدلِ کامل نبود'}")
                         return d
                     _why.append(f"{provider}/{model}: خروجی JSON معتبر نداشت")
@@ -65496,7 +65591,7 @@ def _agent_t_finish(st: "_AgentState", args: dict) -> str:
     except Exception:
         pass
     sent = None
-    _wp = _webpic_take() if st.web_done else None           # عکس پینترست همراه جواب (فقط وقتی عامل در وب سرچ کرده)
+    _wp = _webpic_take(reply=safe) if st.web_done else None           # عکس پینترست همراه جواب (فقط وقتی عامل در وب سرچ کرده)
     if _wp is not None:
         sent = _webpic_send_with_answer(st.msg, None if st.wait_gone else st.wait_msg, safe, _wp)
         if sent is not None:
@@ -69065,7 +69160,9 @@ def _agent_t_send_song_guarded(st: "_AgentState", args: dict) -> str:
     _q = _ai_norm_fa(getattr(st, "question", "") or "")
     # قفلِ قطعی (بدون LLM): پیامی که عکس دارد یا خودش دستورِ مستقلی دارد («هلش کن»، «ترجمه کن») و هیچ کلمهٔ آهنگ/ارسال در آن نیست،
     # هرگز درخواستِ آهنگ نیست؛ حتی اگر حافظهٔ چت پر از آهنگ باشد (قبلاً عکسِ مسئلهٔ ریاضی «آهنگِ قبلی» را دوباره می‌فرستاد)
-    if (getattr(st, "has_img", False) or _agent_msg_has_own_verb(_q)) \
+    # پیگیریِ «بازم بگرد / پیداش کن» (بدون عکسِ خودِ پیام) قفلِ قطعی ندارد؛ تصمیم با سنجشِ معنی از روی گفتگوست
+    _retry = bool(re.search(r"بگرد|پیداش|پیدا ?کن", _q)) and not st.__dict__.get("own_img")
+    if (getattr(st, "has_img", False) or _agent_msg_has_own_verb(_q)) and not _retry \
             and not _SONG_TRIGGER_RE.search(_q) and not _SONGSEND_ASK_RE.search(_q):
         logger.info(f"[SONG-INTENT] مسدود (پیام ربطی به آهنگ ندارد): {_q[:50]!r}")
         return ("ERROR: this message is NOT about music (it is about its own attached picture / its own task). "
@@ -72951,7 +73048,7 @@ def _ms_autocrop_part(part):
             return part
         tw = 240
         th = max(1, int(H * tw / W))
-        px = list(im.convert("L").resize((tw, th)).getdata())
+        px = list(im.convert("L").resize((tw, th)).tobytes())
         rows = [px[y * tw:(y + 1) * tw] for y in range(th)]
         is_paper = [(sum(1 for v in r if v > 170) / tw) > 0.5 for r in rows]
         best = (0, -1, -1)
@@ -81929,6 +82026,19 @@ def _ctx_prefetch_start(msg, uid) -> dict:
     return out
 
 
+_STATUS_PING_RE = re.compile(r"^\s*(?:نخود\s+)?(?:چی ?شد(?:ی)?(?: پس)?|کجایی|کجا موندی|تموم شد)\s*[؟?!.]*\s*$")
+_LIVE_CARD_RE = re.compile(r"نخود\W{0,4}·[^\n]*مرحلهٔ")   # \W: نشانه‌های نامرئیِ جهتِ متن دورِ عنوان
+
+
+def _is_status_ping(question, msg) -> bool:
+    """True = پرسیدنِ وضعیت با ریپلای روی کارتِ پیشرفتی که در 90 ثانیهٔ اخیر ویرایش شده (کارت مرده حساب نمی‌شود)."""
+    card = getattr(msg, "reply_to_message", None)
+    if card is None or not _STATUS_PING_RE.match(question or ""):
+        return False
+    last = getattr(card, "edit_date", None) or getattr(card, "date", 0) or 0
+    return bool(_LIVE_CARD_RE.search(getattr(card, "text", None) or "")) and (getattr(msg, "date", 0) - last) < 90
+
+
 @bot.message_handler(
     func=_should_handle_group_ai,
     content_types=["text", "photo", "document"],
@@ -82101,6 +82211,11 @@ def handle_group_ai(msg: types.Message):
     # سرعت: اول از همه پیام انتظار فرستاده می‌شود (قبل از هر کار سنگین: خواندن حافظهٔ گروه از دیتابیس، ...)
     # تا کاربر فوراً واکنش ببیند: ایموجی «در حال فکر»، یا برای درخواست روشنِ جستجو متن مخصوص (بدون ایموجی).
     # وقتی نیت مشخص شد (پینترست / وب) همین پیام به «در حال جستجو در ...» ویرایش می‌شود.
+    # «چی شدی» روی کارتِ زندهٔ یک کارِ در حالِ اجرا ⇒ کارِ موازیِ تازه (با جوابِ متناقض) نساز
+    if _is_status_ping(question, msg):
+        bot.reply_to(msg, "هنوز دارم روش کار می‌کنم؛ نتیجه‌اش که آماده شد می‌فرستم.")
+        return
+
     wait_msg = None
     _reply_on = _reply_on_replied(question, reply_msg)
     try:
@@ -82447,7 +82562,7 @@ def handle_group_ai(msg: types.Message):
         _wp_after = None
         if (_PINWEB_ON and not (_uni_intent or {}).get("agent_sent") and not sent_ids and not use_voice and not has_img and not read_text and not ocr_mode
                 and reply and reply not in {render_text_or_default("ai_fail_msg"), render_text_or_default("ai_disabled_msg")}):
-            _wp = _webpic_take()
+            _wp = _webpic_take(reply=reply)
             if _wp is not None:
                 if len(reply) <= _WEBPIC_CAPTION_MAX:
                     _pm = _webpic_send_with_answer(msg, wait_msg, reply, _wp)
@@ -82516,6 +82631,9 @@ def handle_group_ai(msg: types.Message):
                     sent = bot.reply_to(msg, chunk, reply_markup=_mk)
             except Exception as e:
                 logger.warning(f"[AI] group reply failed: {e}")
+                # 429 (flood): ارسال فوری دوباره هم رد می‌شود ⇒ به‌اندازهٔ retry_after صبر کن
+                if getattr(e, "error_code", None) == 429:
+                    time.sleep(min(30, _extract_retry_after(e)) + 0.5)
                 try:
                     sent = bot.send_message(msg.chat.id, chunk, reply_markup=_mk)
                 except Exception:
