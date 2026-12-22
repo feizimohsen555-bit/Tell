@@ -9361,7 +9361,7 @@ def _err_cause(e, n: int = 110) -> str:
 
 from concurrent.futures import TimeoutError as _FutTimeout
 BOT_VERSION = "5.0.8"   # ورژن ربات؛ در پیام «ربات روشن شد» (خط دوم) نمایش داده می‌شود
-AI_BUILD = "2026-12-22-r51-automodel"   # برای اطمینان از اینکه نسخهٔ جدید روی سرور آمده؛ در لاگ [AI] start و [STARTUP] چاپ می‌شود
+AI_BUILD = "2026-12-22-r53-onemsg"   # برای اطمینان از اینکه نسخهٔ جدید روی سرور آمده؛ در لاگ [AI] start و [STARTUP] چاپ می‌شود
 _AI_CALL_POOL = ThreadPoolExecutor(max_workers=48, thread_name_prefix="ai-call")
 from concurrent.futures import wait as _fut_wait, FIRST_COMPLETED as _FUT_FIRST
 
@@ -10885,6 +10885,11 @@ if _BIDI_ON:
     _BIDI_PREV_REQUEST = telebot.apihelper._make_request
 
     def _bidi_make_request(token, method_name, *args, **kwargs):
+        _hook = globals().get("_board_intercept")         # خروجیِ ابزار در درخواستِ چندکاره ⇒ داخلِ همان یک پیام
+        if _hook is not None:
+            _r = _hook(method_name, kwargs.get("params"), kwargs.get("files"))
+            if _r is not None:
+                return _r
         try:
             _bidi_params(method_name, kwargs.get("params") if "params" in kwargs else next((a for a in args if isinstance(a, dict)), None))
         except Exception as e:
@@ -42111,7 +42116,7 @@ class _ImgProgress:
 
     @property
     def cancelled(self) -> bool:
-        return self.cancel_ev.is_set()
+        return self.cancel_ev.is_set() or bool(self.st.__dict__.get("bg_cancelled")) or bool(getattr(self.st.__dict__.get("board"), "cancelled", False))
 
     def _kb(self):
         """دکمهٔ «لغو» زیر پیام پیشرفت (بعد از شروع ارسال عکس یا بعد از لغو دیگر نشان داده نمی‌شود)."""
@@ -64083,7 +64088,7 @@ def _agent_num(name: str, default: float, lo: float, hi: float) -> float:
     return max(lo, min(hi, v))
 
 
-_AGENT_MAX_STEPS = int(_agent_num("AGENT_MAX_STEPS", 8, 2, 8))
+_AGENT_MAX_STEPS = int(_agent_num("AGENT_MAX_STEPS", 12, 2, 14))
 _AGENT_TOTAL_SEC = _agent_num("AGENT_TOTAL_SEC", 120, 15, 150)
 _AGENT_STEP_TIMEOUT = _agent_num("AGENT_STEP_TIMEOUT_SEC", 14, 4, 45)     # v6: 28→14 (سقفِ تصمیمِ هر قدم)
 _AGENT_THINK = (os.environ.get("AGENT_THINK", "") or "low").strip().lower()
@@ -64493,7 +64498,10 @@ def _agent_t_web_search(st: "_AgentState", args: dict) -> str:
     if _dl_note:
         return _dl_note
     block = _web_results_text(res)[:3500]
+    if not st.web_done:
+        st.extra_ctx.append(_RICH_WRITE_NOTE)
     st.web_done = True
+    st.__dict__.setdefault("sources", []).extend(str(x.get("href") or "") for x in res[:5] if isinstance(x, dict))
     st.extra_ctx.append(f"نتایج جستجوی وب برای «{q}»:\n{block}")
     _webpic_begin(st.question, q, getattr(st.reply_msg, "text", None) or getattr(st.reply_msg, "caption", None) or "", st.hist)
     return block[:_AGENT_OBS_MAX]
@@ -65677,6 +65685,213 @@ def _agent_drop_wait(st: "_AgentState") -> None:
     st.wait_gone = True
 
 
+# ============================================================
+# پیامِ «ریچ» تلگرام (Bot API 10.1+ : sendRichMessage): تیترِ بازشونده + بخش‌های تیتردار + خطِ جداکننده + دکمه‌های منبع داخلِ پیام.
+#   فقط برای جواب‌های بلند/چندبخشی یا جوابِ ساخته‌شده از وب؛ گپِ کوتاه همان پیامِ معمولی می‌ماند.
+#   سرور/کلاینتی که پشتیبانی نکند ⇒ خودکار همان پیامِ معمولی با دکمهٔ شیشه‌ای.  .env: RICH_REPLY=0 خاموش
+# ============================================================
+_RICH_ON = (os.environ.get("RICH_REPLY", "") or "1").strip().lower() not in ("0", "false", "off", "no")
+_RICH_OFF_UNTIL = [0.0]
+_RICH_SRC = TTLCache(maxsize=500, ttl=900)              # (چت، پیامِ کاربر) → آدرسِ منبع‌ها
+_RICH_LOCK = threading.Lock()
+_RICH_HEAD_RE = re.compile(r"^\s*(?:[^\w<\s]{1,4}\s*)?<(b|strong)>([^\n]{2,110}?)</\1>\s*[:：]?\s*$", re.I)
+_RICH_LI_RE = re.compile(r"^\s*(?:[•▪▫●◦‣·–—-]|\d{1,2}[.)-])\s+(?=\S)")
+_RICH_TAGS = ("b", "strong", "i", "em", "u", "ins", "s", "strike", "del", "tg-spoiler", "blockquote", "a", "code")
+_RICH_WRITE_NOTE = ("[قالبِ جواب] اگر جواب بیش از دو سه جمله است چندبخشی بنویس: هر بخش یک تیترِ کوتاهِ گویا در خطِ جدا به شکلِ <b>تیتر</b> و زیرش "
+                    "یک پاراگرافِ کوتاه (بین بخش‌ها یک خطِ خالی، حداکثر ۴ بخش). اسمِ سایت و لینکِ منبع ننویس؛ دکمه‌اش خودکار زیرِ پیام می‌آید.")
+
+
+def _rich_note_sources(msg, urls) -> None:
+    seen, out = set(), []
+    for u in urls or []:
+        host = re.sub(r"^(?:www|m|fa|en)\.", "", (urllib.parse.urlsplit(u).hostname or "").lower()) if str(u).startswith("http") else ""
+        if host and host not in seen and host != "news.google.com":
+            seen.add(host)
+            out.append((host, u))
+    if out:
+        with _RICH_LOCK:
+            _RICH_SRC[(msg.chat.id, msg.message_id)] = out[:3]
+
+
+def _rich_sources(msg) -> list:
+    with _RICH_LOCK:
+        return list(_RICH_SRC.get((msg.chat.id, msg.message_id)) or [])
+
+
+def _rich_balanced(x: str) -> bool:
+    return all(len(re.findall(rf"<{t}(?:\s[^>]*)?>", x, re.I)) == len(re.findall(rf"</{t}\s*>", x, re.I)) for t in _RICH_TAGS)
+
+
+class _RichSent:
+    def __init__(self, mid):
+        self.message_id = mid
+
+
+def _rich_build(reply: str, buttons: list, question: str = "") -> str:
+    """جوابِ HTML → HTMLِ پیامِ ریچ؛ '' = این جواب کوتاه/کددار است و باید معمولی برود. buttons = [(برچسب، آدرس)]"""
+    text = (reply or "").strip()
+    if not text or "<pre" in text or "<code" in text or not _rich_balanced(text):
+        return ""
+    foot = ""
+    m = re.search(r"\n\n(— [^\n<]{2,60})$", text)          # برچسبِ مدل (فقط برای ادمین)
+    if m:
+        text, foot = text[:m.start()].rstrip(), m.group(1)
+    paras = [p for p in re.split(r"\n\s*\n", text) if p.strip()]
+    plain = _ai_html_to_plain(text)
+    heads = sum(1 for p in paras for ln in p.split("\n") if _RICH_HEAD_RE.match(ln))
+    if not ((buttons and len(plain) >= 220) or (heads >= 2 and len(plain) >= 300) or len(plain) >= 1100):
+        return ""
+    body, first = [], ""
+    for p in paras:
+        lines = [ln.strip() for ln in p.split("\n") if ln.strip()]
+        if not all(_rich_balanced(ln) for ln in lines) or "<blockquote" in p:
+            inner = re.sub(r"</?blockquote[^>]*>", "", p).strip().replace("\n", "<br>")
+            body.append(f"<blockquote>{inner}</blockquote>" if "<blockquote" in p and _rich_balanced(inner) else f"<p>{inner}</p>")
+            continue
+        buf, lis = [], []
+
+        def _flush():
+            if lis:
+                body.append("<ul>" + "".join(f"<li>{x}</li>" for x in lis) + "</ul>")
+            if buf:
+                body.append("<p>" + "<br>".join(buf) + "</p>")
+            lis.clear()
+            buf.clear()
+        for ln in lines:
+            h = _RICH_HEAD_RE.match(ln)
+            if h:
+                _flush()
+                t = re.sub(r"<[^>]+>", "", h.group(2)).strip(" :：")
+                first = first or t
+                body.append(f"<h4>{t}</h4>")
+            elif _RICH_LI_RE.match(ln) and not re.match(r"\s*\d", ln):
+                if buf:
+                    _flush()
+                lis.append(_RICH_LI_RE.sub("", ln, count=1))
+            else:
+                if lis:
+                    _flush()
+                buf.append(ln)
+        _flush()
+    title = html.unescape(first) or re.sub(r"\s+", " ", re.sub(r"^\s*نخود[\s،,]*", "", question or "")).strip() \
+        or re.split(r"[.!؟?\n]", plain)[0]
+    if len(title) > 34:
+        title = title[:34].rsplit(" ", 1)[0].rstrip(" ،,:؛") + "…"
+    out = f"<details open><summary>{'📰' if buttons else '📝'} <b>{html.escape(title, quote=False)}</b></summary>{''.join(body)}</details>"
+    if buttons:
+        out += '<hr/><tg-button-row align="right">' + "".join(
+            f'<tg-button type="url" style="danger" url="{html.escape(u, quote=True)}">🔗 {html.escape(n[:28], quote=False)}</tg-button>'
+            for n, u in buttons[:3]) + "</tg-button-row>"
+    if foot:
+        out += f"<footer>{foot}</footer>"
+    return out if len(out) < 30000 else ""
+
+
+def _rich_send(msg, wait_msg, rich_html: str, image_url: str = ""):
+    """پیامِ ریچ را روی پیامِ انتظار ویرایش می‌کند یا تازه می‌فرستد → message_id یا None (فراخوان پیامِ معمولی می‌فرستد)."""
+    if not rich_html or time.time() < _RICH_OFF_UNTIL[0]:
+        return None
+    variants = ([f'<img src="{html.escape(image_url, quote=True)}"/>' + rich_html] if image_url else []) + [rich_html]
+    base = {"chat_id": msg.chat.id}
+    for body in variants:
+        rm = json.dumps({"html": body, "is_rtl": bool(re.search(r"[\u0600-\u06FF]", body))}, ensure_ascii=False)
+        calls = []
+        if wait_msg is not None:
+            calls.append(("editMessageText", {**base, "message_id": wait_msg.message_id, "rich_message": rm}))
+        calls.append(("sendRichMessage", {**base, "rich_message": rm, "reply_parameters": json.dumps(
+            {"message_id": msg.message_id, "allow_sending_without_reply": True})}))
+        if getattr(msg, "message_thread_id", None) and getattr(msg, "is_topic_message", False):
+            calls[-1][1]["message_thread_id"] = msg.message_thread_id
+        for method, params in calls:
+            try:
+                r = telebot.apihelper._make_request(bot.token, method, params=params, method="post")
+                mid = r.get("message_id") if isinstance(r, dict) else None
+                if method == "sendRichMessage" and wait_msg is not None:
+                    try:
+                        bot.delete_message(msg.chat.id, wait_msg.message_id)
+                    except Exception:
+                        pass
+                logger.info(f"[RICH] ✅ {method} len={len(body)} img={bool(image_url and body is variants[0])}")
+                return mid or getattr(wait_msg, "message_id", None)
+            except Exception as e:
+                code = getattr(e, "error_code", None)
+                logger.info(f"[RICH] {method} نشد: {_err_cause(e)}")
+                if code == 429:
+                    return None
+                if method == "sendRichMessage" and code in (404, 405):       # سرورِ Bot API قدیمی است ⇒ ۶ ساعت امتحان نکن
+                    _RICH_OFF_UNTIL[0] = time.time() + 6 * 3600
+                    logger.warning("[RICH] سرورِ Bot API از پیامِ ریچ پشتیبانی نمی‌کند (نسخهٔ 10.1+ لازم است) ⇒ پیامِ معمولی")
+                    return None
+    return None
+
+
+def _rich_try_reply(msg, wait_msg, reply: str, question: str, image_url: str = ""):
+    """جوابِ نهایی را اگر مناسبِ قالبِ ریچ بود می‌فرستد → message_id یا None."""
+    if not _RICH_ON or not reply or time.time() < _RICH_OFF_UNTIL[0]:
+        return None
+    try:
+        text, kb = link_buttons_for(reply)
+        btns = [(b.text, b.url) for r in (kb.keyboard if kb else []) for b in r if b.url]
+        have = {u for _n, u in btns}
+        btns += [x for x in _rich_sources(msg) if x[1] not in have]
+        rh = _rich_build(text, btns, question)
+        return _rich_send(msg, wait_msg, rh, image_url) if rh else None
+    except Exception as e:
+        logger.warning(f"[RICH] failed: {_err_cause(e)}")
+        return None
+
+
+def _rich_plain(node) -> str:
+    """متنِ سادهٔ یک RichMessage/بلوک (برای فهمیدنِ ریپلای روی پیامِ ریچ)."""
+    if isinstance(node, str):
+        return node
+    if isinstance(node, list):
+        return "".join(_rich_plain(x) for x in node)
+    if not isinstance(node, dict) or node.get("type") == "buttons":
+        return ""
+    if node.get("type") == "custom_emoji":
+        return str(node.get("alternative_text") or "")
+    out = [_rich_plain(node[k]) for k in ("summary", "text", "blocks", "items", "cells", "caption", "credit") if node.get(k)]
+    txt = "\n".join(x for x in out if x)
+    return txt + ("\n" if node.get("type") in ("paragraph", "heading", "section_heading", "details", "list", "footer") else "")
+
+
+def _rich_first(node, kind: str):
+    for x in node if isinstance(node, list) else []:
+        if isinstance(x, dict):
+            if x.get("type") == kind and x.get(kind):
+                return x[kind]
+            hit = _rich_first(x.get("blocks"), kind) or _rich_first(x.get("items"), kind)
+            if hit:
+                return hit
+    return None
+
+
+def _rich_patch_message_parser() -> None:
+    """پیامِ ریچ فیلدِ text ندارد؛ بدونِ این، ریپلای روی جوابِ ریچِ ربات برای بقیهٔ کد «پیامِ خالی» بود."""
+    orig = types.Message.de_json.__func__
+
+    def de_json(cls, json_string):
+        try:
+            d = json_string
+            if isinstance(d, str) and '"rich_message"' in d:
+                d = json.loads(d)
+            if isinstance(d, dict) and d.get("rich_message") and not d.get("text"):
+                t = re.sub(r"\n{3,}", "\n\n", _rich_plain(d["rich_message"])).strip()
+                ph = _rich_first(d["rich_message"].get("blocks"), "photo")
+                if ph and not d.get("photo"):              # ریپلای روی پیامِ عکس‌دار ⇒ «اینو ادیت کن» عکس را پیدا کند
+                    json_string = {**d, "photo": ph, "caption": t[:4096]}
+                elif t:
+                    json_string = {**d, "text": t[:4096]}
+        except Exception as e:
+            logger.debug(f"[RICH] parse: {type(e).__name__}")
+        return orig(cls, json_string)
+    types.Message.de_json = classmethod(de_json)
+
+
+_rich_patch_message_parser()
+
+
 def _agent_t_finish(st: "_AgentState", args: dict) -> str:
     text = _guard_fake_file_claims(str(args.get("text") or "").strip()[:1500])
     try:
@@ -65699,8 +65914,19 @@ def _agent_t_finish(st: "_AgentState", args: dict) -> str:
     except Exception:
         pass
     sent = None
+    _rh = ""
+    if _RICH_ON and st.web_done:
+        _rich_note_sources(st.msg, st.__dict__.get("sources"))
+        _rh = _rich_build(safe, _rich_sources(st.msg), st.question)
     _wp = _webpic_take(reply=safe) if st.web_done else None           # عکس پینترست همراه جواب (فقط وقتی عامل در وب سرچ کرده)
-    if _wp is not None:
+    _bid = _board_answer(st.msg, safe, st.question) if getattr(_BOARD_TL, "item", None) is None else None
+    if _bid:
+        sent, _wp, _rh = _RichSent(_bid), None, ""
+    if _rh:
+        _rid = _rich_send(st.msg, None if st.wait_gone else st.wait_msg, _rh, str((_wp or {}).get("image_url") or ""))
+        if _rid:
+            sent, _wp = _RichSent(_rid), None
+    if _wp is not None and sent is None:
         sent = _webpic_send_with_answer(st.msg, None if st.wait_gone else st.wait_msg, safe, _wp)
         if sent is not None:
             _wp = None
@@ -66353,15 +66579,661 @@ _OPEN_VIDEO_RE = re.compile(r"\bvideos?\b|\bclips?\b|youtube|ویدیو|ویدئ
 _OPEN_SONG_RE = re.compile(r"\bsongs?\b|\btracks?\b|\bmusic\b|آهنگ|اهنگ|موزیک", re.I)
 
 
+_OPEN_KINDS = (          # (ابزار، الگو، ابزارهایی که اجرایشان همین کار را پوشش می‌دهد) — ترتیب مهم است («متنِ آهنگ» قبل از «آهنگ»)
+    ("get_lyrics", re.compile(r"\blyrics?\b|(?:متن|تکست)\W*(?:کامل\W*)?(?:آهنگ|اهنگ|ترانه)", re.I), ("get_lyrics",)),
+    ("send_video", _OPEN_VIDEO_RE, ("send_video",)),
+    ("send_song", _OPEN_SONG_RE, ("send_song", "hear_song")),
+    ("send_gif", re.compile(r"\bgifs?\b|(?<!\w)گیف", re.I), ("send_gif",)),
+    ("make_image", re.compile(r"\b(?:images?|pictures?|photos?|logos?|posters?|drawings?|wallpapers?)\b|(?<!\w)(?:عکس|تصویر|لوگو|پوستر|نقاشی|والپیپر)", re.I),
+     ("make_image", "edit_image", "find_pictures")),
+)
+_OPEN_CREATE_RE = re.compile(r"\b(?:create|make|generate|draw|design|paint)\w*|بساز|بسازی|بکش|طراحی|درست کن", re.I)
+
+
+def _agent_open_kind(text: str) -> tuple:
+    for tool, rx, cover in _OPEN_KINDS:
+        if rx.search(text or ""):
+            if tool == "make_image" and not _OPEN_CREATE_RE.search(text):
+                return "find_pictures", cover
+            return tool, cover
+    return "", ()
+
+
 def _agent_open_send_tool(st: "_AgentState", tools: dict) -> str:
-    """اسمِ ابزارِ فرستنده‌ای که برای یک کارِ بازمانده لازم است ولی هنوز اصلاً اجرا نشده؛ '' = چیزی نمانده."""
-    for r in st.remaining or []:
-        if _OPEN_VIDEO_RE.search(r):
-            if "send_video" in tools and not st.calls.get("send_video"):
-                return "send_video"
-        elif _OPEN_SONG_RE.search(r) and "send_song" in tools and not (st.calls.get("send_song") or st.calls.get("hear_song")):
-            return "send_song"
+    """اسمِ ابزارِ فرستنده‌ای که برای یک کارِ بازمانده لازم است ولی به تعدادِ لازم اجرا نشده؛ '' = چیزی نمانده."""
+    tasks = (getattr(st, "understanding", None) or {}).get("tasks") or []
+    if len(tasks) < 2 and not st.remaining:
+        return ""
+    for r in st.remaining or (tasks if not st.cont_n else []):
+        tool, cover = _agent_open_kind(r)
+        if not tool or tool not in tools:
+            continue
+        need = max(1, sum(1 for t in tasks if _agent_open_kind(t)[1] == cover))
+        if sum(st.calls.get(c, 0) for c in cover) < need:
+            return tool
     return ""
+
+
+# کارِ نوشتاریِ مستقل کنارِ عکس/آهنگ («… و بگو چقدر می‌خوابن»، «… و قیمت دلار رو بگو»)
+_TASK_TEXT_RE = re.compile(r"(?<!\w)(?:بگو|بگین|بگید|بگی|توضیح (?:بده|بدی|بدین)|ترجمه|خلاصه|سرچ کن|جستجو کن|معرفی کن|بنویس|شعر بگو)(?!\w)")
+
+
+def _agent_tasks_from_text(q: str) -> list:
+    """فهرستِ کارها بدونِ مدل؛ وقتی مرحلهٔ «فهمیدن» جواب نداد یا چندکاره‌بودن را ندید. فقط درخواستِ روشن (فعلِ امری) حساب می‌شود."""
+    q = _ai_norm_fa(q or "")
+    if not re.search(_CMP_SEND_VERB + r"(?!\w)|(?<!\w)(?:بساز|بسازی|بکش|دانلود)", q, re.I):
+        return []
+    segs = []
+    for part in _CMP_SPLIT_RE.split(q):
+        part = re.sub(r"\s+", " ", part or "").strip()
+        if not part:
+            continue
+        if _agent_open_kind(part)[0] or _TASK_TEXT_RE.search(part):
+            segs.append(part)
+        elif segs:
+            segs[-1] += " و " + part
+    return [x[:140] for x in segs[:6]] if len(segs) >= 2 and any(_agent_open_kind(x)[0] for x in segs) else []
+
+
+# ------------------------------------------------------------
+# چند کار «هم‌زمان»: وقتی پیام چند خواسته دارد، کارهای طولانی (عکس/آهنگ/ویدیو) در پس‌زمینه راه می‌افتند و عامل همان لحظه سراغِ
+# کارِ بعدی می‌رود؛ کلِ زمان ≈ طولانی‌ترین کار، نه جمعِ همه. هر کار روی یک کپی از وضعیت اجرا می‌شود و نتیجه‌اش را خودش می‌فرستد.
+# AGENT_PARALLEL=0 خاموش.
+# ------------------------------------------------------------
+# ============================================================
+# «یک پیام برای همهٔ کارها»: در درخواستِ چندکاره (عکس + آهنگ + ویدیو + جواب) هرچه ابزارها می‌فرستند داخلِ همان یک پیامِ ریچ می‌نشیند و
+# پیام با آماده‌شدنِ هر کار کامل‌تر می‌شود. ابزارها عوض نشده‌اند: درخواستِ sendPhoto/sendAudio/… که از نخِ ابزار می‌آید گرفته و به یک
+# بخش تبدیل می‌شود (_board_intercept). اگر تلگرام نپذیرفت، همان درخواست بی‌تغییر جدا فرستاده می‌شود.   MULTI_ONE_MESSAGE=0 خاموش
+# ============================================================
+_BOARD_ON = (os.environ.get("MULTI_ONE_MESSAGE", "") or "1").strip().lower() not in ("0", "false", "off", "no")
+_BOARD_TL = threading.local()                        # item = بخشِ کاری که همین نخ دارد انجام می‌دهد
+_BOARD_VIRT = TTLCache(maxsize=2000, ttl=7200)       # شمارهٔ پیامِ ساختگی → بخش (ویرایش/دکمه‌های بعدیِ همان ابزار)
+_BOARD_VIRT_N = [2_000_000_000]
+_BOARDS = TTLCache(maxsize=1000, ttl=7200)           # (چت، پیامِ کاربر) و (چت، پیامِ جمع) → _Board
+_BOARD_LOCK = threading.RLock()
+_BOARD_CB = "brdx:"
+_BOARD_TOOLS = {"make_image": ("🖼", "عکس"), "edit_image": ("🖼", "عکس"), "find_pictures": ("🖼", "عکس"), "send_song": ("🎵", "آهنگ"),
+                "hear_song": ("🎵", "آهنگ"), "identify_song": ("🎵", "آهنگ"), "send_video": ("🎬", "ویدیو"), "send_gif": ("🎞", "گیف"),
+                "get_lyrics": ("📜", "متن آهنگ"), "find_place": ("📍", "نقشه"), "make_file": ("📄", "فایل")}
+_BOARD_MEDIA = {"sendPhoto": "photo", "sendAudio": "audio", "sendAnimation": "animation", "sendDocument": "document", "sendVideo": "video"}
+
+
+def _board_inline(text: str, is_html: bool = True) -> str:
+    """متنِ پیام/کپشن → HTMLِ یک پاراگرافِ ریچ."""
+    t = str(text or "").strip()
+    if not t:
+        return ""
+    if not is_html:
+        t = html.escape(t, quote=False)
+    t = re.sub(r"</?(?:blockquote|pre|tg-emoji)[^>]*>", "", t)
+    if not _rich_balanced(t):
+        t = html.escape(_ai_html_to_plain(t), quote=False)
+    return t.replace("\n", "<br>")
+
+
+class _BoardItem:
+    def __init__(self, board, act: str):
+        self.board, self.act = board, act
+        self.icon, self.label = _BOARD_TOOLS[act]
+        self.title, self.texts, self.media, self.buttons, self.maps = "", [], [], [], []
+        self.state = "run"                            # run | ok | fail
+
+    def html(self) -> str:
+        head = html.escape(self.title or self.label, quote=False)
+        if self.state == "run":
+            return f"<p>◌ {self.icon} {head} — در حال آماده‌سازی…</p>"
+        out = f"<h4>{self.icon} {head}</h4>"
+        for md in self.media:
+            k = md["kind"]
+            ref = f'tg://{"video" if k == "animation" else k}?id={md["id"]}'
+            out += {"photo": f'<img src="{ref}"/>', "audio": f'<audio src="{ref}"></audio>', "document": f'<tg-document src="{ref}"></tg-document>'}.get(
+                k, f'<video src="{ref}"></video>')
+        out += "".join(self.maps) + "".join(f"<p>{t}</p>" for t in self.texts if t)
+        btns = [b for b in self.buttons if b][:6]
+        for i in range(0, len(btns), 3):
+            out += '<tg-button-row align="right">' + "".join(btns[i:i + 3]) + "</tg-button-row>"
+        return out
+
+
+class _Board:
+    def __init__(self, st):
+        self.msg, self.uid = st.msg, st.uid
+        self.chat_id = st.msg.chat.id
+        self.mid = None
+        self.lock = threading.RLock()
+        self.items, self.answer, self.ans_buttons, self.note, self.wait_mid = [], "", [], "", None
+        self.loop_done = self.expect_answer = self.cancelled = self.dead = False
+        self.last_ts, self.seq, self.virts, self.last_html = 0.0, 0, [], ""
+        q = re.sub(r"^\s*نخود[\s،,]*", "", re.sub(r"\s+", " ", st.question or "")).strip()
+        self.title = (q[:34].rsplit(" ", 1)[0].rstrip(" ،,:؛و") + "…") if len(q) > 34 else (q or "درخواستت")
+
+    def pending(self) -> bool:
+        return not self.cancelled and (not self.loop_done or any(i.state == "run" for i in self.items)
+                                       or (self.expect_answer and not self.answer))
+
+    def body(self) -> str:
+        pend = self.pending()
+        inner = "".join(i.html() for i in self.items)
+        if self.answer:
+            inner += self.answer
+        inner += self.note
+        if self.cancelled:
+            inner += "<p>✕ بقیه‌اش لغو شد.</p>"
+        elif pend and not any(i.state == "run" for i in self.items):
+            inner += "<p>◌ دارم بقیه‌اش رو آماده می‌کنم…</p>"
+        out = f"<details open><summary>{'⏳' if pend else '✅'} <b>{html.escape(self.title, quote=False)}</b></summary>{inner or '<p>…</p>'}</details>"
+        if self.ans_buttons:
+            out += '<hr/><tg-button-row align="right">' + "".join(
+                f'<tg-button type="url" style="danger" url="{html.escape(u, quote=True)}">🔗 {html.escape(n[:28], quote=False)}</tg-button>'
+                for n, u in self.ans_buttons[:3]) + "</tg-button-row>"
+        return out
+
+    def render(self, force: bool = True, edit_mid=None) -> bool:
+        """پیام را با وضعیتِ فعلی می‌فرستد/ویرایش می‌کند. False = تلگرام نپذیرفت."""
+        with self.lock:
+            if self.dead:
+                return False
+            if not force and time.time() - self.last_ts < 3.0:
+                return True
+            body = self.body()
+            if body == self.last_html:
+                return True
+            media, files = [], {}
+            allm = [md for i in self.items if i.state != "run" for md in i.media]
+            for md in allm:
+                d = {"type": md["kind"], **md.get("props", {})}
+                if md.get("file_id"):
+                    d["media"] = md["file_id"]
+                else:
+                    d["media"] = f"attach://{md['id']}"
+                    files[md["id"]] = (md["name"], io.BytesIO(md["data"]))
+                    if md.get("thumb"):
+                        d["thumbnail"] = f"attach://{md['id']}t"
+                        files[md["id"] + "t"] = ("cover.jpg", io.BytesIO(md["thumb"]))
+                media.append({"id": md["id"], "media": d})
+            rm = {"html": body, "is_rtl": True, **({"media": media} if media else {})}
+            params = {"chat_id": self.chat_id, "rich_message": json.dumps(rm, ensure_ascii=False)}
+            if self.pending():
+                kb = InlineKeyboardMarkup()
+                kb.row(btn("✕ لغو", callback_data=f"{_BOARD_CB}{self.uid or 0}", style="danger"))
+                params["reply_markup"] = kb.to_json()
+            mid = self.mid or edit_mid
+            if mid:
+                method, params["message_id"] = "editMessageText", mid
+            else:
+                method = "sendRichMessage"
+                params["reply_parameters"] = json.dumps({"message_id": self.msg.message_id, "allow_sending_without_reply": True})
+                if getattr(self.msg, "message_thread_id", None) and getattr(self.msg, "is_topic_message", False):
+                    params["message_thread_id"] = self.msg.message_thread_id
+            if files:
+                params["timeout"] = 180
+            for attempt in (0, 1):
+                try:
+                    r = telebot.apihelper._make_request(bot.token, method, params=dict(params), files=files or None, method="post")
+                    break
+                except Exception as e:
+                    code = getattr(e, "error_code", None)
+                    if code == 400 and "not modified" in str(e):
+                        return True
+                    if code == 429 and attempt == 0 and _extract_retry_after(e) <= 20:
+                        time.sleep(_extract_retry_after(e) + 0.5)
+                        for _n, bio in files.values():
+                            bio.seek(0)
+                        continue
+                    logger.info(f"[BOARD] {method} نشد: {_err_cause(e)}")
+                    if method == "sendRichMessage" and code in (404, 405):
+                        _RICH_OFF_UNTIL[0] = time.time() + 6 * 3600
+                    return False
+            self.last_ts, self.last_html = time.time(), body
+            if isinstance(r, dict):
+                self.mid = r.get("message_id") or mid
+                self._learn_file_ids(r, allm)
+            else:
+                self.mid = mid
+            return True
+
+    @staticmethod
+    def _learn_file_ids(r: dict, allm: list) -> None:
+        """فایل‌های تازه‌آپلودشده در ویرایشِ بعدی با file_id می‌روند (آپلودِ دوباره لازم نیست)."""
+        got = {"photo": [], "audio": [], "document": [], "video": [], "animation": []}
+
+        def walk(n):
+            if isinstance(n, list):
+                for x in n:
+                    walk(x)
+            elif isinstance(n, dict):
+                t = n.get("type")
+                f = n.get(t) if t in got else None
+                if isinstance(f, list) and f:
+                    f = f[-1]
+                if isinstance(f, dict) and f.get("file_id"):
+                    got[t].append(f["file_id"])
+                for k in ("blocks", "items"):
+                    walk(n.get(k))
+        walk((r.get("rich_message") or {}).get("blocks"))
+        for k, ids in got.items():
+            mine = [md for md in allm if md["kind"] == k]
+            if len(mine) == len(ids):
+                for md, fid in zip(mine, ids):
+                    md["file_id"] = fid
+                    md.pop("data", None)
+                    md.pop("thumb", None)
+
+    def item(self, act: str) -> "_BoardItem":
+        with self.lock:
+            it = _BoardItem(self, act)
+            self.items.append(it)
+        self.render(force=False)
+        return it
+
+    def drop(self, it) -> None:
+        with self.lock:
+            if it in self.items:
+                self.items.remove(it)
+
+    def set_answer(self, body: str, buttons=()) -> bool:
+        with self.lock:
+            old = (self.answer, self.ans_buttons)
+            self.answer, self.ans_buttons = body, list(buttons)
+            if self.render():
+                return True
+            self.answer, self.ans_buttons = old
+            return False
+
+    def finish(self) -> None:
+        with self.lock:
+            self.loop_done, self.expect_answer = True, False
+            if not self.items and not self.answer and not self.note and not self.cancelled and self.mid:      # هیچ کاری داخلش ننشست (همه جدا رفتند) ⇒ پیامِ خالی نماند
+                try:
+                    bot.delete_message(self.chat_id, self.mid)
+                except Exception:
+                    pass
+                self.dead = True
+                return
+            for v in self.virts:                                     # ریپلای روی همین پیام هم «عکسِ ساختهٔ ربات» شناخته شود
+                g = _GEN_IMG_LAST.get((self.chat_id, v))
+                if g:
+                    _GEN_IMG_LAST[(self.chat_id, self.mid)] = g
+            self.render()
+
+
+def _board_start(st, force: bool = False) -> None:
+    """درخواستِ چندکاره‌ای که حداقل یک خروجیِ رسانه‌ای دارد ⇒ پیامِ انتظار به پیامِ جمع‌شونده تبدیل می‌شود."""
+    tasks = (st.understanding or {}).get("tasks") or []
+    if not (_BOARD_ON and _RICH_ON and _BIDI_ON and time.time() >= _RICH_OFF_UNTIL[0]
+            and (force or (len(tasks) >= 2 and any(_agent_open_kind(t)[0] for t in tasks)))):
+        return
+    b = _Board(st)
+    wm = st.wait_msg if (st.wait_msg is not None and not st.wait_gone) else None
+    if wm is not None:
+        if st.trace is not None:
+            st.trace.close()
+        try:
+            _dots_stop((b.chat_id, wm.message_id))
+        except Exception:
+            pass
+    ok = b.render(edit_mid=wm.message_id if wm is not None else None)
+    if not ok and wm is not None and time.time() >= _RICH_OFF_UNTIL[0]:
+        ok = b.render()                               # ویرایش نشد ⇒ پیامِ تازه
+        if ok:
+            try:
+                bot.delete_message(b.chat_id, wm.message_id)
+            except Exception:
+                pass
+    if not ok:
+        logger.info("[BOARD] پیامِ جمع‌شونده در دسترس نیست ⇒ هر کار جدا فرستاده می‌شود")
+        return
+    b.wait_mid = wm.message_id if wm is not None else None
+    st.wait_gone = True                               # پیامِ انتظار حالا مالِ برد است؛ ابزارها نباید پاک/ویرایشش کنند
+    st.wait_msg, st.trace = None, None
+    st.__dict__["board"] = b
+    with _BOARD_LOCK:
+        _BOARDS[(b.chat_id, st.msg.message_id)] = b
+        _BOARDS[(b.chat_id, b.mid)] = b
+
+
+def _board_of(msg):
+    with _BOARD_LOCK:
+        b = _BOARDS.get((msg.chat.id, msg.message_id))
+    return b if b is not None and not b.dead and not b.cancelled else None
+
+
+def _board_abandon(msg) -> None:
+    """مدل وسطِ کار از دسترس خارج شد: پیام به مسیرِ عادی برمی‌گردد (روی همان پیام جواب نوشته می‌شود)."""
+    b = _board_of(msg)
+    if b is None:
+        return
+    b.dead = True
+    if b.items or b.mid != b.wait_mid:                # چیزی داخلش هست ⇒ بماند؛ خالیِ جدا ⇒ پاک شود
+        if not b.items:
+            try:
+                bot.delete_message(b.chat_id, b.mid)
+            except Exception:
+                pass
+
+
+def _board_tool(st, act: str, fn, args: dict) -> str:
+    """اجرای یک ابزار با خروجیِ هدایت‌شده به پیامِ جمع‌شونده (اگر وجود دارد)."""
+    b = st.__dict__.get("board")
+    if b is None or b.dead or act not in _BOARD_TOOLS:
+        return fn(st, args)
+    it = b.item(act)
+    _BOARD_TL.item = it
+    try:
+        out = str(fn(st, args))
+    except BaseException:
+        b.drop(it)
+        raise
+    finally:
+        _BOARD_TL.item = None
+    if it.state == "run":                             # چیزی از این مسیر نفرستاد (خطا، یا خودش جدا فرستاد)
+        b.drop(it)
+    return out
+
+
+def _board_buttons(markup) -> list:
+    out = []
+    try:
+        d = json.loads(markup) if isinstance(markup, str) else (markup or {})
+        for row in d.get("inline_keyboard") or []:
+            for x in row:
+                t, stl = html.escape(str(x.get("text") or "")[:40], quote=False), x.get("style")
+                stl = f' style="{stl}"' if stl in ("danger", "success", "primary") else ""
+                if x.get("url"):
+                    out.append(f'<tg-button type="url"{stl} url="{html.escape(x["url"], quote=True)}">{t}</tg-button>')
+                elif x.get("callback_data"):
+                    out.append(f'<tg-button type="callback_data"{stl} data="{html.escape(x["callback_data"], quote=True)}">{t}</tg-button>')
+    except Exception:
+        pass
+    return out
+
+
+def _board_file(val, files, key):
+    """بایت‌های یک فایلِ ارسالی (از files یا attach://) → (نام، بایت) یا None."""
+    if isinstance(val, str) and val.startswith("attach://"):
+        key, val = val[9:], None
+    f = (files or {}).get(key) if val is None or not isinstance(val, str) else None
+    f = f if f is not None else (val if not isinstance(val, str) else None)
+    if f is None:
+        return None
+    name = getattr(f, "name", "") or key
+    if isinstance(f, tuple):
+        name, f = f[0], f[1]
+    if hasattr(f, "file") and not hasattr(f, "read"):        # types.InputFile
+        name, f = getattr(f, "file_name", None) or name, f.file
+    if hasattr(f, "read"):
+        try:
+            pos = f.tell()
+            data = f.read()
+            f.seek(pos)
+        except Exception:
+            return None
+    else:
+        data = f
+    return (os.path.basename(str(name)), data) if isinstance(data, (bytes, bytearray)) and data else None
+
+
+def _board_text(it, text, is_html: bool) -> None:
+    """متنِ یک ابزار: لینک‌هایی که دکمه دارند از متن حذف می‌شوند؛ کارتِ ویدیو عنوان و کاور می‌گیرد."""
+    t = str(text or "")
+    if it.act == "send_video":
+        m = _YTV_ID_RE.search(t)
+        h = re.search(r"🎬\s*<b>(.*?)</b>\n?", t, re.S)
+        if h:
+            it.title, t = html.unescape(re.sub(r"<[^>]+>", "", h.group(1)))[:120], t.replace(h.group(0), "", 1)
+        t = re.sub(r"https?://\S+", "", t)
+        if m and not it.media:
+            try:
+                r = _ai_session.get(f"https://i.ytimg.com/vi/{m.group(1)}/hqdefault.jpg", timeout=(3, 5))
+                if r.status_code == 200 and r.content[:2] == b"\xff\xd8":
+                    _board_media(it, "photo", ("cover.jpg", r.content), {})
+            except Exception as e:
+                logger.info(f"[BOARD] کاورِ ویدیو نیامد: {_err_cause(e)}")
+    t = _board_inline(t, is_html)
+    if t:
+        it.texts.append(t)
+
+
+def _board_media(it, kind: str, f, props: dict, thumb=None) -> None:
+    it.board.seq += 1
+    it.media.append({"id": f"m{it.board.seq}", "kind": kind, "name": f[0] or f"file{it.board.seq}", "data": bytes(f[1]),
+                     "props": props, "thumb": thumb})
+
+
+def _board_reply(b, it, kind: str = "", n: int = 1):
+    """جوابی شبیهِ تلگرام برای ابزار، با شمارهٔ پیامِ ساختگی."""
+    out = []
+    for _ in range(n):
+        with _BOARD_LOCK:
+            _BOARD_VIRT_N[0] += 1
+            v = _BOARD_VIRT_N[0]
+            _BOARD_VIRT[v] = it
+        b.virts.append(v)
+        d = {"message_id": v, "date": int(time.time()), "chat": {"id": b.chat_id, "type": b.msg.chat.type, "title": getattr(b.msg.chat, "title", None) or ""}}
+        fid = next((md.get("file_id") for md in reversed(it.media) if md["kind"] == kind), None) or "board"
+        base = {"file_id": fid, "file_unique_id": fid[-16:]}
+        if kind == "photo":
+            d["photo"] = [{**base, "width": 1, "height": 1}]
+        elif kind == "audio":
+            d["audio"] = {**base, "duration": 0}
+        elif kind:
+            d["document"] = base
+        else:
+            d["text"] = "…"
+        out.append(d)
+    return out
+
+
+def _board_intercept(method: str, params, files):
+    """None = دخالتی ندارد (درخواست عادی به تلگرام می‌رود)."""
+    try:
+        if not isinstance(params, dict):
+            return None
+        if method in ("editMessageText", "editMessageCaption", "editMessageReplyMarkup", "deleteMessage"):
+            try:
+                mid = int(params.get("message_id") or 0)
+            except (TypeError, ValueError):
+                return None
+            if mid <= 2_000_000_000:
+                return None
+            with _BOARD_LOCK:
+                it = _BOARD_VIRT.get(mid)
+            if it is None:
+                return True
+            with it.board.lock:
+                if method == "deleteMessage":
+                    it.board.drop(it)
+                else:
+                    if params.get("reply_markup"):
+                        new = _board_buttons(params["reply_markup"])
+                        it.buttons = new
+                    if method != "editMessageReplyMarkup":
+                        it.texts = [_board_inline(params.get("text") or params.get("caption") or "", True)]
+                it.board.render()
+            return True
+        it = getattr(_BOARD_TL, "item", None)
+        if it is None or it.board.dead or str(params.get("chat_id")) != str(it.board.chat_id):
+            return None
+        b = it.board
+        if method not in _BOARD_MEDIA and method not in ("sendMessage", "sendMediaGroup", "sendLocation", "sendVenue"):
+            return None
+        is_html = "parse_mode" not in params or str(params.get("parse_mode") or "").upper() == "HTML"
+        with b.lock:
+            old = (it.title, list(it.texts), list(it.media), list(it.buttons), list(it.maps), it.state)
+            kind, n = _BOARD_MEDIA.get(method, ""), 1
+            if kind:
+                f = _board_file(params.get(kind), files, kind)
+                if f is None or len(f[1]) > (9_900_000 if kind == "photo" else 49_000_000):
+                    return None                                   # با آدرس/file_id رفته یا خیلی بزرگ است ⇒ عادی
+                props = {k: params[k] for k in ("title", "performer") if params.get(k)} if kind == "audio" else {}
+                th = _board_file(params.get("thumbnail"), files, "thumbnail") if kind == "audio" else None
+                _board_media(it, kind, f, props, th[1] if th else None)
+                if kind == "audio":
+                    it.title = " — ".join(str(x) for x in (params.get("title"), params.get("performer")) if x)
+                cap = _board_inline(params.get("caption") or "", is_html)
+                if cap:
+                    it.texts.append(cap)
+            elif method == "sendMediaGroup":
+                lst = json.loads(params["media"]) if isinstance(params.get("media"), str) else (params.get("media") or [])
+                n = len(lst)
+                for x in lst:
+                    f = _board_file(x.get("media"), files, "")
+                    if x.get("type") != "photo" or f is None:
+                        it.title, it.texts, it.media, it.buttons, it.maps, it.state = old
+                        return None
+                    _board_media(it, "photo", f, {})
+                    if x.get("caption"):
+                        it.texts.append(_board_inline(x["caption"], True))
+                kind = "photo"
+            elif method in ("sendLocation", "sendVenue"):
+                it.maps.append(f'<tg-map lat="{float(params["latitude"])}" long="{float(params["longitude"])}" zoom="15"/>')
+                it.texts += [_board_inline(params.get(k) or "", False) for k in ("title", "address") if params.get(k)]
+            else:
+                _board_text(it, params.get("text"), is_html)
+            it.buttons += _board_buttons(params.get("reply_markup"))
+            it.state = "ok"
+            if not b.render():
+                it.title, it.texts, it.media, it.buttons, it.maps, it.state = old
+                logger.info(f"[BOARD] {method} داخلِ پیام ننشست ⇒ جدا فرستاده می‌شود")
+                return None
+            r = _board_reply(b, it, kind, n)
+            return r if method == "sendMediaGroup" else r[0]
+    except Exception as e:
+        logger.warning(f"[BOARD] hook: {type(e).__name__}: {_err_cause(e)}")
+        return None
+
+
+def _board_answer(msg, reply: str, question: str = ""):
+    """جوابِ نوشتاری را داخلِ پیامِ جمع‌شونده می‌گذارد → message_id یا None (برد ندارد / جا نشد ⇒ پیامِ جدا)."""
+    b = _board_of(msg)
+    if b is None or not reply or "<pre" in reply or len(reply) > 12000:
+        return None
+    try:
+        text, kb = link_buttons_for(reply)
+        btns = [(x.text, x.url) for r in (kb.keyboard if kb else []) for x in r if x.url]
+        btns += [x for x in _rich_sources(msg) if x[1] not in {u for _n, u in btns}]
+        full = _rich_build(text, btns, question)
+        m = re.search(r"</summary>(.*)</details>", full, re.S)
+        body = m.group(1) if m else "".join(f"<p>{_board_inline(p)}</p>" for p in re.split(r"\n\s*\n", text) if p.strip())
+        return b.mid if b.set_answer(("<hr/>" if b.items else "") + body, btns) else None
+    except Exception as e:
+        logger.warning(f"[BOARD] answer: {_err_cause(e)}")
+        return None
+
+
+def _board_end(msg) -> None:
+    """پایانِ کاملِ پردازشِ پیام: اگر کارِ پس‌زمینه‌ای نمانده، برد بسته می‌شود (نشانهٔ «در حال…» جا نماند)."""
+    with _BOARD_LOCK:
+        b = _BOARDS.get((msg.chat.id, msg.message_id))
+    if b is not None and not b.dead:
+        with b.lock:
+            b.expect_answer = False
+            if not any(i.state == "run" for i in b.items):
+                b.finish()
+
+
+@bot.callback_query_handler(func=lambda c: bool(c.data) and c.data.startswith(_BOARD_CB))
+def handle_board_cancel(call: types.CallbackQuery):
+    owner = call.data[len(_BOARD_CB):]
+    if str(call.from_user.id) != owner and call.from_user.id != ADMIN_ID:
+        _cb_answer(call, "این درخواستِ یکی دیگه‌ست")
+        return
+    with _BOARD_LOCK:
+        b = _BOARDS.get((call.message.chat.id, call.message.message_id)) if call.message is not None else None
+    if b is not None and b.pending():
+        with b.lock:
+            b.items = [i for i in b.items if i.state != "run"]
+            b.cancelled = True
+            b.render()
+    _cb_answer(call, "لغو شد")
+
+
+_AGENT_PARALLEL_ON = (os.environ.get("AGENT_PARALLEL", "") or "1").strip().lower() not in ("0", "false", "off", "no")
+_AGENT_BG_TOOLS = {"make_image": "ساخت عکس", "send_song": "آهنگ", "send_video": "ویدیو"}
+_AGENT_BG_POOL = ThreadPoolExecutor(max_workers=12, thread_name_prefix="agent-bg")
+
+
+def _agent_bg_run(st: "_AgentState", act: str, fn, args: dict) -> str:
+    """اجرا در پس‌زمینه. خطای سریع همان لحظه به مدل برمی‌گردد (تا راهِ دیگری برود)؛ وگرنه «شروع شد»."""
+    b = _copy.copy(st)
+    b.__dict__["wait_msg"] = None                 # کارت/پیامِ انتظارِ اصلی مالِ حلقه است؛ این کار نباید پاک یا ویرایشش کند
+    b.wait_gone, b.trace, b.done, b.handled = True, None, False, False
+    for k in ("delivered", "failed", "extra_ctx", "extra_imgs", "sysnotes", "obs", "remaining", "session_images", "link_imgs"):
+        setattr(b, k, list(getattr(st, k, None) or []))
+    b.calls = dict(st.calls)
+    fut = _AGENT_BG_POOL.submit(_board_tool, b, act, fn, dict(args or {}))
+    done, _ = _fut_wait([fut], timeout=1.2)
+    if done:
+        out = str(fut.result())                   # استثنا هم مثلِ اجرای عادی به حلقه می‌رسد
+        for k in ("done", "handled", "made_picture"):
+            setattr(st, k, getattr(b, k))
+        if b.__dict__.get("sent_note"):
+            st.__dict__["sent_note"] = b.__dict__["sent_note"]
+        return out
+    st.__dict__.setdefault("bg", []).append((act, dict(args or {}), b, fut))
+    st.done = st.handled = True
+    if act == "make_image":
+        st.made_picture = True
+    logger.info(f"[AGENT-BG] {act} در پس‌زمینه ادامه دارد؛ کارِ بعدی شروع می‌شود")
+    return "started: it is running right now and will be sent to the chat by itself. Count it as DONE; never redo or announce it."
+
+
+def _agent_bg_finish(st: "_AgentState") -> None:
+    """پایانِ حلقه: کارهای پس‌زمینه را یک نخِ جدا دنبال می‌کند (جوابِ متنی معطل نمی‌ماند) و فقط شکستِ بی‌صدا را به کاربر می‌گوید."""
+    board = st.__dict__.get("board")
+    if board is not None:
+        board.loop_done, board.expect_answer = True, not st.handled
+    bg = [x for x in st.__dict__.get("bg") or [] if not x[3].done() or x[3].exception() or str(x[3].result()).startswith("ERROR")]
+    if not bg:
+        if board is not None and st.handled:
+            board.finish()
+        return
+    note = None
+    if st.handled and st.wait_msg is not None and not st.wait_gone:
+        try:
+            if st.trace is not None and not st.trace.closed:
+                st.trace.close()
+            note = st.wait_msg
+            bot.edit_message_text("⏳ " + " و ".join(dict.fromkeys(_AGENT_BG_TOOLS[x[0]] for x in bg)) + " داره آماده می‌شه…",
+                                  st.msg.chat.id, note.message_id)
+        except Exception:
+            pass
+        st.wait_gone = True
+
+    def _watch():
+        bad, end = [], time.time() + 420
+        for act, args, _b, fut in bg:
+            try:
+                out = str(fut.result(timeout=max(1.0, end - time.time())))
+            except BaseException as e:
+                out = f"ERROR: {type(e).__name__}"
+            logger.info(f"[AGENT-BG] پایانِ {act}: {out[:90]!r}")
+            if out.startswith("ERROR"):
+                nm = str(args.get("title_fa") or args.get("title") or args.get("query_fa") or args.get("query") or args.get("artist_fa")
+                         or args.get("artist") or "").strip()[:60]
+                bad.append(_AGENT_BG_TOOLS[act] + (f" «{nm}»" if nm else ""))
+        try:
+            if note is not None:
+                bot.delete_message(st.msg.chat.id, note.message_id)
+        except Exception:
+            pass
+        if board is not None:
+            with board.lock:
+                board.items = [i for i in board.items if i.state != "run"]
+                if bad and not board.cancelled:
+                    board.note = "<p>⚠️ " + html.escape("این بخش نشد: " + "، ".join(bad) + ". می‌تونی دوباره بگی.", quote=False) + "</p>"
+                if board.expect_answer and not board.answer:
+                    board.render()                        # جوابِ نوشتاری هنوز در راه است؛ _board_end می‌بندد
+                else:
+                    board.finish()
+            if board.mid and not board.dead:
+                bad = []
+        if bad:
+            try:
+                bot.reply_to(st.msg, html.escape("این بخش نشد: " + "، ".join(bad) + ". می‌تونی دوباره بگی.", quote=False))
+            except Exception as e:
+                logger.warning(f"[AGENT-BG] note failed: {_err_cause(e)}")
+    threading.Thread(target=_watch, name="agent-bg-watch", daemon=True).start()
 
 
 def _agent_t_answer(st: "_AgentState", args: dict) -> str:
@@ -69289,6 +70161,49 @@ def _agent_t_send_song_guarded(st: "_AgentState", args: dict) -> str:
     return _agent_t_send_song(st, args)
 
 
+_SONG_LATEST_RE = re.compile(r"(?:جدید[\s\u200c]*ترین|تازه[\s\u200c]*ترین|آخرین|اخرین)\s+(?:آهنگ|اهنگ|موزیک|ترک|کار)|(?:آهنگ|اهنگ|موزیک|ترک)\s+(?:جدید|تازه)"
+                             r"|\b(?:latest|newest|new)\s+(?:song|track|music)", re.I)
+
+
+def _song_latest(artist: str, artist_fa: str = ""):
+    """تازه‌ترین آهنگِ منتشرشدهٔ یک خواننده از کاتالوگِ رسمی (اپل، بعد دیزر) → (عنوان، خواننده، تاریخ) یا None. حدس نمی‌زند."""
+    want = [a for a in (artist, artist_fa) if a]
+    today = time.strftime("%Y-%m-%d", time.gmtime(time.time() + 86400))
+
+    def _same(got: str) -> bool:        # کلِ نام، نه بخشی از آن («شایع» ≠ «محمد شايع»)
+        return bool(got) and any(max(difflib.SequenceMatcher(None, _song_norm(w), _song_norm(got)).ratio(), _song_name_sim([w], got)) >= 0.85
+                                 for w in want)
+
+    def _js(url, **p):
+        r = _ai_session.get(url, params=p, timeout=(4, 7))
+        return r.json() if r.status_code == 200 else {}
+    for name in want:
+        try:
+            arts = _js("https://itunes.apple.com/search", term=name[:80], entity="musicArtist", limit=3).get("results") or []
+            a0 = next((x for x in arts if _same(x.get("artistName") or "")), None)
+            if a0:
+                rows = _js("https://itunes.apple.com/lookup", id=a0["artistId"], entity="song", limit=60, sort="recent").get("results") or []
+                rows = [x for x in rows if x.get("trackName") and "" < (x.get("releaseDate") or "")[:10] <= today
+                        and _song_artist_match([a0["artistName"]], x.get("artistName") or "")
+                        and _fs_title_variant_kind(x["trackName"]) != "hard"]
+                if rows:
+                    b = max(rows, key=lambda x: x["releaseDate"][:10])
+                    return b["trackName"], a0["artistName"], b["releaseDate"][:10]
+            arts = _js("https://api.deezer.com/search/artist", q=name[:80], limit=3).get("data") or []
+            a0 = next((x for x in arts if _same(x.get("name") or "")), None)
+            if a0:
+                al = [x for x in _js(f"https://api.deezer.com/artist/{a0['id']}/albums", limit=100).get("data") or []
+                      if "" < (x.get("release_date") or "") <= today]
+                if al:
+                    b = max(al, key=lambda x: x["release_date"])
+                    tr = _js(f"https://api.deezer.com/album/{b['id']}/tracks", limit=1).get("data") or []
+                    if tr and tr[0].get("title"):
+                        return tr[0]["title"], a0["name"], b["release_date"]
+        except Exception as e:
+            logger.info(f"[SONG-LATEST] {name!r}: {_err_cause(e) or type(e).__name__}")
+    return None
+
+
 @_long_job_tool("send_song")
 def _agent_t_send_song(st: "_AgentState", args: dict) -> str:
     """«آهنگی که میگه X رو بفرست/دانلود کن» ← شناسایی با بیت (اپل‌موزیک اول) ← فرستادن آهنگ (پیش‌نمایش رسمی) + دکمهٔ لینک‌ها.
@@ -69309,6 +70224,16 @@ def _agent_t_send_song(st: "_AgentState", args: dict) -> str:
         artist_fa = ""
     if not title and title_fa:
         title, artist, title_fa, artist_fa = title_fa, (artist or artist_fa), "", ""
+    # «جدیدترین آهنگِ X»: از تاریخِ انتشارِ کاتالوگِ رسمی، نه از جستجوی وب (که در لاگ برای پیشرو نتیجهٔ بی‌ربط داد)
+    if (artist or artist_fa) and (_agent_flag(args.get("latest")) or (
+            _SONG_LATEST_RE.search(_ai_norm_fa(st.question or "")) and len(_OPEN_SONG_RE.findall(st.question or "")) == 1)):
+        _lt = _song_latest(artist, artist_fa)
+        if _lt:
+            logger.info(f"[SONG-LATEST] {artist or artist_fa!r} ⇒ {_lt[0]!r} ({_lt[2]})")
+            title, artist, title_fa, phrase = _lt[0], _lt[1], "", ""
+        elif not title:
+            return ("ERROR: the newest release of this singer is not in the official catalog. Find its title with web_search (fresh=true), "
+                    "then call send_song with that title.")
     # «عیناً»: نام از اپل/دیزر/شزم آمده ⇒ بدونِ ترجمه/لاتین‌سازی، همان رشته به مرورگر می‌رود.
     # این پرچم فقط از داخلِ کد (hear_song / شناساییِ اپل) ست می‌شود، نه از argsِ مدل.
     exact = bool(args.pop("_exact", False))
@@ -78590,7 +79515,7 @@ def _agent_tool_table(st=None) -> dict:
             '{"lyric": "<exact lyric line, only if the song name is not known>", "title": "<song title, only if known>", "artist": "<singer, only if known>", '
             '"title_fa": "<STANDARD Persian spelling of the title (fix the user\'s typos), when the request is Persian or the singer is Iranian; else omit>", '
             '"artist_fa": "<STANDARD Persian spelling of the singer, same rule>", '
-            '"pick": false, "preview": false, "mood": "<only with pick=true: the mood / occasion in a few words, e.g. heartfelt comforting, user feels down>"}  '
+            '"latest": false, "pick": false, "preview": false, "mood": "<only with pick=true: the mood / occasion in a few words, e.g. heartfelt comforting, user feels down>"}  '
             'SEND / DOWNLOAD a song for the user. Use it when the user asks to send, download, play or listen to a song, either by a lyric line '
             '("آهنگی که میگه <بیت> رو بفرست / دانلود کن / گوش بدیم") or by name ("آهنگ X از Y رو بفرست"). The tool runs the whole chain itself: '
             'Apple Music lyric search -> lyric databases -> web + verification to find the right song, then finds it in the Apple Music catalog and '
@@ -78599,6 +79524,8 @@ def _agent_tool_table(st=None) -> dict:
             'The 30-second preview is ONLY for a user who explicitly asks for a preview/sample/demo ("نمونه بفرست", "دمو بفرست", "پیش‌نمایشش رو بفرست"): '
             'pass preview=true ONLY then, and the links come with it. When the user asked for the song itself, send the FULL file; if the full file '
             'cannot be found, say so honestly instead of sending a preview. '
+            'latest=true + artist (no title, no web_search first): the user wants the NEWEST song of a singer ("جدیدترین / آخرین آهنگ X", "آهنگ جدید X"); '
+            'the tool finds it by release date. '
             'SINGER NAMED: when the user names a singer («یه آهنگ شاد از هایده»), ALWAYS fill `artist` AND `artist_fa` as separate args '
             '(also with pick=true; never put the singer only inside `mood`). '
             'pick=true: the user named NO song and wants YOU to choose and send one ("یه آهنگ بفرست", "یه آهنگ دلی بفرست", "یه آهنگ خوب بده", '
@@ -78757,7 +79684,7 @@ _AGENT_TOPICS = (
     (("transcribe_replied",), re.compile(r"ویس|صدا|صوت|متنش|چی میگه|چی گفته|voice|audio", re.I)),
 )
 _AGENT_TOPIC_BRIEF = {
-    "send_song": '{"title","artist","title_fa","artist_fa"} send a song file', "identify_song": '{"lyric"} who sings this line',
+    "send_song": '{"title","artist","title_fa","artist_fa","latest"} send a song file (latest=true + artist: newest song)', "identify_song": '{"lyric"} who sings this line',
     "hear_song": '{"url"} which song plays in a video/voice', "get_lyrics": '{"title","artist"} lyrics',
     "send_video": '{"query","query_fa","latest"} a YouTube video', "make_file": '{"format","source","text","brief"} make a file',
     "find_place": '{"query"} place on the map', "solve_math_sheet": '{"problem","format"} solve a math/physics problem as a sheet',
@@ -79428,7 +80355,7 @@ def _agent_system_prompt(tools: dict) -> str:
 #   .env:  AGENT_MAX_CONT=3 (حداکثر ادامه بعد از ابزارِ فرستنده)  AGENT_CONT_SEC=60  AGENT_PLAN_THINK=medium (تفکرِ قدم 1 در پیام‌های چندکاره)
 # ------------------------------------------------------------------------------------------------
 _AGENT_END_TOOLS = ("answer", "finish")
-_AGENT_MAX_CONT = int(_agent_num("AGENT_MAX_CONT", 3, 0, 5))
+_AGENT_MAX_CONT = int(_agent_num("AGENT_MAX_CONT", 6, 0, 8))
 _AGENT_CONT_SEC = _agent_num("AGENT_CONT_SEC", 60, 10, 150)
 _AGENT_PLAN_THINK = (os.environ.get("AGENT_PLAN_THINK", "") or "low").strip().lower()     # v6: medium→low (medium تأخیرِ شدید داشت)
 if _AGENT_PLAN_THINK not in ("off", "minimal", "low", "medium", "high"):
@@ -79461,7 +80388,7 @@ _AGENT_SEND_SOFT = ("react", "group_admin", "edit_message", "mention_user", "ana
 _AGENT_TOOL_CAP = {                       # سقفِ دفعاتِ صدا زدنِ هر ابزار در یک درخواست (اضافه‌اش تذکر می‌گیرد)
     "web_search": 3, "look_at_image": 2, "read_file": 1, "transcribe_replied": 1, "hear_song": 1, "identify_song": 2,
     "get_lyrics": 1, "pptx_to_pdf": 1, "fix_code": 1, "send_gif": 1, "react": 2, "sports": 2, "find_place": 2,
-    "make_file": 3, "send_song": 2, "send_video": 2, "mention_user": 2, "solve_math_sheet": 1, "recall_saved": 2,
+    "make_file": 3, "send_song": 5, "send_video": 4, "mention_user": 2, "solve_math_sheet": 1, "recall_saved": 2,
 }
 _AGENT_ALIASES = {
     "math_sheet": "solve_math_sheet", "math_pdf": "solve_math_sheet", "solve_math": "solve_math_sheet", "math_file": "solve_math_sheet",
@@ -79902,7 +80829,7 @@ Output ONLY one JSON object:
 kind=chat: a reaction, comment, joke, feeling, greeting, surprise, talking to other people, or merely MENTIONING / naming a thing (a song, a person, a place, a picture, a link) with no ask. Nothing concrete is wanted from the bot except maybe a natural chat reply.
 kind=question: asks for information, an opinion, an explanation, advice, a translation, or text the bot can simply write as a reply.
 kind=request: asks the bot to DO or PRODUCE something concrete beyond writing a reply: look something up / fetch current data, read a link or file, look at or make or edit a picture, send a song / gif / picture / file, find a place, run code, change group settings (mute / ban / pin ...), or fix / shorten / extend / rewrite one of the bot's OWN earlier messages in place.
-"tasks" (kind=request only, otherwise []): list the separate asks the person made, at most 4, in the order they want them. Two different results wanted in one message (a picture AND a song; a map AND a file; a file AND a written answer; pin it AND mute him) are separate tasks. ONE ask that only needs several internal steps (open a link, look at its picture, then draw one like it) is ONE task. Never split one ask into sub-steps and never add a task nobody asked for. Written explanations / translations / opinions asked next to an action are their own task.
+"tasks" (kind=request only, otherwise []): list the separate asks the person made, at most 6, in the order they want them. Two different results wanted in one message (a picture AND a song; a map AND a file; a file AND a written answer; pin it AND mute him) are separate tasks. ONE ask that only needs several internal steps (open a link, look at its picture, then draw one like it) is ONE task. Never split one ask into sub-steps and never add a task nobody asked for. Written explanations / translations / opinions asked next to an action are their own task.
 "gif" decides whether the bot may answer with ONLY a reaction GIF / sticker and no words at all:
  asked = the person explicitly asks for a GIF / sticker («یه گیف بفرست», «با گیف جواب بده») or gives a short playful command to act out (hug me, kiss me, lick me ...).
  fits = a VERY short pure social / emotional signal (roughly one short line, ~25 characters or less) that expects NO words back and is fully answered by a funny reaction: plain thanks, laughing, applause, praise, goodbye / goodnight, congratulations, a kiss/heart emoji. It must NOT contain anything else (no question, no request, no second sentence, no news, no story, no opinion, no mention of the bot's name).
@@ -79953,7 +80880,7 @@ def _agent_understand(st: "_AgentState"):
         tasks = [tasks]
     if not isinstance(tasks, list) or kind != "request":
         tasks = []
-    tasks = [re.sub(r"\s+", " ", str(x)).strip()[:140] for x in tasks if isinstance(x, (str, int, float)) and str(x).strip()][:4]
+    tasks = [re.sub(r"\s+", " ", str(x)).strip()[:140] for x in tasks if isinstance(x, (str, int, float)) and str(x).strip()][:6]
     u = {"meaning": str(d.get("meaning") or "")[:200], "kind": kind, "request": str(d.get("request") or "")[:200],
          "tasks": tasks, "gif": gif if gif in ("asked", "fits") else "no"}
     logger.info(f"[UNDERSTAND] {kind} gif={u['gif']} tasks={len(tasks)} ← {(st.question or '')[:50]!r} | {u['meaning']!r}")
@@ -79969,7 +80896,7 @@ You get the person's last message, the message they replied to (if any), the rec
 Output ONLY one JSON object:
 {"asked": true | false,
  "request": "<if asked: the concrete thing they want, one short English phrase; else empty>",
- "tasks": ["<if asked AND the person made SEVERAL separate asks: each separate ask in the order wanted, at most 4, one short English phrase; otherwise []>"]}
+ "tasks": ["<if asked AND the person made SEVERAL separate asks: each separate ask in the order wanted, at most 6, one short English phrase; otherwise []>"]}
 asked=true: the person's words (even short, sloppy, slangy, a bare order or wish addressed to the bot, or an order that continues the conversation / an earlier order to the bot) ask the bot to DO or PRODUCE what this tool does, or something it is a part of.
 asked=false: the person only mentioned or named a thing, reacted, joked, vented, commented or talked to other people. Mentioning a song, picture, place, link or person is NEVER an ask for it.
 If you are truly torn, answer asked=true only when a sensible friend sitting in the chat would have understood the message as an order to the bot."""
@@ -79982,7 +80909,7 @@ def _agent_renew_wait(st: "_AgentState") -> bool:
     """ابزارِ فرستنده پیام انتظار را پاک/مصرف کرد (wait_gone) ولی کارِ دیگری باز مانده است. قبلاً کارتِ زنده با همان پیام بسته می‌شد
     و در کارِ دوم کاربر هیچ پیام انتظار/نوار پیشرفتی نمی‌دید. حالا یک پیام انتظارِ تازه (ریپلای به پیام کاربر) ساخته و کارتِ زنده
     (با دکمهٔ لغو) روی آن دوباره شروع می‌شود؛ جوابِ نهایی/ابزارهای بعدی هم همین پیام را به‌کار می‌برند."""
-    if not st.wait_gone:
+    if not st.wait_gone or st.__dict__.get("board") is not None:
         return False
     try:
         old = getattr(st, "trace", None)
@@ -80034,7 +80961,7 @@ def _agent_chat_veto(st: "_AgentState", act: str, args: dict, thought: str = "")
         tasks = [tasks]
     if not isinstance(tasks, list):
         tasks = []
-    tasks = [re.sub(r"\s+", " ", str(x)).strip()[:140] for x in tasks if isinstance(x, (str, int, float)) and str(x).strip()][:4]
+    tasks = [re.sub(r"\s+", " ", str(x)).strip()[:140] for x in tasks if isinstance(x, (str, int, float)) and str(x).strip()][:6]
     _u["kind"] = "request"
     _u["request"] = str(d.get("request") or thought or act)[:200]
     _u["tasks"] = tasks
@@ -80080,7 +81007,7 @@ def _agent_more_check(st: "_AgentState", claimed: bool):
         rem = [rem]
     if not isinstance(rem, list):
         return None
-    return [_agent_short(x, 140) for x in rem if isinstance(x, (str, int, float)) and str(x).strip()][:4]
+    return [_agent_short(x, 140) for x in rem if isinstance(x, (str, int, float)) and str(x).strip()][:6]
 
 
 def _agent_done_note(st: "_AgentState") -> str:
@@ -80286,7 +81213,7 @@ def _agent_tool_guard(st, act: str, args: dict, tools: dict):
         return "hear_song", hs_args, "make_file → hear_song (آهنگ خواسته شده، نه خودِ ویدیو)"
     # پ) send_song/identify_song بدون هیچ اسم یا بیتی (فقط لینک) ← اول باید آهنگ را شنید
     if act == "send_song" and not (str(args.get("title") or "").strip() or str(args.get("lyric") or args.get("line") or "").strip()
-                                   or args.get("pick") or str(args.get("mood") or "").strip()):
+                                   or args.get("pick") or args.get("latest") or str(args.get("mood") or "").strip()):
         return "hear_song", hs_args, "send_song بدون اسم/بیت → hear_song"
     if act == "identify_song" and len(str(args.get("lyric") or args.get("line") or args.get("query") or "").split()) < 2:
         return "hear_song", hs_args, "identify_song بدون بیت → hear_song"
@@ -80357,10 +81284,24 @@ def _agent_run(msg, reply_msg, question, hist, wait_msg, uid, urls, lr_fut, has_
     tools = _agent_tool_table()                  # جدولِ کامل: برای اجرا و اعتبارسنجیِ ابزارِ انتخابیِ مدل
     st = _AgentState(msg, reply_msg, question, hist, wait_msg, uid, urls, lr_fut, has_img)
     st.__dict__["own_img"] = bool(own_img)
+    _bd0 = _board_of(msg)
+    if _bd0 is not None:                         # دورِ دومِ عامل برای همین پیام ⇒ همان پیامِ جمع‌شونده ادامه پیدا می‌کند
+        st.wait_gone = True
+        st.wait_msg, st.__dict__["board"], _bd0.loop_done = None, _bd0, False
     st.trace = _trace_start(st)                  # کارتِ زنده با دکمهٔ «لغو»
     if force_note:
         st.sysnotes.append((1, force_note))      # v5.0.7: بازبینِ «ردِ اشتباه» می‌گوید این پیام درخواست است و ابزار باید اجرا شود
     st.understanding = None if force_note else _agent_understand(st)     # اول معنیِ پیام فهمیده می‌شود، بعد تصمیم
+    if len((st.understanding or {}).get("tasks") or []) < 2 and not force_note:
+        _tt = _agent_tasks_from_text(question)
+        if _tt:
+            st.understanding = {**(st.understanding or {"meaning": "", "request": str(question or "")[:200], "gif": "no"}),
+                                "kind": "request", "tasks": _tt}
+            logger.info(f"[UNDERSTAND] چندکاره از روی متن: {_tt}")
+    try:
+        _board_start(st)
+    except Exception as e:
+        logger.warning(f"[BOARD] start failed: {_err_cause(e)}")
     # ── سیاستِ گیف: پیش‌فرض جوابِ متنی است. اگر تصمیم «no» باشد، ابزارِ send_gif اصلاً به پرامپت نمی‌آید
     #    ⇒ مدل حتی گزینهٔ گیف را نمی‌بیند و نمی‌تواند بی‌جا گیف بفرستد.
     try:
@@ -80389,6 +81330,8 @@ def _agent_run(msg, reply_msg, question, hist, wait_msg, uid, urls, lr_fut, has_
     t0 = time.time()
     _multi = len((st.understanding or {}).get("tasks") or []) >= 2
     for step in range(1, _AGENT_MAX_STEPS + 1):
+        if getattr(st.__dict__.get("board"), "cancelled", False):
+            return _AgentOutcome(handled=True)
         if st.trace is not None:
             if st.trace.cancelled:                # کاربر «لغو» زد ← هیچ جوابی فرستاده نمی‌شود
                 return _AgentOutcome(handled=True)
@@ -80501,11 +81444,11 @@ def _agent_run(msg, reply_msg, question, hist, wait_msg, uid, urls, lr_fut, has_
                     continue
                 logger.info(f"[AGENT] قدم {step}: مدل باز هم عکسِ لینک را به کار نبرد؛ edit_image مستقیم (دانلود خودکارِ لینک + ادیت) اجرا شد")
                 act, args = "edit_image", {"prompt": ""}
-        if act in _AGENT_END_TOOLS and not force_final and st.remaining and not st.__dict__.get("open_nudged"):
+        if act in _AGENT_END_TOOLS and not force_final and st.__dict__.get("open_nudged", 0) < 4:
             _need = _agent_open_send_tool(st, tools)
             if _need:
-                st.__dict__["open_nudged"] = True
-                st.sysnotes.append((step, f"NOT FINISHED: still open: {' | '.join(st.remaining[:3])}. Call `{_need}` for it now, then finish."))
+                st.__dict__["open_nudged"] = st.__dict__.get("open_nudged", 0) + 1
+                st.sysnotes.append((step, f"NOT FINISHED: still open: {' | '.join((st.remaining or st.understanding['tasks'])[:4])}. Call `{_need}` for it now, then finish."))
                 logger.info(f"[AGENT] قدم {step}: کارِ بازمانده بدون اجرای {_need} → تذکر")
                 continue
         if act == "answer" and not force_final and not st.__dict__.get("facts_nudged"):
@@ -80560,7 +81503,15 @@ def _agent_run(msg, reply_msg, question, hist, wait_msg, uid, urls, lr_fut, has_
         if st.trace is not None:
             st.trace.begin_tool(act, args, str(d.get("thought") or ""))   # خطِ «◐ جستجو در وب · «...»» + 💭 فکرِ مدل
         try:
-            out = tools[act][0](st, args)
+            _tn0 = len((getattr(st, "understanding", None) or {}).get("tasks") or [])
+            if more_flag and act in _BOARD_TOOLS and st.__dict__.get("board") is None and not st.delivered and not st.wait_gone \
+                    and sum(1 for _p in _CMP_SPLIT_RE.split(_ai_norm_fa(st.question or "")) if len((_p or "").split()) >= 2) >= 2:
+                _board_start(st, force=True)              # خودِ مدل می‌گوید کارِ دیگری هم مانده ⇒ همه در یک پیام
+            if (_AGENT_PARALLEL_ON and act in _AGENT_BG_TOOLS and _tn0 >= 2 and len(st.delivered) + 1 < _tn0
+                    and len(st.__dict__.get("bg") or ()) < 3):
+                out = _agent_bg_run(st, act, tools[act][0], args)
+            else:
+                out = _board_tool(st, act, tools[act][0], args)
         except BaseException as e:
             # BaseException (مثل CancelledErrorِ asyncio) با Exception گرفته نمی‌شود و کلِ عامل را
             # بی‌جواب می‌کشت ⇒ کاربر فقط پیامِ «دارم بررسی می‌کنم…» را می‌دید و هیچ جوابی نمی‌گرفت
@@ -80583,6 +81534,8 @@ def _agent_run(msg, reply_msg, question, hist, wait_msg, uid, urls, lr_fut, has_
         if st.trace is not None:
             st.trace.end_tool(act, ok=not _is_err)
             if st.trace.cancelled:
+                for _x in st.__dict__.get("bg") or ():
+                    _x[2].__dict__["bg_cancelled"] = True
                 return _AgentOutcome(handled=True)
         if _AGENT_DEBUG:
             logger.info(f"[AGENT] نتیجهٔ {act}: {out[:400]!r}")
@@ -80605,6 +81558,10 @@ def _agent_run(msg, reply_msg, question, hist, wait_msg, uid, urls, lr_fut, has_
         if st.done:
             break
     logger.info(f"[AGENT] پایان: {len(st.obs)} قدم، {time.time() - t0:.1f}s، handled={st.handled}، ادامه‌ها={st.cont_n}")
+    if st.handled and st.__dict__.get("bg") and not st.wait_gone and all(x[3].done() for x in st.__dict__["bg"]):
+        _agent_drop_wait(st)
+    _agent_bg_finish(st)
+    _rich_note_sources(msg, st.__dict__.get("sources"))
     if st.handled:
         return _AgentOutcome(handled=True)
     if st.intent is None:                      # قدم‌ها تمام شد بدون answer صریح
@@ -80617,7 +81574,7 @@ def _agent_run(msg, reply_msg, question, hist, wait_msg, uid, urls, lr_fut, has_
     if ctx:
         ctx = _AGENT_NOTE_INTRO + "\n\n" + ctx
     return _AgentOutcome(handled=False, intent=st.intent, ctx=ctx, imgs=st.extra_imgs,
-                         wait_gone=bool(st.delivered and st.wait_gone), made_picture=bool(st.made_picture),
+                         wait_gone=bool((st.delivered or st.__dict__.get("board") is not None) and st.wait_gone), made_picture=bool(st.made_picture),
                          wait_msg=st.__dict__.get("new_wait"))
 # ==== AGENT-END ====
 
@@ -82503,6 +83460,8 @@ def handle_group_ai(msg: types.Message):
                 _ag = _agent_run(msg, reply_msg, question, hist, wait_msg, uid, _lr_urls, _lr_fut, has_img, _own_img)
             except Exception as e:
                 logger.warning(f"[AGENT] failed: {_err_cause(e)}", exc_info=True)
+            if _ag is None:
+                _board_abandon(msg)
             if _ag is not None:
                 if _ag.handled:
                     return
@@ -82634,9 +83593,13 @@ def handle_group_ai(msg: types.Message):
             if not use_voice:                 # ویس نباید اسم مدل را بخواند
                 reply = _ai_add_model_tag(reply, getattr(msg.from_user, "id", None))
         sent_ids = []
+        if reply and not use_voice:                   # درخواستِ چندکاره: جواب هم داخلِ همان یک پیام
+            _bid = _board_answer(msg, reply, question)
+            if _bid:
+                sent_ids.append(_bid)
         # پینترست: فقط برای پاسخ متنی عادی (نه ویس/OCR/خواندن متن/تحلیل عکس).
         # اولویت با تصمیم خودِ مدل (مارکر)؛ اگر نگذاشته بود ولی کاربر صریح «عکس/طرح/ایده …» خواسته، ریجکس جایگزین است.
-        if (_HAS_PINTEREST and not use_voice and not has_img and not read_text and not ocr_mode
+        if (_HAS_PINTEREST and not sent_ids and not use_voice and not has_img and not read_text and not ocr_mode
                 and reply and reply not in {render_text_or_default("ai_fail_msg"), render_text_or_default("ai_disabled_msg")}):
             _qs = list(_pin_qs)
             _fq = ""
@@ -82655,6 +83618,10 @@ def handle_group_ai(msg: types.Message):
         if (_PINWEB_ON and not (_uni_intent or {}).get("agent_sent") and not sent_ids and not use_voice and not has_img and not read_text and not ocr_mode
                 and reply and reply not in {render_text_or_default("ai_fail_msg"), render_text_or_default("ai_disabled_msg")}):
             _wp = _webpic_take(reply=reply)
+            _rid = _rich_try_reply(msg, wait_msg, reply, question, str((_wp or {}).get("image_url") or ""))
+            if _rid:
+                sent_ids.append(_rid)
+                _wp = None
             if _wp is not None:
                 if len(reply) <= _WEBPIC_CAPTION_MAX:
                     _pm = _webpic_send_with_answer(msg, wait_msg, reply, _wp)
@@ -82664,6 +83631,10 @@ def handle_group_ai(msg: types.Message):
                         _wp_after = _wp
                 else:
                     _wp_after = _wp
+        if not sent_ids and not use_voice and not read_text and not ocr_mode:
+            _rid = _rich_try_reply(msg, wait_msg, reply, question)
+            if _rid:
+                sent_ids.append(_rid)
         # دموی 30 ثانیه‌ایِ آهنگ: فقط وقتی کاربر «لینکِ» آهنگ را خواسته (همراهِ لینک‌ها می‌آید)
         if uid and not use_voice and not has_img and not read_text and not ocr_mode:
             try:
@@ -82709,6 +83680,9 @@ def handle_group_ai(msg: types.Message):
         if not sent_ids and not (read_text or ocr_mode):
             try:
                 _disp, _lb_kb = link_buttons_for(reply)
+                if _lb_kb is None and len(reply) >= 220 and _rich_sources(msg):       # پیامِ ریچ نشد ⇒ منبع‌ها دکمهٔ شیشه‌ای
+                    _lb_kb = InlineKeyboardMarkup()
+                    _lb_kb.row(*[btn(f"🔗 {_n}", url=_u, style="danger") for _n, _u in _rich_sources(msg)])
             except Exception as e:
                 logger.warning(f"[LINKBTN] failed: {_err_cause(e)}")
                 _disp, _lb_kb = reply, None
@@ -82783,6 +83757,10 @@ def handle_group_ai(msg: types.Message):
             _STATUS_TL.web_cb = None
             _WEBPIC_TL.ctx = None
             _job_done.set()
+            try:
+                _board_end(msg)
+            except Exception as e:
+                logger.warning(f"[BOARD] end failed: {_err_cause(e)}")
 
     def _watchdog():
         # پشتوانه: اگر به هر دلیلی (شبکه، دیتابیس، ماژول بیرونی) کار گیر کرد، ایموجی انتظار برای همیشه نماند
