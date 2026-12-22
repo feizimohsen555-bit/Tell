@@ -9347,7 +9347,7 @@ def _err_cause(e, n: int = 110) -> str:
 
 from concurrent.futures import TimeoutError as _FutTimeout
 BOT_VERSION = "5.0.8"   # ورژن ربات؛ در پیام «ربات روشن شد» (خط دوم) نمایش داده می‌شود
-AI_BUILD = "2026-12-20-r37-zai"   # برای اطمینان از اینکه نسخهٔ جدید روی سرور آمده؛ در لاگ [AI] start و [STARTUP] چاپ می‌شود
+AI_BUILD = "2026-12-22-r41-context"   # برای اطمینان از اینکه نسخهٔ جدید روی سرور آمده؛ در لاگ [AI] start و [STARTUP] چاپ می‌شود
 _AI_CALL_POOL = ThreadPoolExecutor(max_workers=48, thread_name_prefix="ai-call")
 from concurrent.futures import wait as _fut_wait, FIRST_COMPLETED as _FUT_FIRST
 
@@ -9400,8 +9400,135 @@ def _img_hedge_key(cur_key: str, model: str):
     return None
 
 
+def _env_num_clamped(name: str, default: float, lo: float, hi: float) -> float:
+    try:
+        v = float(os.environ.get(name, "") or default)
+    except ValueError:
+        v = float(default)
+    return max(lo, min(hi, v))
+
+
+# درخواستِ پوششیِ متنی: اگر مدلِ اول تا این مدت جواب نداد، مدلِ بعدی هم‌زمان امتحان می‌شود و اولین جوابِ سالم برنده است.
+# AI_TEXT_HEDGE_SEC=0 خاموش (مصرفِ سهمیه فقط وقتی مدلِ اول کند باشد بیشتر می‌شود).
+_AI_TEXT_HEDGE_SEC = _env_num_clamped("AI_TEXT_HEDGE_SEC", 3.0, 0, 20)
+_AI_PLAIN_PROMPT_CAP = int(_env_num_clamped("AI_PLAIN_PROMPT_CAP", 14000, 6000, 60000))
+
+
+def _text_hedge_pick(provider: str, models, model: str, key: str) -> list:
+    """[(کلید، مدل)، …] حداکثر دو پشتیبان: مدل‌های سالمِ بعدیِ همان لیست، ترجیحاً با کلیدِ دیگر."""
+    if _AI_TEXT_HEDGE_SEC <= 0 or provider != "gemini":
+        return []
+    now = time.time()
+    ms = list(models)
+    after = ms[ms.index(model) + 1:] if model in ms else ms
+    keys = [k for k in _ai_keys_of(provider) if _AI_DEAD_KEYS.get(k, 0) <= now]
+    keys.sort(key=lambda k: k == key)
+    out = []
+    for m_ in after:
+        if m_ == model or _AI_MODEL_COOLDOWN.get((provider, m_), 0) > now:
+            continue
+        k_ = next((k for k in keys if _AI_MODEL_COOLDOWN.get((provider, m_, k), 0) <= now), None)
+        if k_ is not None:
+            out.append((k_, m_))
+        if len(out) >= 2:
+            break
+    return out
+
+
+# سلامتِ واقعیِ هر مدل در ۱۰ دقیقهٔ اخیر: مدلی که بیشتر خطا/تایم‌اوت داده ته صف می‌رود و بعد از ۱۰ دقیقه دوباره شانس می‌گیرد.
+_AI_HEALTH_WIN = 600.0
+_AI_HEALTH: dict = {}               # (سرویس، مدل) → [(زمان، موفق؟)]
+_AI_HEALTH_LOCK = threading.Lock()
+
+
+def _ai_health_note(provider: str, model: str, ok: bool) -> None:
+    now = time.time()
+    with _AI_HEALTH_LOCK:
+        h = [x for x in _AI_HEALTH.get((provider, model), ()) if now - x[0] < _AI_HEALTH_WIN][-39:]
+        h.append((now, bool(ok)))
+        _AI_HEALTH[(provider, model)] = h
+
+
+def _ai_rank_models(provider: str, models) -> list:
+    """ترتیبِ تنظیم‌شده حفظ می‌شود؛ فقط مدل‌های ناسالم (حداقل ۲ خطا و کمتر از نصف موفق) به ته صف می‌روند."""
+    now = time.time()
+
+    def _sick(m_):
+        with _AI_HEALTH_LOCK:
+            h = [ok for ts, ok in _AI_HEALTH.get((provider, m_), ()) if now - ts < _AI_HEALTH_WIN]
+        bad = h.count(False)
+        return bad >= 2 and bad * 2 > len(h)
+    return sorted(models, key=_sick)
+
+
+def _ai_raw_tracked(provider, key, model, messages, *args):
+    """_ai_http_post_raw + ثبتِ سلامتِ مدل (فقط خطاهای خودِ سرویس، نه خطای درخواستِ ما)."""
+    try:
+        r = _ai_http_post_raw(provider, key, model, messages, *args)
+    except requests.exceptions.Timeout:
+        _ai_health_note(provider, model, False)
+        raise
+    if r.status_code == 200:
+        _ai_health_note(provider, model, True)
+    elif r.status_code in (429, 500, 502, 503, 504):
+        _ai_health_note(provider, model, False)
+    return r
+
+
+def _text_hedge_race(fut, provider, model, hedges, cap: float, call_args: tuple):
+    """fut = درخواستِ مدلِ اصلی. اگر دیر کرد پشتیبان‌ها یکی‌یکی (یا به‌محضِ خطای قبلی) شروع می‌شوند؛ اولین 200 برنده است.
+    خطای مدلِ اصلی بدونِ پشتیبانِ در حالِ اجرا همان لحظه برمی‌گردد. هیچ جوابی نرسید ⇒ ReadTimeout با hedge_models."""
+    t0 = time.time()
+    done, _ = _fut_wait([fut], timeout=_AI_TEXT_HEDGE_SEC)
+    if done:
+        return fut.result()
+    running, queue, tried = {fut: model}, list(hedges), []
+    end, last_resp = t0 + cap + _AI_TEXT_HEDGE_SEC, None
+    while True:
+        if queue:
+            k_, m_ = queue.pop(0)
+            running[_AI_CALL_POOL.submit(_ai_raw_tracked, provider, k_, m_, *call_args)] = m_
+            tried.append(m_)
+            step = time.time() + 2.0                      # پشتیبانِ بعدی: ۲ ثانیه بعد، یا فوراً اگر این یکی خطا داد
+            logger.info(f"[AI-HEDGE] {model} بعد از {time.time() - t0:.1f}s جواب نداد ← {m_} هم‌زمان شروع شد")
+        else:
+            step = end
+        while running:
+            left = min(step if queue else end, end) - time.time()
+            if left <= 0:
+                break
+            done, _ = _fut_wait(list(running), timeout=left, return_when=_FUT_FIRST)
+            if not done:
+                break
+            failed = False
+            for f in done:
+                m_ = running.pop(f)
+                try:
+                    r = f.result()
+                except Exception:
+                    failed = True
+                    continue
+                if r.status_code == 200:
+                    if m_ != model:
+                        r.via_model = m_
+                        _ai_cd_set((provider, model), 30, "کندتر از مدلِ پشتیبان بود")
+                    return r
+                failed = True
+                if m_ == model:
+                    last_resp = r                         # مبنای کول‌داونِ فراخوان: خطای مدلِ اصلی، نه پشتیبان
+            if failed and queue:
+                break
+        if not queue and (not running or time.time() >= end):
+            break
+    if last_resp is not None:
+        return last_resp
+    e = requests.exceptions.ReadTimeout(f"{provider}/{model} و پشتیبان‌ها ({', '.join(tried)}) جواب ندادند")
+    e.hedge_models = tried
+    raise e
+
+
 def _ai_http_post(provider, key, model, messages, max_tokens, temperature, timeout, vision: bool = False,
-                  search_web: bool = False, think=None, img_think=None):
+                  search_web: bool = False, think=None, img_think=None, hedge=None):
     """پوشش با سقف زمانیِ واقعی (wall-clock). timeout در requests فقط «بین دو دریافت بایت» است؛
     اگر سرور/پروکسی کند و قطره‌قطره جواب بدهد یا اتصال گیر کند، یک تلاش می‌تواند ده‌ها ثانیه طول بکشد.
     اینجا بعد از connect+read (+2 ثانیه) صبر را رها می‌کنیم و Timeout می‌دهیم تا مدل بعدی امتحان شود."""
@@ -9423,7 +9550,7 @@ def _ai_http_post(provider, key, model, messages, max_tokens, temperature, timeo
             _think += "(forced)"
     else:
         _think = "-"
-    fut = _AI_CALL_POOL.submit(_ai_http_post_raw, provider, key, model, messages, max_tokens, temperature,
+    fut = _AI_CALL_POOL.submit(_ai_http_post_raw if vision else _ai_raw_tracked, provider, key, model, messages, max_tokens, temperature,
                                timeout, vision, search_web, think, img_think)
     # --- درخواست پوششی (hedge) برای تحلیل عکس: اگر جواب تا IMG_HEDGE_SEC نیامد، همان مدل با یک کلید دیگر هم‌زمان
     # امتحان می‌شود و اولین جواب موفق برنده است. مدل عوض نمی‌شود، پس دقت همان است؛ فقط دُمِ تأخیر (کلید کند/صف) کوتاه می‌شود.
@@ -9445,7 +9572,10 @@ def _ai_http_post(provider, key, model, messages, max_tokens, temperature, timeo
             logger.warning(f"[IMG-PERF] hedge setup failed: {type(_he).__name__}")
             _hedge = None
     try:
-        if _hedge is None:
+        if hedge and not vision and cap > _AI_TEXT_HEDGE_SEC + 1.5:
+            r = _text_hedge_race(fut, provider, model, hedge, cap,
+                                 (messages, max_tokens, temperature, timeout, False, search_web, think, img_think))
+        elif _hedge is None:
             r = fut.result(timeout=max(0.5, cap - (time.time() - _t0)))
         else:
             r = _first_ok_resp([fut, _hedge], _t0 + cap)
@@ -10708,6 +10838,7 @@ def _bm_is_muted(uid) -> bool:
 
 
 def _bm_set(uid, until: float) -> None:
+    _bm_ensure_loaded()                         # جدول باید قبل از اولین INSERT ساخته شده باشد
     _BM_MUTED[uid] = float(until)
     try:
         with db_cursor() as c:
@@ -10718,6 +10849,7 @@ def _bm_set(uid, until: float) -> None:
 
 
 def _bm_clear(uid) -> bool:
+    _bm_ensure_loaded()
     had = _BM_MUTED.pop(uid, None) is not None
     try:
         with db_cursor() as c:
@@ -13386,7 +13518,7 @@ CHART_SPAM_LIMIT_PV = 4         # حداکثر 4 نمودار در 20ثانیه 
 CHART_SPAM_LIMIT_GROUP = 2      # حداکثر 2 نمودار در 20ثانیه در گروه
 
 
-def is_spam(chat_id: int) -> bool:
+def is_spam(chat_id: int, mult: int = 1) -> bool:
     if chat_id == ADMIN_ID or (chat_id > 0 and _upro_active(chat_id)):     # در پیوی chat_id همان آیدی کاربر است
         return False
     mode = _gp_spam_mode(chat_id)          # 0=عادی 1=سخت‌گیر 2=خاموش (پنلِ مدیریت گروه)
@@ -13395,6 +13527,7 @@ def is_spam(chat_id: int) -> bool:
     limit = SPAM_LIMIT
     if mode == "1":
         limit = max(2, SPAM_LIMIT // 2)
+    limit *= max(1, mult)                  # چتِ هوش مصنوعیِ گروه: سقفِ گروه بازتر است چون هر کاربر سقفِ جداگانه دارد
     now = time.time()
     with _SPAM_LOCK:
         times = _spam_tracker.get(chat_id, [])
@@ -21051,6 +21184,15 @@ def _gr_is_persian(text: str) -> bool:
     return len(_GR_FA_RE.findall(text or "")) >= 3
 
 
+def _gr_forward_kind(m) -> str:
+    """منبعِ فوروارد از روی forward_origin: "chat" = کانال/گروه، "user" = کاربر (حتی با حسابِ مخفی)، "" = فوروارد نیست."""
+    fo = getattr(m, "forward_origin", None)
+    kind = str(getattr(fo, "type", "") or "")
+    if kind in ("channel", "chat"):
+        return "chat"
+    return "user" if kind in ("user", "hidden_user") else ""
+
+
 # (کلید، برچسب، تابعِ تشخیص)
 _GR_LOCKS = [
     ("photo", "🖼 عکس", lambda m, t: (getattr(m, "content_type", "") or "") == "photo"),
@@ -21067,7 +21209,7 @@ _GR_LOCKS = [
     ("hashtag", "#️⃣ هشتگ", lambda m, t: "#" in (t or "")),
     ("username", "🔤 یوزرنیم", lambda m, t: bool(re.search(r"@[A-Za-z0-9_]{3,}", t or ""))),
     ("tag", "📣 منشن", lambda m, t: any(getattr(e, "type", "") in ("mention", "text_mention")
-                                       for e in (getattr(m, "entities", None) or []))),
+                                       for e in (getattr(m, "entities", None) or getattr(m, "caption_entities", None) or []))),
     ("english", "🔡 انگلیسی", lambda m, t: _gr_is_english(t)),
     ("persian", "🔠 فارسی", lambda m, t: _gr_is_persian(t)),
     ("emoji", "😀 ایموجی", lambda m, t: bool(_GR_EMOJI_RE.search(t or ""))),
@@ -21077,8 +21219,8 @@ _GR_LOCKS = [
     ("location", "📍 لوکیشن", lambda m, t: (getattr(m, "content_type", "") or "") in ("location", "venue")),
     ("inline", "🔘 دکمهٔ شیشه‌ای", lambda m, t: bool(getattr(getattr(m, "reply_markup", None), "inline_keyboard", None))),
     ("story", "📲 استوری", lambda m, t: (getattr(m, "content_type", "") or "") == "story"),
-    ("forward_channel", "📢 فوروارد کانال", lambda m, t: bool(getattr(m, "forward_from_chat_id", None))),
-    ("forward_user", "👤 فوروارد کاربر", lambda m, t: bool(getattr(m, "forward_from", None))),
+    ("forward_channel", "📢 فوروارد کانال", lambda m, t: _gr_forward_kind(m) == "chat"),
+    ("forward_user", "👤 فوروارد کاربر", lambda m, t: _gr_forward_kind(m) == "user"),
     ("command", "⌨️ دستورها", lambda m, t: (t or "").strip().startswith("/")),
     ("bot", "🤖 پیام ربات‌ها", lambda m, t: bool(getattr(getattr(m, "from_user", None), "is_bot", False))),
     ("anonymous", "🕶️ پیام ناشناس", lambda m, t: getattr(getattr(m, "sender_chat", None), "id", None) is not None),
@@ -21166,21 +21308,10 @@ def _gr_lock_match(m) -> str:
 def _gr_restrict(chat_id, user_id, restricted: bool, seconds: int = 0, reason: str = "") -> bool:
     """سکوت/رفعِ سکوتِ یک کاربر در یک گروه (نیاز: دسترسیِ restrict)."""
     try:
-        perms = types.ChatPermissions(
-            can_send_messages=not restricted, can_send_media_messages=not restricted,
-            can_send_polls=not restricted, can_send_other_messages=not restricted,
-            can_add_web_page_previews=not restricted, can_change_info=False,
-            can_invite_users=not restricted, can_pin_messages=not restricted,
-        )
-        until = int(time.time()) + max(0, int(seconds)) if (restricted and seconds) else 0
-        ok, res = _enf_call(bot.restrict_chat_member, chat_id, int(user_id), permissions=perms, until_date=until or None)
+        ok, res = _ga_restrict(chat_id, int(user_id), restricted, max(0, int(seconds or 0)))
         if not ok:
             logger.warning(f"[GROUPADM] restrict ناموفق chat={chat_id} user={user_id}: {_fs_safe_err(res)}")
             return False
-        if restricted:
-            _gr_list_add(chat_id, "mute", int(user_id), f"{int(time.time()) + max(0, int(seconds))}")
-        else:
-            _gr_list_del(chat_id, "mute", int(user_id))
         return True
     except Exception as e:
         logger.warning(f"[GROUPADM] restrict خطا: {_err_cause(e)}")
@@ -21571,6 +21702,12 @@ def _gr_auto_replies_save(chat_id, d: dict) -> None:
         pass
 
 
+def _gr_joined_user(update):
+    """کاربرِ تازه‌وارد از ChatMemberUpdated. new_chat_member یک ChatMember است و خودِ کاربر داخلِ ‎.user‎ آن است."""
+    cm = getattr(update, "new_chat_member", None)
+    return getattr(cm, "user", None)
+
+
 def _gr_send_welcome(update) -> None:
     """پیامِ خوشامد برای عضوِ جدید (+ تگ زنده اگر روشن باشد)."""
     try:
@@ -21578,7 +21715,7 @@ def _gr_send_welcome(update) -> None:
         cid = chat.id
         if not _gr_welcome_on(cid):
             return
-        u = getattr(update, "new_chat_member", None)
+        u = _gr_joined_user(update)
         if u is None:
             return
         if getattr(u, "is_bot", False):
@@ -21591,7 +21728,8 @@ def _gr_send_welcome(update) -> None:
             mention = (f"@{html.escape(uname)}" if uname else
                        f'<a href="tg://user?id={u.id}">{name}</a>')
             body = (body + "\n" + mention).strip()
-        _captcha = _gr_captcha_on(cid)
+        # کسی که از قبل توسط ادمین محدود شده، نباید با زدنِ دکمهٔ تأیید سکوتش برداشته شود
+        _captcha = _gr_captcha_on(cid) and getattr(update.new_chat_member, "status", "") != "restricted"
         kb = None
         if _captcha:
             try:
@@ -21603,11 +21741,17 @@ def _gr_send_welcome(update) -> None:
             kb.row(InlineKeyboardButton(_lbl("grv_btn_verify"), callback_data=f"grv:{cid}:{u.id}"))
         ok, sent = _enf_call(bot.send_message, cid, body, parse_mode="HTML",
                              reply_markup=kb, link_preview_options=_lp_off())
-        if ok and _gp_cfg_get(cid, "welcome_del", "0") == "1":
-            try:
-                _delete_message_async(cid, update.message_id)
-            except Exception:
-                pass
+        if not ok and "parse" in str(sent).lower():
+            # متنِ ادمین HTML معتبر نبود (مثلاً «<3») ⇒ همان متن به‌صورت ساده
+            body = html.escape(text, quote=False).replace("{name}", name).replace("{username}", html.escape(uname))
+            if _gp_cfg_get(cid, "welcome_tag", "1") == "1":
+                body = (body + "\n" + mention).strip()
+            ok, sent = _enf_call(bot.send_message, cid, body, parse_mode="HTML",
+                                 reply_markup=kb, link_preview_options=_lp_off())
+        if not ok:
+            logger.warning(f"[GROUPADM] خوشامد ارسال نشد chat={cid}: {_fs_safe_err(sent)}")
+            if _captcha:
+                _gr_restrict(cid, u.id, False)      # دکمهٔ تأیید به کاربر نرسید ⇒ برای همیشه ساکت نماند
     except Exception as e:
         logger.warning(f"[GROUPADM] خوشامد ناموفق: {_err_cause(e)}")
 
@@ -21618,7 +21762,7 @@ def _gr_bot_lock(update) -> None:
         cid = update.chat.id
         if _gp_cfg_get(cid, "bot_lock", "0") != "1":
             return
-        u = getattr(update, "new_chat_member", None)
+        u = _gr_joined_user(update)
         if u is None or not getattr(u, "is_bot", False):
             return
         if u.id == _get_bot_id():
@@ -21641,6 +21785,18 @@ def _gr_bot_lock(update) -> None:
         logger.warning(f"[GROUPADM] قفل ربات: {_err_cause(e)}")
 
 
+_GR_NO_TARGET = ("⚠️ کاربر رو پیدا نکردم. روی پیامش ریپلای کن، یا @یوزرنیم/آیدیِ عددیش رو بنویس "
+                 "(با @یوزرنیم فقط کسایی رو می‌شناسم که اینجا پیام داده‌ن).")
+
+
+def _gr_deny_target(msg, tid) -> str:
+    """'' = مجاز؛ وگرنه دلیلِ رد (خودِ ربات، مالکِ ربات، خودِ فرستنده، ادمینِ گروه)."""
+    try:
+        return _ga_protected(_SimpleNamespace(msg=msg), int(tid), int(msg.from_user.id))
+    except Exception:
+        return ""
+
+
 def _gr_target_user(m, token: str):
     """هدفِ دستور: @username | ریپلای | آیدیِ عددی → (user_id, name, username)"""
     token = (token or "").strip()
@@ -21653,10 +21809,18 @@ def _gr_target_user(m, token: str):
             return None, "", ""
         if token.startswith("@"):
             uname = token[1:].split()[0]
-            ok, mem = _enf_call(bot.get_chat_member, m.chat.id, uname)
-            if ok:
-                u = getattr(mem, "user", None)
-                if u is not None:
+            # getChatMember یوزرنیم قبول نمی‌کند (فقط آیدیِ عددی)؛ از اعضای شناخته‌شدهٔ گروه و ادمین‌ها پیدا می‌شود
+            low = uname.lower()
+            r = getattr(getattr(m, "reply_to_message", None), "from_user", None)
+            if r is not None and (getattr(r, "username", None) or "").lower() == low:
+                return r.id, (r.first_name or ""), (r.username or "")
+            for c in _mn_candidates(_SimpleNamespace(msg=m, reply_msg=getattr(m, "reply_to_message", None))):
+                if (c.get("username") or "").lower() == low:
+                    return int(c["id"]), (c.get("name") or uname), (c.get("username") or uname)
+            ok, admins = _enf_call(bot.get_chat_administrators, m.chat.id)
+            for a in (admins if ok else None) or []:
+                u = getattr(a, "user", None)
+                if u is not None and (getattr(u, "username", None) or "").lower() == low:
                     return u.id, (u.first_name or ""), (u.username or "")
             return None, uname, uname
         if token.lstrip("-").isdigit():
@@ -21797,22 +21961,39 @@ def _gr_report(m) -> None:
 
 def _gr_auto_reply(m) -> bool:
     """پاسخِ خودکار به کلماتِ کلیدیِ این گروه."""
-    try:
-        cid = m.chat.id
-        reps = _gr_auto_replies(cid)
-        if not reps:
-            return False
-        t = _gr_msg_text(m).lower().strip()
-        if not t:
-            return False
-        for w, ans in reps.items():
-            if w and w.lower() in t:
-                ok, sent = _enf_call(bot.send_message, cid, html.escape(str(ans))[:900],
-                                     parse_mode="HTML", link_preview_options=_lp_off())
-                return True
+    cid = m.chat.id
+    reps = _gr_auto_replies(cid)
+    if not reps:
         return False
-    except Exception:
+    t = _gr_msg_text(m).lower().strip()
+    if not t:
         return False
+    for w, ans in reps.items():
+        if w and ans and w.lower() in t:
+            ok, _r = _enf_call(bot.reply_to, m, html.escape(str(ans)[:900], quote=False),
+                               parse_mode="HTML", link_preview_options=_lp_off())
+            return bool(ok)
+    return False
+
+
+def _gr_after_locks(m) -> None:
+    """بعد از قفل‌ها، برای هر پیامِ گروه: «حذف پیام ورود» و «پاسخ خودکار» (هر دو تنظیمِ پنل)."""
+    chat = getattr(m, "chat", None)
+    if chat is None or getattr(chat, "type", "") not in ("group", "supergroup") or _gr_msg_locked(m):
+        return
+    if getattr(m, "new_chat_members", None):
+        if _gp_cfg_get(chat.id, "welcome_del", "0") == "1":
+            _delete_message_async(chat.id, m.message_id)
+        return
+    fu = getattr(m, "from_user", None)
+    if fu is None or getattr(fu, "is_bot", False) or not _gr_auto_replies(chat.id):
+        return
+    text = _gr_msg_text(m)
+    if not text or text.startswith("/") or _gr_cmd_of(text) or _gp_wait_field(m) is not None:
+        return
+    if _group_ai_question(text) or _group_ai_is_bare_trigger(text) or _is_reply_to_bot(m):
+        return                          # خطاب به خودِ ربات است؛ هوش مصنوعی جواب می‌دهد (نه دو جواب)
+    _fire_forget_executor.submit(_gr_auto_reply, m)
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -21847,8 +22028,44 @@ def _gr_cmd_of(text: str) -> str:
     return ""
 
 
+_GR_CFG_RANGE = {"flood_max": (0, 60), "flood_win": (2, 3600), "warn_max": (1, 50)}
+
+
 def _gr_is_cmd(text: str) -> bool:
     return bool(_gr_cmd_of(text))
+
+
+_GR_CMDS_BARE = ("قوانین", "پینگ", "آمار", "لیست ها", "لیستها", "قفل ها", "قفلها")
+_GR_CMDS_USER = ("بن", "کارت", "ویژه", "لغو سکوت", "لغو بن", "لغو اخطار", "لغو ویژه")
+
+
+def _gr_is_cmd_msg(m) -> bool:
+    """دستورِ واقعی یا حرفِ عادی که اتفاقی با کلمهٔ دستور شروع شده؟ («کارت شارژ داری؟»، «بن بست شد»، «آمار بازی رو دیدی»)
+    حرفِ عادی به هندلرهای بعدی (هوش مصنوعی و …) می‌رسد."""
+    text = (getattr(m, "text", None) or "").strip()
+    cmd = _gr_cmd_of(text)
+    if not cmd:
+        return False
+    rest = _gp_digits_en(text[len(cmd):]).strip()
+    if not rest:
+        return True
+    target = bool(re.match(r"@\w|-?\d{5,}\b", rest))
+    if cmd in _GR_CMDS_BARE:
+        return False
+    if cmd in _GR_CMDS_USER:
+        return target
+    if cmd == "سکوت":
+        return target or bool(re.search(r"\d", rest)) or rest.lower() in _GA_FOREVER
+    if cmd in ("قفل", "بازکردن"):
+        return rest in _GR_LOCK_LABELS or len(rest.split()) == 1
+    if cmd == "اخطار":
+        return target or getattr(m, "reply_to_message", None) is not None
+    if cmd in ("قانون", "خوشامد", "فیلتر"):
+        # متنِ آزاد می‌گیرند: فقط ادمین، و نه وقتی دارد از خودِ ربات سؤال می‌پرسد
+        if _is_reply_to_bot(m) and re.search(r"[?؟]\s*$", rest):
+            return False
+        return _gr_is_admin_cached(m.chat.id, getattr(getattr(m, "from_user", None), "id", 0) or 0)
+    return True
 
 
 def _gr_fixed_state(msg, text: str):
@@ -21892,7 +22109,7 @@ def _gr_fixed_nick(msg, cmd: str, rest: str) -> None:
 
 
 @bot.message_handler(func=lambda m: bool(getattr(m, "chat", None)) and
-                     getattr(m.chat, "type", "") in ("group", "supergroup") and _gr_is_cmd(getattr(m, "text", "") or ""),
+                     getattr(m.chat, "type", "") in ("group", "supergroup") and _gr_is_cmd_msg(m),
                      content_types=["text"])
 def handle_group_admin_cmd(msg: types.Message):
     """دستورهای مدیریتیِ گروه (فارسی و بدون پیشوند)."""
@@ -21948,13 +22165,17 @@ def handle_group_admin_cmd(msg: types.Message):
                     and not (tgt.lstrip("-").isdigit() and len(tgt.lstrip("-")) >= 6)):
                 parts = [""] + parts          # روی ریپلای: «سکوت 30m» ⇒ همهٔ متن = مدت
                 tgt = ""
-            dur = _gr_parse_duration(" ".join(parts[1:])) if len(parts) > 1 else 3600
+            dur = _ga_duration(" ".join(parts[1:]), 3600)
             tid, name, uname = _gr_target_user(msg, tgt)
             if not tid:
-                bot.reply_to(msg, "⚠️ کاربر را مشخص کن (با @یوزرنیم، آیدی، یا ریپلای).")
+                bot.reply_to(msg, _GR_NO_TARGET)
+                return
+            _deny = _gr_deny_target(msg, tid)
+            if _deny:
+                bot.reply_to(msg, _deny)
                 return
             if _gr_restrict(cid, tid, True, dur):
-                bot.reply_to(msg, f"🔇 {_gr_user_link(msg, tid, name or uname)} سکوت شد ({dur // 60 or 1} دقیقه).")
+                bot.reply_to(msg, f"🔇 {_gr_user_link(msg, tid, name or uname)} سکوت شد ({_ga_dur_fa(dur)}).")
             else:
                 bot.reply_to(msg, "⚠️ نتونستم سکوتش کنم (دسترسیِ محدودکردنِ اعضا لازم است).")
             return
@@ -21962,7 +22183,7 @@ def handle_group_admin_cmd(msg: types.Message):
         if cmd == "لغو سکوت":
             tid, name, uname = _gr_target_user(msg, rest.split()[0] if rest else "")
             if not tid:
-                bot.reply_to(msg, "⚠️ کاربر را مشخص کن.")
+                bot.reply_to(msg, _GR_NO_TARGET)
                 return
             if _gr_restrict(cid, tid, False):
                 bot.reply_to(msg, f"🔊 سکوتِ {_gr_user_link(msg, tid, name or uname)} برداشته شد.")
@@ -21974,7 +22195,11 @@ def handle_group_admin_cmd(msg: types.Message):
             parts = rest.split()
             tid, name, uname = _gr_target_user(msg, parts[0] if parts else "")
             if not tid:
-                bot.reply_to(msg, "⚠️ کاربر را مشخص کن.")
+                bot.reply_to(msg, _GR_NO_TARGET)
+                return
+            _deny = _gr_deny_target(msg, tid)
+            if _deny:
+                bot.reply_to(msg, _deny)
                 return
             if _gr_ban(cid, tid, True, 0):
                 bot.reply_to(msg, f"🚫 {_gr_user_link(msg, tid, name or uname)} از گروه بن شد.")
@@ -21985,20 +22210,32 @@ def handle_group_admin_cmd(msg: types.Message):
         if cmd == "لغو بن":
             tid, name, uname = _gr_target_user(msg, rest.split()[0] if rest else "")
             if not tid:
-                bot.reply_to(msg, "⚠️ کاربر را مشخص کن.")
+                bot.reply_to(msg, _GR_NO_TARGET)
                 return
             if _gr_ban(cid, tid, False):
                 bot.reply_to(msg, f"✅ بنِ {_gr_user_link(msg, tid, name or uname)} برداشته شد.")
+            else:
+                bot.reply_to(msg, "⚠️ نتونستم بنش رو بردارم (دسترسیِ «محدودکردن اعضا» لازمه).")
             return
 
         if cmd == "اخطار":
             parts = rest.split()
+            if parts and not re.match(r"@\w|-?\d{5,}$", parts[0]):
+                parts = [""] + parts          # روی ریپلای: «اخطار تبلیغ» ⇒ همهٔ متن = دلیل
             tid, name, uname = _gr_target_user(msg, parts[0] if parts else "")
             if not tid:
-                bot.reply_to(msg, "⚠️ کاربر را مشخص کن.")
+                bot.reply_to(msg, _GR_NO_TARGET)
+                return
+            _deny = _gr_deny_target(msg, tid)
+            if _deny:
+                bot.reply_to(msg, _deny)
                 return
             n = _gr_warn(cid, tid, " ".join(parts[1:]))
-            bot.reply_to(msg, f"⚠️ اخطارِ {n} برای {_gr_user_link(msg, tid, name or uname)} ثبت شد.")
+            _why = html.escape(" ".join(parts[1:])[:200])
+            _full = not any(str(i_) == str(tid) for i_, _m in _gr_list_get(cid, "warn"))     # به سقف رسید و شمارنده صفر شد
+            bot.reply_to(msg, f"⚠️ اخطارِ {_gp_fa(n)} برای {_gr_user_link(msg, tid, name or uname)} ثبت شد."
+                         + (f"\n📝 {_why}" if _why else "")
+                         + ("\n🔇 به سقفِ اخطار رسید؛ یک ساعت سکوت شد." if _full else ""))
             return
 
         if cmd == "لغو اخطار":
@@ -22007,7 +22244,7 @@ def handle_group_admin_cmd(msg: types.Message):
                 _gr_warn_clear(cid, tid)
                 bot.reply_to(msg, f"✅ اخطارهای {_gr_user_link(msg, tid, name or uname)} پاک شد.")
             else:
-                bot.reply_to(msg, "⚠️ کاربر را مشخص کن.")
+                bot.reply_to(msg, _GR_NO_TARGET)
             return
 
         if cmd == "ویژه":
@@ -22016,7 +22253,7 @@ def handle_group_admin_cmd(msg: types.Message):
                 _gr_vip_set(cid, tid, True)
                 bot.reply_to(msg, f"⭐ {_gr_user_link(msg, tid, name or uname)} کاربر ویژه شد (معاف از قفل‌ها).")
             else:
-                bot.reply_to(msg, "⚠️ کاربر را مشخص کن (با @یوزرنیم، آیدی، یا ریپلای).")
+                bot.reply_to(msg, _GR_NO_TARGET)
             return
 
         if cmd == "لغو ویژه":
@@ -22025,7 +22262,7 @@ def handle_group_admin_cmd(msg: types.Message):
                 _gr_vip_set(cid, tid, False)
                 bot.reply_to(msg, f"⭐ ویژه‌بودنِ {_gr_user_link(msg, tid, name or uname)} برداشته شد.")
             else:
-                bot.reply_to(msg, "⚠️ کاربر را مشخص کن.")
+                bot.reply_to(msg, _GR_NO_TARGET)
             return
 
         if cmd == "فیلتر":
@@ -22077,7 +22314,7 @@ def handle_group_admin_cmd(msg: types.Message):
             parts = rest.split()
             tid, name, uname = _gr_target_user(msg, parts[0] if parts else "")
             if not tid:
-                bot.reply_to(msg, "⚠️ کاربر را مشخص کن (با @یوزرنیم، آیدی، یا ریپلای).")
+                bot.reply_to(msg, _GR_NO_TARGET)
                 return
             bot.reply_to(msg, _gr_user_card(cid, tid, name, uname), parse_mode="HTML")
             return
@@ -22134,6 +22371,15 @@ def handle_group_admin_cmd(msg: types.Message):
                     bot.reply_to(msg, "⚠️ کانال را به‌شکل «@یوزرنیم» یا لینکِ «t.me/…» بنویس.")
                     return
                 val = _ch
+            elif key in _GR_CFG_RANGE:
+                lo, hi = _GR_CFG_RANGE[key]
+                _d = _gp_digits_en(val).strip()
+                if not _d.isdigit() or not lo <= int(_d) <= hi:
+                    bot.reply_to(msg, f"⚠️ برای «{known[key]}» یک عدد بین {lo} تا {hi} بنویس.")
+                    return
+                val = str(int(_d))
+            else:
+                val = "1" if _ga_bool(_gp_digits_en(val)) or val.strip() in ("روشن", "فعال") else "0"
             _gp_cfg_set(cid, key, val)
             bot.reply_to(msg, f"✅ «{known[key]}» روی <code>{html.escape(val or '—')}</code> تنظیم شد.")
             return
@@ -22821,7 +23067,7 @@ _GR_GUIDE_PAGES.update({
 
 <b>خوبه بدونی</b>
 <blockquote>• عددِ بدونِ واحد یعنی ثانیه
-• تلگرام سکوتِ کمتر از 30 ثانیه رو دائمی حساب می‌کنه؛ همیشه واحد بنویس
+• کمترین مدتِ سکوت 30 ثانیه‌ست
 • با @یوزرنیم فقط کسایی پیدا می‌شن که تو گروه باشن
 • ادمین‌های دیگه رو نمی‌شه سکوت یا بن کرد
 • از پنل «👥 کاربران» فهرستِ بن‌شده‌ها و ساکت‌ها رو می‌بینی
@@ -22852,8 +23098,8 @@ _GR_GUIDE_PAGES.update({
 ضد رگبار و کانالِ اجباری
 
 <b>خوبه بدونی</b>
-<blockquote>• روی ریپلای هم کار می‌کنه: فقط «اخطار» یا «ویژه» بنویس
-• دلیلِ اخطار رو فقط با @یوزرنیم می‌شه نوشت
+<blockquote>• روی ریپلای هم کار می‌کنه
+• روی ریپلای هم می‌شه دلیل نوشت: «اخطار تبلیغ»
 • تعدادِ اخطارِ هر نفر تو «کارت @user» نوشته شده
 • از پنل «👥 کاربران» فهرستِ ویژه‌ها و اخطارها رو می‌بینی و با 🗑 برمی‌داری</blockquote>
 """.strip(),
@@ -24493,6 +24739,10 @@ def _group_mem_listener(messages) -> None:
             _gr_locks_dispatch(m)        # قفل‌های محتواییِ گروه + ضد رگبار + عضویت اجباری (اول از همه: حذف پیام)
         except Exception as e:
             logger.debug(f"[GROUPADM] locks dispatch failed: {e}")
+        try:
+            _gr_after_locks(m)           # حذفِ پیامِ «فلانی عضو شد» + پاسخِ خودکارِ گروه
+        except Exception as e:
+            logger.debug(f"[GROUPADM] after-locks failed: {e}")
         try:
             # اسکن آفلاین فایل‌های گروه (Magic Bytes)؛ فقط صف‌کردن، کار در تردپول.
             # اگر پیام همین الان با قفل/جوین اجباری/ضد رگبار حذف شد، فایلش اسکن نمی‌شود (پیام دیگر وجود ندارد).
@@ -35385,9 +35635,9 @@ def ask_chand_ai(
 
     # شخصیت/هویت از تنظیمات قابل‌ویرایش پنل ادمین می‌آید (adm:edit:ai_personality / ai_personality_openrouter = پرامپت گپ جمینی)؛
     # قوانین داده/اعداد و دانش ربات در _BOT_KNOWLEDGE ثابت می‌مانند (فقط مسیر بازار).
-    _utl = 4000 if intent.get("source") == "img-handoff" else 1000     # شرح عکس در handoff بلندتر است
+    _utl = 4000 if intent.get("source") == "img-handoff" else 6000     # قبلاً 1000 بود و آخرِ پیام‌های بلند (خودِ سؤال) گم می‌شد
     _psz: dict = {}            # اندازهٔ بخش‌های پرامپت برای لاگ [PROMPT-SIZE]
-    _PLAIN_PROMPT_CAP = 10000  # سقف تقریبیِ کل کاراکترِ پرامپتِ چتِ کوتاه و عادی (بدون فایل/لینک/ابزار)
+    _PLAIN_PROMPT_CAP = _AI_PLAIN_PROMPT_CAP  # سقف تقریبیِ کل کاراکترِ پرامپتِ چتِ کوتاه و عادی (بدون فایل/لینک/ابزار)
 
     def _messages_for(provider: str, compact: bool = False) -> list:
         if images and _img_mode == "ocr":
@@ -35514,7 +35764,7 @@ def ask_chand_ai(
         _gc_txt = ""
         _GC_MK = "\x00GC\x00"
         if group_ctx:
-            _gc_txt = group_ctx[:1500] if compact else group_ctx
+            _gc_txt = _gc_trim(group_ctx, 1500, 4) if compact else group_ctx
             system += "\n\n" + _GC_MK
         if not images and (web_ctx or route == "market" or _gem_web_now):
             system += "\n\n" + _WEB_TONE_FINAL           # آخرین چیزی که مدل می‌بیند، نه متن رسمی نتایج جستجو
@@ -35527,14 +35777,35 @@ def ask_chand_ai(
         _hist_l = [] if history_override is not None else list(history[-4:] if compact else history)
         if reply_ctx:
             user_content = (reply_ctx + "\n\nپیام کاربر (ریپلای است؛ «این/اینو/همین/اون/درسته/نظرت» و ضمیرهای چسبیده مثل «اسمش/لاتینشو/معنیش/عکسش» "
-                            "یعنی متن یا کلمهٔ پیام ریپلای‌شدهٔ بالا، نه نویسندهٔ آن، مگر صراحتاً دربارهٔ آدم بپرسد؛ نگو پیام را نمی‌بینی):\n" + user_text[:_utl])
+                            "یعنی متن یا کلمهٔ پیام ریپلای‌شدهٔ بالا، نه نویسندهٔ آن، مگر صراحتاً دربارهٔ آدم بپرسد؛ نگو پیام را نمی‌بینی):\n" + _ai_clip_mid(user_text, _utl))
             if agent_note:
                 user_content = agent_note.strip() + "\n\n" + user_content      # یادداشتِ عامل «پیامِ ریپلای‌شده» نیست؛ بالاتر از آن می‌آید
         elif agent_note:
             # بدون ریپلای: یادداشتِ عامل + خودِ پیام (قبلاً یادداشت به‌جای «پیام ریپلای‌شده» جا زده می‌شد و ضمیرها به آن بسته می‌شد)
-            user_content = agent_note.strip() + "\n\nپیام کاربر:\n" + user_text[:_utl]
+            user_content = agent_note.strip() + "\n\nپیام کاربر:\n" + _ai_clip_mid(user_text, _utl)
         else:
-            user_content = user_text[:_utl]
+            user_content = _ai_clip_mid(user_text, _utl)
+        # سلام و احوال‌پرسیِ خالص: موضوعِ قبلیِ گروه وارد نشود
+        _greet = bool(not reply_ctx and not agent_note and len(user_text) <= 60 and _AGENT_FAST_CHAT_RE.fullmatch(
+            re.sub(r"\s+", " ", re.sub(r"[^\w\s]+", " ", _ai_norm_fa(user_text))).strip()))
+        if history_override is not None and not images and not _greet:
+            # مدل‌های کوچک‌تر موضوع را از وسطِ چند هزار کاراکتر قانون پیدا نمی‌کنند؛ گفتگو و منظورِ پیام کنارِ خودِ سؤال می‌آید
+            _pre = ""
+            if _GM_RECALL_RULES not in (group_ctx or ""):
+                _rc = _recent_chat_block(history_override, reply_ctx, limit=4 if compact else 8)
+                if _rc:
+                    _pre = "گفتگوی اخیر (قدیمی→جدید؛ فقط برای فهمیدنِ موضوع):\n" + _rc + "\n\n"
+            _am = _GC_ASKER_RE.search(group_ctx or "")
+            if not reply_ctx and not agent_note:
+                user_content = ("پیام کاربر" + (f" (از {_am.group(1)})" if _am else "") + ":\n" + user_content) if _pre else user_content
+            _mn = str(intent.get("meaning") or "").strip()
+            _post = ""
+            if _mn:
+                _post = ("\n\n[یادداشت داخلی؛ در جواب تکرارش نکن] برداشت از منظورِ پیام: " + _mn
+                         + "\nاگر با خودِ پیام جور نبود، خودِ پیام ملاک است.")
+            if _pre or _post:
+                _post += "\nفقط به همین پیامِ آخر، مستقیم و مرتبط جواب بده."
+            user_content = _pre + user_content + _post
         _um = {"role": "user", "content": user_content}
         if images:
             _um["images"] = images
@@ -35548,10 +35819,9 @@ def ask_chand_ai(
             # (قدیمی‌ترین پیام‌های تاریخچه از ابتدا حذف می‌شوند؛ پیام کاربر و قوانین سیستم دست‌نخورده می‌مانند)
             _fixed = len(system) - (len(_GC_MK) if _gc_txt else 0) + len(user_content)
             _room = _PLAIN_PROMPT_CAP - _fixed
-            _gc_room = max(800, int(_room * 0.4)) if _room > 0 else 800
-            if len(_gcv) > _gc_room:
-                _h1 = int(_gc_room * 0.6)       # سرِ بلوک (حافظهٔ گروه) + ته بلوک (یادداشت‌های «کی پرسید/ریپلای»)
-                _gcv = _gcv[:_h1].rstrip() + "\n…\n" + _gcv[-(_gc_room - _h1):].lstrip()
+            # با history_override تاریخچهٔ جدا به مدل نمی‌رود ⇒ کلِ جا مالِ حافظهٔ گروه است
+            _gc_room = max(2500, int(_room * (0.4 if _hist_l else 1.0)))
+            _gcv = _gc_trim(_gcv, _gc_room)
             _h_room = max(0, _room - len(_gcv))
             while len(_hist_l) > 2 and _hsz(_hist_l) > _h_room:
                 _hist_l = _hist_l[1:]
@@ -35584,6 +35854,7 @@ def ask_chand_ai(
     _t_start = time.time()
     _tries = 0
     _skipped_cd = False
+    _slow_req: dict = {}        # (سرویس، مدل) → تعدادِ تایم‌اوت در همین درخواست
     _fb_why: list = []          # دلیل کنار رفتنِ هر مدل (فقط برای لاگ [AI-FALLBACK] وقتی جواب از lite آمد)
     for provider in providers:
         if time.time() > _deadline:
@@ -35600,6 +35871,8 @@ def ask_chand_ai(
             # پاس دوم (کول‌داون‌ها پاک شده): مدل‌های سریعِ lite اول، تا پشت‌سرهم روی مدل‌های کند تایم‌اوت نخوریم
             models = ([m_ for m_ in models if "lite" in str(m_).lower()]
                       + [m_ for m_ in models if "lite" not in str(m_).lower()])
+        if not images and not _pref_model and not _retry:
+            models = _ai_rank_models(provider, models)
         _compact_on = False
         _mt_now = max_tokens
         if route == "market" and provider == "groq" and not images:
@@ -35645,6 +35918,8 @@ def ask_chand_ai(
                 if time.time() > _deadline:
                     break
                 _cdp = f"{provider}-img" if images else provider      # کول‌داون عکس، چت متنی را خراب نکند
+                if _slow_req.get((provider, model), 0) >= (1 if (len(models) > 1 or len(providers) > 1) else 2):
+                    continue                                          # همین مدل در همین درخواست تایم‌اوت خورد؛ با کلیدِ دیگر وقت تلف نشود
                 _cd = max(_AI_MODEL_COOLDOWN.get((_cdp, model), 0),
                           _AI_MODEL_COOLDOWN.get((_cdp, model, key), 0))
                 if _cd > time.time():
@@ -35666,8 +35941,10 @@ def ask_chand_ai(
                         vision=bool(images),
                         search_web=bool(_gem_native and (provider == "gemini" or (provider == "groq" and model in GROQ_WEB_MODELS))),
                         think=("minimal" if _compact_on else None),
+                        hedge=(None if (images or _gem_native) else _text_hedge_pick(provider, models, model, key)),
                     )
                     if r.status_code == 200:
+                        model = getattr(r, "via_model", None) or model
                         data = r.json()
                         choice0 = (data.get("choices") or [{}])[0]
                         content = (
@@ -35778,11 +36055,18 @@ def ask_chand_ai(
                     logger.warning(f"[AI] {provider} connection failed — switching provider :: {_err_cause(e)}")
                     _conn_fail = True
                     break
-                except requests.exceptions.Timeout:
+                except requests.exceptions.Timeout as _te:
                     last_err = f"model {model} timeout"
+                    _slow_req[(provider, model)] = _slow_req.get((provider, model), 0) + 1
+                    _hms = getattr(_te, "hedge_models", None) or []
+                    for _hm in _hms:
+                        _slow_req[(provider, _hm)] = _slow_req.get((provider, _hm), 0) + 1
                     _ai_cd_set((_cdp, model, key), min(_AI_BUSY_SEC, 30), "تایم‌اوت (فقط همین کلید)")
                     _fb_why.append(f"{model}: تایم‌اوت (read≤{_gem_to:.0f}s)" if provider == "gemini" else f"{model}: تایم‌اوت")
                     logger.warning(f"[AI] {provider}/{model} timeout — next model")
+                    if _hms and provider != providers[-1]:
+                        _conn_fail = True              # دو مدلِ هم‌زمان کند بودند ⇒ خودِ سرویس کند است؛ سرویسِ بعدی
+                        break
                     continue
                 except Exception as e:
                     last_err = str(e)
@@ -35792,7 +36076,11 @@ def ask_chand_ai(
                 break
     if _skipped_cd and _tries == 0 and not _retry:
         # همهٔ مدل‌ها در کول‌داون بودند و هیچ درخواستی نرفت — یک بار کول‌داون‌ها را پاک کن و دوباره امتحان کن
-        _AI_MODEL_COOLDOWN.clear()
+        # فقط کول‌داون‌های موقت؛ مدلِ ناموجود (400/404) دوباره امتحان نمی‌شود
+        with _AI_CD_LOCK:
+            for _ck in list(_AI_MODEL_COOLDOWN):
+                if not _ai_cd_is_gone(_ck[0], _ck[1]):
+                    _AI_MODEL_COOLDOWN.pop(_ck, None)
         return ask_chand_ai(user_text, cache_key, max_msgs, max_tokens, route, web, weather, _retry=True, _intent=intent,
                              user_id=user_id, history_override=history_override,
                              group_ctx=group_ctx, reply_ctx=reply_ctx, images=images, _img_mode=_img_mode,
@@ -59954,6 +60242,7 @@ GROUP_AI_TRIGGER = "نخود"
 
 _GA_INVIS_RE = re.compile(r"[\u200b\u200c\u200d\u200e\u200f\u202a-\u202e\u2066-\u2069\ufeff\u0640]")
 _GA_SUFFIX = r"(?:\s?(?:جان|جون|جانم|جونم|عزیز|خان|خانوم|خانم|داداش|رفیق))?"
+_GA_LEAD = r"(?:سلام|درود|الو|آهای|مرسی|ممنون|دمت گرم|صبح بخیر|شب بخیر|hi|hello|hey|salam)"
 _GA_SEP = r"[\s،,:;!؟?.…\-–—~]"
 
 
@@ -59980,6 +60269,11 @@ def _group_ai_question(text: str) -> str | None:
     m = re.match(r"^(?:" + _ga_names() + r")" + _GA_SUFFIX + _GA_SEP + r"+(.+)$", t, re.S | re.I)
     if m and re.search(r"\w", m.group(1)):
         return m.group(1).strip()
+    # «سلام نخود خوبی؟» / «مرسی نخود» — سلام یا تشکر قبل از اسم هم صدا زدنِ ربات است
+    m = re.match(r"^(" + _GA_LEAD + r")" + _GA_SEP + r"+(?:" + _ga_names() + r")" + _GA_SUFFIX
+                 + r"(?:" + _GA_SEP + r"+(.*))?$", t, re.S | re.I)
+    if m:
+        return (m.group(1) + " " + (m.group(2) or "")).strip()
     return None
 
 
@@ -62321,6 +62615,8 @@ def _ai_light_json(system_prompt: str, user_block: str, timeout: float, max_toke
                 models = _agent_gemini_models() if (_agent_gem or _ai_agent_decoupled()) else list(GEMINI_MODELS)
             else:
                 models = _ai_loop_models(provider)
+            if _agent_gem:
+                models = _ai_rank_models(provider, models)
             _lim = len(models) if _agent_gem else 2
             if light and not quality:
                 # کارِ سبک: فقط اولین مدلی که کول‌داون ندارد؛ اگر کند بود یا همه در کول‌داون بودند ⇒ سرویسِ بعدی (Groq)
@@ -62373,17 +62669,20 @@ def _ai_light_json(system_prompt: str, user_block: str, timeout: float, max_toke
                     _per = min(remaining, max(per_min, timeout * per_frac))
                 if provider == "zai":
                     _per = min(remaining, max(_per, _ZAI_READ_SEC))        # Z.AI: 12 تا 15 ثانیه (نه 5.5)
-                else:
+                elif not (_agent_gem and "lite" not in model.lower()):
+                    # مدلِ کاملِ عامل مهلتِ خودش (AGENT_PRIMARY_TIMEOUT_SEC) را دارد؛ سقفِ 5.5 ثانیه آن را بی‌اثر می‌کرد
                     _per = min(_per, 5.0 if (provider == "groq" and "gpt-oss-120b" in str(model)) else 5.5)
                 try:
                     r = _ai_http_post(provider, key, model, messages, max(max_tokens, 400), 0.0, _per,
-                                      think=(_think_p if provider == "gemini" else think))
+                                      think=(_think_p if provider == "gemini" else think),
+                                      hedge=(_text_hedge_pick(provider, models[:_lim], model, key) if _agent_gem else None))
+                    model = getattr(r, "via_model", None) or model
                 except requests.exceptions.Timeout:
                     if not light:      # تایم‌اوتِ کارِ سبک (مهلتِ 3ثانیه‌ای) نباید مدل را از تصمیمِ اصلیِ عامل کنار بگذارد
                         _tmo_why = f"تایم‌اوت {_per:.0f}s (think={_think_p if provider == 'gemini' else think})"
                         if provider == "gemini":
                             # کول‌داونِ مشترکِ مدل‌محور (نه فقط همین کلید): vtrig-race و [LIGHT] هم همین را می‌بینند
-                            _ai_cd_set((provider, model), max(_LLM_SLOW_CD_SEC, _AGENT_TIMEOUT_CD_SEC), _tmo_why)
+                            _ai_cd_set((provider, model), (_AGENT_TIMEOUT_CD_SEC if quality else _LLM_SLOW_CD_SEC), _tmo_why)
                         else:
                             _ai_cd_set((provider, model, key), min(_AGENT_TIMEOUT_CD_SEC if quality else _AI_BUSY_SEC, 30), _tmo_why)
                     else:
@@ -62592,6 +62891,56 @@ def _agent_short_note(question, hist, reply_msg) -> str:
     return s_
 
 
+def _ai_clip_mid(text, limit: int) -> str:
+    """متنِ بلند را از «وسط» کوتاه می‌کند تا هم شروع و هم آخرِ پیام (که معمولاً خودِ سؤال آنجاست) به مدل برسد."""
+    t = str(text or "")
+    if len(t) <= limit:
+        return t
+    head = int(limit * 0.6)
+    return t[:head].rstrip() + "\n…[وسطِ متن حذف شد]…\n" + t[-(limit - head):].lstrip()
+
+
+_GC_ASKER_RE = re.compile(r"جوابت به اوست، «(.+?)» است")
+
+
+def _recent_chat_block(hist, reply_ctx: str = "", limit: int = 8, max_chars: int = 1800) -> str:
+    """چند پیامِ آخرِ گفتگو برای خودِ پیامِ کاربر (کنارِ سؤال، نه وسطِ قوانینِ سیستم). پیام‌های داخلِ بلوکِ ریپلای تکرار نمی‌شوند."""
+    out, used = [], 0
+    for m_ in reversed(list(hist or [])):
+        if not isinstance(m_, dict):
+            continue
+        t = re.sub(r"\s+", " ", str(m_.get("content") or "")).strip()
+        bare = t if m_.get("role") == "assistant" else t.partition(": ")[2]
+        if not t or (bare and reply_ctx and bare in reply_ctx):
+            continue
+        ln = ("نخود (خودت): " + t if m_.get("role") == "assistant" else t)[:350]
+        if len(out) >= limit or used + len(ln) > max_chars:
+            break
+        out.append(ln)
+        used += len(ln)
+    return "\n".join(reversed(out))
+
+
+_GC_MSG_LINE_RE = re.compile(r"^\[\d+\] ")
+
+
+def _gc_trim(gc: str, room: int, keep_min: int = 8) -> str:
+    """بلوک حافظهٔ گروه را با حذفِ «قدیمی‌ترین» پیام‌ها کوتاه می‌کند؛ پیام‌های تازه و یادداشت‌های هویت می‌مانند.
+    سؤالِ حافظه‌ای («کی چی گفت؟») اصلاً کوتاه نمی‌شود چون جوابش داخلِ همین پیام‌هاست."""
+    gc = gc or ""
+    if len(gc) <= room or _GM_RECALL_RULES in gc:
+        return gc
+    lines = gc.split("\n")
+    idx = [i for i, ln in enumerate(lines) if _GC_MSG_LINE_RE.match(ln)]
+    over, drop = len(gc) - room, set()
+    for i in idx[:max(0, len(idx) - keep_min)]:
+        if over <= 0:
+            break
+        drop.add(i)
+        over -= len(lines[i]) + 1
+    return "\n".join(ln for i, ln in enumerate(lines) if i not in drop)
+
+
 def _uni_user_block(question: str, hist: list, reply_msg, rec, chat_rec, pic_hist=None) -> str:
     """زمینهٔ تصمیم برای مدل: گفتگوی اخیر، عکس‌هایی که ربات «واقعاً» فرستاده (عنوان، کوئری، رنگی/سیاه‌وسفید)،
     پیامِ ریپلای‌شده و خودِ پیام کاربر."""
@@ -62658,7 +63007,7 @@ def _uni_user_block(question: str, hist: list, reply_msg, rec, chat_rec, pic_his
             lines.append(_sn)
     except Exception as e:
         logger.debug(f"[AGENT] short note failed: {_err_cause(e)}")
-    lines.append("USER'S LAST MESSAGE:\n" + (question or "")[:500])
+    lines.append("USER'S LAST MESSAGE:\n" + _ai_clip_mid(question, 3500))
     return "\n".join(lines)
 
 
@@ -65105,6 +65454,7 @@ def _agent_t_answer(st: "_AgentState", args: dict) -> str:
           "weather_future": _b("weather_future"), "web": False, "fresh": False, "web_q": ""}
     intent = _ai_intent_finalize(rt, "unified")
     intent["no_look"] = bool(_b("no_look") and not st.look_done)
+    intent["meaning"] = st.__dict__.get("meaning") or ""
     st.intent, st.done, st.handled = intent, True, False
     return "ok"
 
@@ -68381,9 +68731,17 @@ def pro_search(workdir: str | Path, pattern: str, glob: str = "**/*", limit: int
         rx = re.compile(pattern, re.I)
     except re.error as e:
         return {"ok": False, "error": f"الگوی نامعتبر: {e}"}
+    # امنیت: الگوی «../../*» با rglob از پوشهٔ کاری بیرون می‌رفت و مثلاً ‎.env‎ ربات را برای هر عضوِ گروه می‌خواند
+    glob = (str(glob or "") or "**/*").replace("\\", "/").lstrip("/")
+    if ".." in glob.split("/") or ":" in glob:
+        return {"ok": False, "error": "الگوی فایل باید داخلِ پوشهٔ کاری باشد"}
     hits, files = [], 0
     for p in root.rglob(glob):
         if not p.is_file() or ".git" in p.parts or "__pycache__" in p.parts:
+            continue
+        try:
+            p.resolve().relative_to(root)              # لینکِ نمادین به بیرونِ پوشه هم خوانده نمی‌شود
+        except (ValueError, OSError):
             continue
         if p.stat().st_size > 3 * 1024 * 1024:
             continue
@@ -68420,6 +68778,14 @@ def pro_apply_diff(workdir: str | Path, diff_text: str) -> dict:
     """اعمالِ یک unified diff با ابزارِ استانداردِ patch."""
     wd = Path(workdir)
     tmp = wd / ".nokhod_patch.diff"
+    # فقط unified diff با مسیرهای داخلِ پوشهٔ کاری (اسکریپتِ ed یا «../» پذیرفته نمی‌شود)
+    names = re.findall(r"(?m)^(?:---|\+\+\+|\*\*\*|Index:|rename (?:from|to)|copy (?:from|to))\s+([^\t\r\n]+)", diff_text or "")
+    if not re.search(r"(?m)^@@ ", diff_text or "") or not names:
+        return {"ok": False, "stdout": "", "stderr": "فقط unified diff پشتیبانی می‌شود"}
+    for n_ in names:
+        n_ = n_.strip().strip('"').replace("\\", "/")
+        if n_ != "/dev/null" and (n_.startswith("/") or ".." in n_.split("/") or re.match(r"[A-Za-z]:", n_)):
+            return {"ok": False, "stdout": "", "stderr": "مسیر خارج از پوشهٔ کاری است"}
     try:
         tmp.write_text(diff_text, encoding="utf-8")
         r = pro_run(["patch", "-p0", "--batch", "--forward", "-i", ".nokhod_patch.diff"],
@@ -75958,6 +76324,8 @@ def _ga_dur_fa(sec: int) -> str:
         return f"{_gp_fa(sec // 86400)} روز"
     if sec % 3600 == 0:
         return f"{_gp_fa(sec // 3600)} ساعت"
+    if sec < 60:
+        return f"{_gp_fa(sec)} ثانیه"
     return f"{_gp_fa(max(1, round(sec / 60)))} دقیقه"
 
 
@@ -76136,7 +76504,8 @@ def _ga_restrict(cid, tid: int, restricted: bool, seconds: int = 0):
                 perms = getattr(_chat, "permissions", None)
         except Exception:
             perms = None
-        if perms is None:
+        # گروه الان بسته است (قفل شب) ⇒ کپیِ مجوزهای فعلی یعنی کاربر بعد از بازشدنِ گروه هم ساکت بماند
+        if perms is None or getattr(perms, "can_send_messages", None) is False:
             perms = _ga_perms(True, keep_admin_fields=True)
     until = (int(time.time()) + int(seconds)) if (restricted and seconds) else None
     ok, res = _enf_call(bot.restrict_chat_member, cid, int(tid), permissions=perms, until_date=until)
@@ -77552,7 +77921,7 @@ CAPABILITY HONESTY (you are the only stage that can DO things)
 
 _AGENT_PROMPT_HEAD = """You are the brain of «نخود» (Nokhod), a Persian-speaking assistant living in a Telegram group chat. Here you do NOT write the chat reply yourself; you decide what to DO, step by step, like a capable human assistant who has a browser, eyes and a Pinterest account.
 
-Every turn output exactly ONE raw JSON object and nothing else (no markdown): {"thought": "<max 25 words>", "action": "<tool name>", "args": {...}, "react": "<optional: ONE emoji, see 8l>", "plan": ["<optional, only when the message holds several asks: the tools you expect to use, in order>"], "more": false}
+Every turn output exactly ONE raw JSON object and nothing else (no markdown): {"thought": "<max 25 words>", "meaning": "<one short PERSIAN sentence: what this person means right now. Replace اون / این / ش / an omitted subject with the real thing from the chat or the replied-to message; say so if it is a joke, sarcasm or a reaction. Always fill it when action is answer>", "action": "<tool name>", "args": {...}, "react": "<optional: ONE emoji, see 8l>", "plan": ["<optional, only when the message holds several asks: the tools you expect to use, in order>"], "more": false}
 "more": true means: this step's tool sends something to the chat, but the person asked for something else too that is still open (see MULTI-TASK at the end).
 
 HOW TO THINK
@@ -77855,7 +78224,7 @@ _AGENT_ALIASES = {
     "find_saved": "recall_saved", "recall_memory": "recall_saved", "get_saved": "recall_saved",
     "edit_my_message": "edit_message", "edit_reply": "edit_message", "score": "sports", "scores": "sports",
 }
-_AGENT_META_KEYS = ("thought", "action", "tool", "name", "function", "args", "arguments", "parameters", "react", "plan", "more")
+_AGENT_META_KEYS = ("thought", "meaning", "action", "tool", "name", "function", "args", "arguments", "parameters", "react", "plan", "more")
 _AGENT_RULE_REQ = {          # قانونِ شمارهٔ X فقط وقتی لازم است که حداقل یکی از این ابزارها وجود داشته باشد
     "8c": ("hear_song", "identify_song", "send_song", "get_lyrics"),
     "8d": ("make_file",), "8d2": ("pptx_to_pdf",), "8e": ("find_place",), "8f": ("make_image",), "8g": ("edit_image",),
@@ -78648,6 +79017,38 @@ def _agent_tool_guard(st, act: str, args: dict, tools: dict):
 _AGENT_STRICT_FACTS = (os.environ.get("AGENT_STRICT_FACTS", "") or "1").strip().lower() not in ("0", "false", "off", "no")
 
 
+_AGENT_FACTCUE_RE = re.compile(
+    r"[?؟0-9۰-۹]|چی|چه|چیه|کیه|کجا|کدوم|کدام|چند|چقدر|چرا|چطور|چجور|چگونه|آیا|ایا|قیمت|خبر|جدید|آخرین|اخرین|نتیجه|بازی"
+    r"|بگو|توضیح|معرفی|بهترین|لیست|هست|بود|شد|کی |what|who|when|where|why|how|which|price|news", re.I)
+
+
+def _agent_may_need_facts(question) -> bool:
+    q = str(question or "")
+    return len(q.split()) > 10 or bool(_AGENT_FACTCUE_RE.search(q))
+
+
+# گپِ خالص (سلام و احوال‌پرسی): هیچ ابزاری لازم ندارد ⇒ تماسِ «تصمیم‌گیری» حذف و مستقیم جواب نوشته می‌شود.
+# فقط وقتی «کلِ» پیام از همین عبارت‌ها باشد؛ یک کلمهٔ اضافه ⇒ مسیرِ عادیِ عامل. AGENT_FAST_CHAT=0 خاموش.
+_AGENT_FAST_CHAT_ON = (os.environ.get("AGENT_FAST_CHAT", "") or "1").strip().lower() not in ("0", "false", "off", "no")
+_AGENT_FAST_CHAT_RE = re.compile(
+    r"(?:(?:سلام|درود|سلامی|علیک|علیک سلام|های|هی|hi|hello|hey|salam|خوبی|خوبید|خوبین|چطوری|چطورین|چطورید|چه خبر|چخبر|چه خبرا|چخبرا|"
+    r"حالت چطوره|حالت خوبه|احوالت چطوره|حال و احوال|صبح بخیر|ظهر بخیر|عصر بخیر|عصرت بخیر|صبحت بخیر|روز بخیر|روزت بخیر|"
+    r"نخود|عزیزم|عزیز|جان|جون|داداش|رفیق|دوست من)(?:\s+|$))+", re.I)
+
+
+def _agent_fast_chat(st) -> bool:
+    try:
+        if not _AGENT_FAST_CHAT_ON or st.has_img or st.urls or st.__dict__.get("own_img"):
+            return False
+        if st.reply_msg is not None:
+            return False                                # ریپلای یعنی حرف دربارهٔ چیزی است؛ عامل باید ببیند
+        q = re.sub(r"[^\w\s]+", " ", _ai_norm_fa(st.question or ""))
+        q = re.sub(r"\s+", " ", q).strip()
+        return 0 < len(q) <= 60 and bool(_AGENT_FAST_CHAT_RE.fullmatch(q))
+    except Exception:
+        return False
+
+
 def _agent_facts_gate(st, args: dict, tools: dict) -> str:
     """فقط اعلامِ خودِ مدل (args.facts) را بررسی می‌کند؛ متن پیام کاربر را تحلیل نمی‌کند. '' = مجاز."""
     if not _AGENT_STRICT_FACTS or "web_search" not in tools or st.calls.get("web_search"):
@@ -78658,6 +79059,8 @@ def _agent_facts_gate(st, args: dict, tools: dict) -> str:
     src = str(args.get("facts") or "").strip().lower()
     if src in ("none", "stable", "chat"):
         return ""
+    if not src and not _agent_may_need_facts(getattr(st, "question", "")):
+        return ""                     # مدل فقط پرچم را ننوشته و پیام هم گپِ کوتاه است ⇒ یک تماسِ اضافهٔ مدل لازم نیست
     if src == "tools" and any(o[1] not in _AGENT_END_TOOLS and not o[3].startswith("ERROR") for o in st.obs):
         return ""
     return ("Your `answer` was NOT run. Re-check FACTS POLICY: if the reply needs facts that can change or that you are not "
@@ -78683,6 +79086,10 @@ def _agent_run(msg, reply_msg, question, hist, wait_msg, uid, urls, lr_fut, has_
     except Exception as _ge:
         _gif_dec, _gif_why = "no", f"decision failed: {_err_cause(_ge)}"
     st.__dict__["gif_decision"] = _gif_dec
+    if _gif_dec == "no" and not force_note and _agent_fast_chat(st):
+        _agent_t_answer(st, {})
+        logger.info("[AGENT] گپِ کوتاه ← بدون تماسِ تصمیم‌گیری، مستقیم جواب")
+        return _AgentOutcome(handled=False, intent=st.intent)
     ptools = _agent_filter_tools_for(st, tools)  # v6: فقط ابزارهای مرتبط با این پیام وارد پرامپتِ قدم 1 می‌شوند
     if _gif_dec == "no" and "send_gif" in ptools:
         ptools = {k: v for k, v in ptools.items() if k != "send_gif"}
@@ -78734,6 +79141,8 @@ def _agent_run(msg, reply_msg, question, hist, wait_msg, uid, urls, lr_fut, has_
             logger.warning(f"[AGENT] مدل در قدم {step} جواب نداد؛ جواب با داده‌های جمع‌شده :: دلیل: {getattr(_AI_LIGHT_TL, 'why', '') or 'نامشخص'}")
             break
         act, args, _bad = _agent_norm2(d, tools)
+        # برداشتِ مدلِ تصمیم‌گیر به نویسندهٔ جواب هم می‌رسد (قبلاً دور ریخته می‌شد)
+        st.__dict__["meaning"] = re.sub(r"\s+", " ", str(d.get("meaning") or d.get("thought") or "")).strip()[:300]
         if _bad:
             if unk_nudges < 2 and not force_final:
                 unk_nudges += 1
@@ -80439,7 +80848,7 @@ def handle_group_ai(msg: types.Message):
     # پیوی: handle_pv_ai همین حالا is_spam/جوین اجباری/سهمیه را یک‌بار برای این پیام (یا کل آلبوم) چک کرده
     # (فلگ _pv_gated)؛ دوباره زدنِ is_spam یک پیام را دو بار در شمارندهٔ ضد اسپم می‌شمرد.
     if not getattr(msg, "_pv_gated", False):
-        if is_spam(msg.chat.id):
+        if is_spam(msg.chat.id, mult=(4 if msg.chat.id < 0 else 1)):
             return
         if fj_group_blocked(msg.chat):
             return
@@ -81115,7 +81524,7 @@ def _build_admin_stats_view() -> tuple:
     return text, kb
 
 
-@bot.callback_query_handler(func=lambda c: c.data.startswith("adm:") and c.from_user.id == ADMIN_ID)
+@bot.callback_query_handler(func=lambda c: (c.data or "").startswith("adm:") and c.from_user.id == ADMIN_ID)
 def handle_admin_cb(call: types.CallbackQuery):
     data = call.data
 
