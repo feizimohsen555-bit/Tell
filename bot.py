@@ -8935,9 +8935,9 @@ if not _QUOTUM_BASE.startswith("http"):
     _QUOTUM_BASE = "https://" + _QUOTUM_BASE
 _QUOTUM_MODEL = (_env_get("QUOTUM_MODEL") or "officina-deepseek-v4-1-flash-1214-uncensored").strip()
 try:
-    _QUOTUM_TIMEOUT = max(10.0, float(_env_get("QUOTUM_TIMEOUT_SEC") or 45))
+    _QUOTUM_TIMEOUT = max(8.0, min(20.0, float(_env_get("QUOTUM_TIMEOUT_SEC") or 20)))
 except ValueError:
-    _QUOTUM_TIMEOUT = 45.0
+    _QUOTUM_TIMEOUT = 20.0
 _QUOTUM_VISION = {"on": (_env_get("QUOTUM_VISION") or "1").strip() != "0"}
 _QUOTUM_STT_MODEL = (_env_get("QUOTUM_STT_MODEL") or "whisper-large-v3").strip()
 
@@ -9875,9 +9875,19 @@ def _quotum_chat(key, messages, max_tokens, temperature, timeout, vision: bool =
         payload["thinking"] = {"type": "disabled"}
 
     def _post():
-        return _ai_post_retry(_QUOTUM_BASE + "/chat/completions",
-                              headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
-                              json=payload, timeout=timeout)
+        t0 = time.time()
+        size = sum(len(str(m.get("content") or "")) for m in msgs)
+        try:
+            resp = _ai_post_retry(_QUOTUM_BASE + "/chat/completions",
+                                  headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+                                  json=payload, timeout=timeout)
+        except Exception as e:
+            logger.warning(f"[QUOTUM] {type(e).__name__} after {time.time() - t0:.1f}s prompt_chars={size} max_tokens={max_tokens}")
+            raise
+        body = "" if resp.status_code == 200 else " :: " + _err_brief(resp.text, 200)
+        logger.info(f"[QUOTUM] status={resp.status_code} took={time.time() - t0:.1f}s prompt_chars={size} "
+                    f"thinking_in_reply={'reasoning_content' in (resp.text or '')}{body}")
+        return resp
 
     r = _post()
     if r.status_code == 400 and "thinking" in payload and "thinking" in (r.text or "").lower():
@@ -63690,7 +63700,7 @@ def _ai_light_json(system_prompt: str, user_block: str, timeout: float, max_toke
             # همهٔ مدل‌های این سرویس در کول‌داون‌اند (مثلاً 3.6/3.8 بعد از تایم‌اوتِ vtrig-race و lite هم 503) ⇒ ربات قفل نکند:
             # سریع‌ترین (lite) یا زودتر-آزادشونده را بدونِ توجه به کول‌داون یک بار امتحان کن (مدلِ ناموجود/404 هرگز)
             _force_m = None
-            if not light:
+            if not light and not (_GEMINI_OFF and provider == "gemini" and _ai_keys_of("groq")):
                 _nf = time.time()
                 _cdv = [(max(_AI_MODEL_COOLDOWN.get((provider, m_), 0), _AI_MODEL_COOLDOWN.get((provider, m_, key), 0)), m_)
                         for m_ in models[:_lim] if not _ai_cd_is_gone(provider, m_)]
@@ -64452,7 +64462,7 @@ def _agent_num(name: str, default: float, lo: float, hi: float) -> float:
 
 _AGENT_MAX_STEPS = int(_agent_num("AGENT_MAX_STEPS", 12, 2, 14))
 _AGENT_TOTAL_SEC = _agent_num("AGENT_TOTAL_SEC", 120, 15, 150)
-_AGENT_STEP_TIMEOUT = _agent_num("AGENT_STEP_TIMEOUT_SEC", 14, 4, 45)     # v6: 28→14 (سقفِ تصمیمِ هر قدم)
+_AGENT_STEP_TIMEOUT = _agent_num("AGENT_STEP_TIMEOUT_SEC", 32 if _GEMINI_OFF else 14, 4, 45)     # v6: 28→14 (سقفِ تصمیمِ هر قدم)
 _AGENT_THINK = (os.environ.get("AGENT_THINK", "") or "low").strip().lower()
 if _AGENT_THINK not in ("off", "minimal", "low", "medium", "high"):
     _AGENT_THINK = "low"
@@ -64464,7 +64474,7 @@ _AGENT_THINK_RANK = {"off": 0, "minimal": 1, "low": 2, "medium": 3, "high": 4}
 _AGENT_MIN_THINK = (os.environ.get("AGENT_MIN_THINK", "") or "low").strip().lower()      # AGENT_MIN_THINK=minimal → کف خاموش
 if _AGENT_MIN_THINK not in _AGENT_THINK_RANK:
     _AGENT_MIN_THINK = "low"
-_AGENT_PRIMARY_TIMEOUT = _agent_num("AGENT_PRIMARY_TIMEOUT_SEC", 8, 6, 40)      # سقف هر تلاش برای مدل‌های کامل (v6: 16→8)
+_AGENT_PRIMARY_TIMEOUT = _agent_num("AGENT_PRIMARY_TIMEOUT_SEC", 20 if _GEMINI_OFF else 8, 6, 40)      # سقف هر تلاش برای مدل‌های کامل (v6: 16→8)
 _AGENT_LITE_TIMEOUT = _agent_num("AGENT_LITE_TIMEOUT_SEC", 6, 4, 30)            # سقف تلاش برای lite (آخرین فالبک) (v6: 10→6)
 _AGENT_LITE_RESERVE = _agent_num("AGENT_LITE_RESERVE_SEC", 6, 0, 20)            # از مهلت، این‌قدر برای lite کنار می‌ماند
 _AGENT_LLM_MIN_TIMEOUT = _agent_num("AGENT_LLM_MIN_TIMEOUT_SEC", 12, 8, 45)     # کفِ مهلتِ کل فقط برای quality=True (v6: 24→12؛ کارهای سبک دیگر quality نیستند)
