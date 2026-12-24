@@ -9606,6 +9606,8 @@ def _ai_http_post(provider, key, model, messages, max_tokens, temperature, timeo
     اینجا بعد از connect+read (+2 ثانیه) صبر را رها می‌کنیم و Timeout می‌دهیم تا مدل بعدی امتحان شود."""
     if provider == "gemini" and _GEMINI_OFF:
         hedge = None
+    # کارهای سبک (مهلتِ کمتر از 7 ثانیه) تا 20 ثانیه کش داده نشوند
+    if provider == "gemini" and _GEMINI_OFF and float(timeout[1] if isinstance(timeout, (tuple, list)) else timeout) >= 7:
         if isinstance(timeout, (tuple, list)):
             timeout = (timeout[0], max(float(timeout[1]), _QUOTUM_TIMEOUT))
         else:
@@ -9866,12 +9868,15 @@ def _quotum_messages(messages: list, with_images: bool):
     return out, has_img
 
 
+_QUOTUM_DROP_THINKING = {"on": False}
+
+
 def _quotum_chat(key, messages, max_tokens, temperature, timeout, vision: bool = False):
     msgs, has_img = _quotum_messages(messages, _QUOTUM_VISION["on"])
     if (vision or has_img) and not _QUOTUM_VISION["on"]:
         return _NormResp(415, "quotum: vision disabled")
     payload = {"model": _QUOTUM_MODEL, "messages": msgs, "max_tokens": max_tokens, "temperature": temperature}
-    if (_env_get("QUOTUM_THINKING") or "0").strip() != "1":
+    if (_env_get("QUOTUM_THINKING") or "0").strip() != "1" and not _QUOTUM_DROP_THINKING["on"]:
         payload["thinking"] = {"type": "disabled"}
 
     def _post():
@@ -9884,15 +9889,18 @@ def _quotum_chat(key, messages, max_tokens, temperature, timeout, vision: bool =
         except Exception as e:
             logger.warning(f"[QUOTUM] {type(e).__name__} after {time.time() - t0:.1f}s prompt_chars={size} max_tokens={max_tokens}")
             raise
-        body = "" if resp.status_code == 200 else " :: " + _err_brief(resp.text, 200)
+        body = "" if resp.status_code == 200 else " :: " + (resp.text or "")[:600].replace("\n", " ")
         logger.info(f"[QUOTUM] status={resp.status_code} took={time.time() - t0:.1f}s prompt_chars={size} "
                     f"thinking_in_reply={'reasoning_content' in (resp.text or '')}{body}")
         return resp
 
     r = _post()
-    if r.status_code == 400 and "thinking" in payload and "thinking" in (r.text or "").lower():
+    _low = (r.text or "").lower()
+    if r.status_code == 400 and "thinking" in payload and ("thinking" in _low or "unsupported" in _low):
         payload.pop("thinking")
         r = _post()
+        if r.status_code == 200:
+            _QUOTUM_DROP_THINKING["on"] = True
     if has_img and r.status_code in (400, 415, 422) and any(
             w in (r.text or "").lower() for w in ("image", "vision", "multimodal")):
         _QUOTUM_VISION["on"] = False          # مدل عکس قبول نمی‌کند؛ تا ری‌استارت دیگر نفرست
@@ -9934,7 +9942,7 @@ def _quotum_voice(key, body: dict, timeout):
             g = _ai_session.post("https://api.groq.com/openai/v1/audio/transcriptions",
                                  headers={"Authorization": f"Bearer {random.choice(GROQ_API_KEYS)}"},
                                  files={"file": (f"audio.{ext}", raw, mime)},
-                                 data={"model": _QUOTUM_STT_MODEL, "response_format": "json"},
+                                 data={"model": _QUOTUM_STT_MODEL, "response_format": "json", "prompt": "نخود،"},
                                  timeout=(10, wait))
             if g.status_code != 200:
                 return _NormResp(501, f"groq stt {g.status_code}: {_err_brief(g.text)}")
@@ -49394,7 +49402,7 @@ def _vtrig_timeout(dur: int) -> float:
 _VTRIG_EXECUTOR = ThreadPoolExecutor(
     max_workers=max(1, int(_vx_env_num("VOICE_TRIGGER_WORKERS", 12))), thread_name_prefix="voice-trig",
 )
-_VTRIG_NAMES = frozenset(("نخود", "nokhod", "nokhood", "nakhod", "nakhood"))
+_VTRIG_NAMES = frozenset(("نخود", "ناخود", "نوخود", "nokhod", "nokhood", "nakhod", "nakhood"))
 
 _VTRIG_FIRST_SYSTEM = """You listen to the very beginning of a short voice clip from a Persian Telegram group and report ONLY its first spoken word.
 - Output exactly one word, as heard, in the script it was spoken in (Persian words in Persian script, English words in Latin letters). No punctuation, no explanation, no quotes.
@@ -53807,6 +53815,8 @@ def _webpic_name_tokens(asker: str) -> set:
 def _webpic_query(question: str, web_q: str = "", reply_ctx: str = "", hist=None, asker: str = "") -> str:
     """عبارت کوتاه انگلیسی برای سرچ پینترست؛ '' = برای این سؤال عکس نمی‌خواهیم (یا نتوانستیم موضوع را بفهمیم)."""
     question = re.sub(r"\s+", " ", question or "").strip()
+    # اسمِ ربات موضوعِ عکس نیست (قبلاً «ناخود» می‌شد سرچِ پینترستِ Nakhod)
+    question = re.sub(r"^(?:نخود|ناخود|نوخود|nokhod|nakhod)(?!\w)[\s،,:!؟?]*", "", question, flags=re.I)
     if len(question) < 3:
         return ""
     web_q = re.sub(r"\s+", " ", web_q or "").strip()[:120]
@@ -63657,7 +63667,10 @@ def _ai_light_json(system_prompt: str, user_block: str, timeout: float, max_toke
             logger.warning(f"[AGENT-LLM] هیچ مدلی جواب نداد ← {_AI_LIGHT_TL.why}")
         return None
 
-    for provider in _ai_light_providers():
+    _providers = _ai_light_providers()
+    if _GEMINI_OFF and not quality:      # فهمیدن/نیت/veto: گروک سریع‌تر است؛ DeepSeek برای تصمیمِ عامل می‌ماند
+        _providers = sorted(_providers, key=lambda p_: 0 if p_ == "groq" else 1)
+    for provider in _providers:
         keys = _ai_keys_of(provider)
         if not keys:
             continue
@@ -63697,6 +63710,7 @@ def _ai_light_json(system_prompt: str, user_block: str, timeout: float, max_toke
             _think_p = think
             if _agent_gem and _AGENT_THINK_RANK.get(str(think), 1) < _AGENT_THINK_RANK[_AGENT_MIN_THINK]:
                 _think_p = _AGENT_MIN_THINK            # کفِ تفکر: minimal/off → low
+            _think_g = "minimal" if (quality and _GEMINI_OFF and provider == "groq") else think
             # همهٔ مدل‌های این سرویس در کول‌داون‌اند (مثلاً 3.6/3.8 بعد از تایم‌اوتِ vtrig-race و lite هم 503) ⇒ ربات قفل نکند:
             # سریع‌ترین (lite) یا زودتر-آزادشونده را بدونِ توجه به کول‌داون یک بار امتحان کن (مدلِ ناموجود/404 هرگز)
             _force_m = None
@@ -63739,10 +63753,13 @@ def _ai_light_json(system_prompt: str, user_block: str, timeout: float, max_toke
                     _per = min(remaining, max(_per, _ZAI_READ_SEC))        # Z.AI: 12 تا 15 ثانیه (نه 5.5)
                 elif not (_agent_gem and "lite" not in model.lower()):
                     # مدلِ کاملِ عامل مهلتِ خودش (AGENT_PRIMARY_TIMEOUT_SEC) را دارد؛ سقفِ 5.5 ثانیه آن را بی‌اثر می‌کرد
-                    _per = min(_per, 5.0 if (provider == "groq" and "gpt-oss-120b" in str(model)) else 5.5)
+                    if quality and _GEMINI_OFF and provider == "groq":
+                        _per = min(remaining, 10.0)     # پرامپتِ بزرگِ عامل در 5 ثانیه جواب نمی‌داد
+                    else:
+                        _per = min(_per, 5.0 if (provider == "groq" and "gpt-oss-120b" in str(model)) else 5.5)
                 try:
                     r = _ai_http_post(provider, key, model, messages, max(max_tokens, 400), 0.0, _per,
-                                      think=(_think_p if provider == "gemini" else think),
+                                      think=(_think_p if provider == "gemini" else _think_g),
                                       hedge=(_text_hedge_pick(provider, models[:_lim], model, key) if _agent_gem else None))
                     model = getattr(r, "via_model", None) or model
                 except requests.exceptions.Timeout:
@@ -63785,7 +63802,9 @@ def _ai_light_json(system_prompt: str, user_block: str, timeout: float, max_toke
                 if r.status_code in (400, 401, 403) and _body_says_bad_key(r.text):
                     _AI_DEAD_KEYS[key] = time.time() + _AI_DEADKEY_SEC
                     break
-                if r.status_code in (400, 404):
+                if r.status_code == 400 and _GEMINI_OFF and provider == "gemini":
+                    _ai_cd_set((provider, model), 30, "HTTP 400 Quotum")
+                elif r.status_code in (400, 404):
                     _ai_cd_set((provider, model), _AI_MODELGONE_SEC, f"HTTP {r.status_code}")
                 elif r.status_code == 429:
                     # فقط خودِ کلید کول‌داون می‌شود (نه کل مدل)، تا کلیدهای سالمِ دیگرِ همین سرویس امتحان شوند
@@ -64462,7 +64481,7 @@ def _agent_num(name: str, default: float, lo: float, hi: float) -> float:
 
 _AGENT_MAX_STEPS = int(_agent_num("AGENT_MAX_STEPS", 12, 2, 14))
 _AGENT_TOTAL_SEC = _agent_num("AGENT_TOTAL_SEC", 120, 15, 150)
-_AGENT_STEP_TIMEOUT = _agent_num("AGENT_STEP_TIMEOUT_SEC", 32 if _GEMINI_OFF else 14, 4, 45)     # v6: 28→14 (سقفِ تصمیمِ هر قدم)
+_AGENT_STEP_TIMEOUT = _agent_num("AGENT_STEP_TIMEOUT_SEC", 58 if _GEMINI_OFF else 14, 4, 75)     # v6: 28→14 (سقفِ تصمیمِ هر قدم)
 _AGENT_THINK = (os.environ.get("AGENT_THINK", "") or "low").strip().lower()
 if _AGENT_THINK not in ("off", "minimal", "low", "medium", "high"):
     _AGENT_THINK = "low"
@@ -64474,7 +64493,7 @@ _AGENT_THINK_RANK = {"off": 0, "minimal": 1, "low": 2, "medium": 3, "high": 4}
 _AGENT_MIN_THINK = (os.environ.get("AGENT_MIN_THINK", "") or "low").strip().lower()      # AGENT_MIN_THINK=minimal → کف خاموش
 if _AGENT_MIN_THINK not in _AGENT_THINK_RANK:
     _AGENT_MIN_THINK = "low"
-_AGENT_PRIMARY_TIMEOUT = _agent_num("AGENT_PRIMARY_TIMEOUT_SEC", 20 if _GEMINI_OFF else 8, 6, 40)      # سقف هر تلاش برای مدل‌های کامل (v6: 16→8)
+_AGENT_PRIMARY_TIMEOUT = _agent_num("AGENT_PRIMARY_TIMEOUT_SEC", 45 if _GEMINI_OFF else 8, 6, 60)      # سقف هر تلاش برای مدل‌های کامل (v6: 16→8)
 _AGENT_LITE_TIMEOUT = _agent_num("AGENT_LITE_TIMEOUT_SEC", 6, 4, 30)            # سقف تلاش برای lite (آخرین فالبک) (v6: 10→6)
 _AGENT_LITE_RESERVE = _agent_num("AGENT_LITE_RESERVE_SEC", 6, 0, 20)            # از مهلت، این‌قدر برای lite کنار می‌ماند
 _AGENT_LLM_MIN_TIMEOUT = _agent_num("AGENT_LLM_MIN_TIMEOUT_SEC", 12, 8, 45)     # کفِ مهلتِ کل فقط برای quality=True (v6: 24→12؛ کارهای سبک دیگر quality نیستند)
@@ -81721,7 +81740,7 @@ def _agent_run(msg, reply_msg, question, hist, wait_msg, uid, urls, lr_fut, has_
             d = _ai_light_json(system, _blk, _tmo, max_tokens=1800, think=_think, quality=True)
         if st.trace is not None and st.trace.cancelled:
             return _AgentOutcome(handled=True)
-        if d is None and step == 1 and _AGENT_RETRY_ON and not force_note:
+        if d is None and step == 1 and _AGENT_RETRY_ON and not force_note and "تایم‌اوت" not in (getattr(_AI_LIGHT_TL, "why", "") or ""):
             d = _ai_light_json(system, _blk, 7.0, max_tokens=1800, think="low", quality=True, no_floor=True)     # v6: سقف 7 ثانیه (قبلاً کفِ 24ثانیه) | v5.0.7: یک تلاشِ دوم قبل از کنار گذاشتنِ عامل (تفکر low؛ minimal در انتخابِ ابزار خطا می‌کرد)
             if d is not None:
                 logger.info("[AGENT] قدم 1 با تلاشِ دوم جواب داد")
