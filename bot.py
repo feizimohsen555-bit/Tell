@@ -24803,6 +24803,8 @@ def handle_group_document_scan(msg):
     doc = getattr(msg, "document", None)
     if doc is None:
         return None
+    if not _enf_chat_enabled(msg.chat.id):                 # «ضد فایل خطرناک» در این گروه خاموش است: نه اسکن، نه ریاکشن، نه ریپلای
+        return None
     if _enf_is_allowed(msg.chat.id, doc):                  # قبلاً توسط ادمین به‌عنوان False Positive تأیید شده
         logger.info(f"[ENFORCE] فایل تأییدشدهٔ ادمین؛ اسکن رد شد chat={msg.chat.id}")
         return None
