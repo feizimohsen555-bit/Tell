@@ -3478,13 +3478,13 @@ _lwb_MIN_VERIFY = 0.80
 
 def _lwb_identify_phrase(phrase: str, search_fn: Callable[..., list], artist_hint: str = "",
                     llm_fn: Optional[Callable[[str], Optional[str]]] = None,
-                    budget: float = 14.0) -> Optional[Dict[str, Any]]:
+                    budget: float = 14.0, cache_tag: str = "") -> Optional[Dict[str, Any]]:
     """بیت ← {"title","artist","confidence","domains","score","lyrics","url"} یا None.
     فقط صفحه‌هایی که بیت در «متنشان» تأیید شده رأی می‌دهند. lyrics = متن کاملِ بهترین صفحه (برای «متنشو بده»)."""
     phrase = re.sub(r"\s+", " ", phrase or "").strip()
     if len(_lwb_norm(phrase).split()) < 2:
         return None
-    ck = _lwb_norm(phrase) + "|" + _lwb_norm(artist_hint)
+    ck = _lwb_norm(phrase) + "|" + _lwb_norm(artist_hint) + cache_tag
     c = _lwb_ID_CACHE.get(ck)
     if c is None and artist_hint:                             # همین بیت قبلاً بدون راهنمای خواننده شناسایی شده؟ دوباره جستجو نکن
         c = _lwb_ID_CACHE.get(_lwb_norm(phrase) + "|") or None
@@ -31517,6 +31517,8 @@ def _apple_lyric_search(phrase: str):
                 a = d.get("attributes") or {}
                 if a.get("name") and a.get("artistName"):
                     _nm, _ar = str(a["name"]).strip(), str(a["artistName"]).strip()
+                    if _song_is_rejected([_nm], [_ar]):
+                        continue
                     if _first is None:
                         _first = (_nm, _ar)
                         if _wv or not _fs_title_variant_kind(_nm):
@@ -31539,9 +31541,11 @@ def _song_apple_identify(phrase: str):
         return None
     ck = _song_norm(phrase)
     hit = _APPLE_LYR_CACHE.get(ck)
+    if hit and _song_is_rejected([hit[0]], [hit[1]]):
+        hit = None
     if not hit:
         hit = _apple_lyric_search(phrase)
-        if hit:
+        if hit and not getattr(_SONG_TL, "rejected", None):
             _APPLE_LYR_CACHE[ck] = hit
     if not hit:
         return None
@@ -31549,6 +31553,10 @@ def _song_apple_identify(phrase: str):
     # اپل اسم‌ها را لاتین می‌دهد؛ اگر بیت فارسی بوده، نسخهٔ فارسیِ اسم/خواننده هم کنارش می‌ماند (اجباری به لاتین نمی‌شود)
     fa = bool(_SONG_FA_RE.search(phrase or ""))
     sure = _song_apple_verified(hit[0], hit[1], phrase) if fa else True
+    if not sure and not _song_title_in_phrase(hit[0], phrase):
+        # «دوستت دارم خدا» برای «دوستت دارم ... عشق منی»: فقط شروعِ اسم شبیه است ⇒ حدس هم حساب نمی‌شود
+        logger.info(f"[APPLE-LYR] رد شد (متن تأیید نشد و اسم آهنگ در مصرع نیست): {hit[0]!r}")
+        return None
     return _song_head(hit[0], hit[1], sure=sure, fa_hint=fa)
 
 
@@ -31793,6 +31801,10 @@ def _song_groq_search(user_text: str, phrase: str):
         return None
     prompt = _SONG_PROMPT.format(msg=(user_text or "")[:400].replace("«", "").replace("»", ""),
                                  phrase=phrase.replace("«", "").replace("»", ""))
+    _rej = getattr(_SONG_TL, "rejected", None) or ()
+    if _rej:
+        prompt += "\nThe user already rejected these as WRONG, never return them: " + "; ".join(
+            f"{r['titles'][0]} - {r['artists'][0]}" for r in _rej)
     messages = [{"role": "user", "content": prompt}]
     models = list(GROQ_WEB_MODELS)
     for m in ("openai/gpt-oss-120b", "openai/gpt-oss-20b"):
@@ -32315,6 +32327,186 @@ _LYS_FALLBACK_MIN = 0.9      # حداقل امتیازِ حضور بیت در م
 _SONG_LAST_BY_Q = TTLCache(maxsize=500, ttl=6 * 3600)     # norm("خواننده اسم") -> {title, artist, phrase, answer}
 _SONG_LAST_BY_USER = TTLCache(maxsize=2000, ttl=3600)     # user_id -> همان
 _SONG_TL = threading.local()                               # _song_lookup بیتِ استخراج‌شده را برای فراخواننده می‌گذارد
+
+# ---- «نه، این نیست»: آهنگِ ردشده دیگر به همان کاربر پیشنهاد/فرستاده نمی‌شود ----
+_SONG_SHOWN = _LockedTTLCache(maxsize=2000, ttl=6 * 3600)      # uid -> {phrase, titles, artists}
+_SONG_REJECTED = _LockedTTLCache(maxsize=2000, ttl=6 * 3600)   # uid -> ({titles, artists}, ...)
+
+_SONG_REJ_RE = re.compile(
+    r"(?<![\u0600-\u06FF])(?:"
+    r"(?:این|اون|همین)(?: (?:آهنگ|اهنگ|موزیک|ترانه)(?:ه)?)? (?:نیست|نبود)(?:ش)?"
+    r"|اشتباه(?:ه| است| بود| شد| شده)?(?: (?:فرستادی|گفتی|پیدا کردی|آوردی|دادی))?(?! (?:نیست|نبود))"
+    r"|غلط(?:ه| است| بود)?(?! (?:نیست|نبود))"
+    r"|(?:درست|دوباره|بازم|باز|یه بار دیگه)(?: حسابی)? (?:بگرد|پیداش کن|پیدا کن|سرچ کن)"
+    r"|(?:اینو|اینی رو) نمی ?(?:گم|گفتم)|منظورم این (?:نبود|نیست)"
+    r")(?![\u0600-\u06FF])|\bwrong (?:song|one)\b|\bnot (?:this|that) (?:one|song)\b")
+_SONG_REJ_BARE_RE = re.compile(r"^\s*نه(?![\u0600-\u06FF])(?:[\s،,.!]*$|.{0,40}?(?:بگرد|پیدا|نیست|اشتباه))")
+_SONG_REJ_STOP_RE = re.compile(r"نمی ?خوام|نمی ?خواد|نگرد|ولش|بیخیال|بی خیال|ممنون|مرسی")
+_SONG_REJ_OK_RE = re.compile(r"(?<![\u0600-\u06FF])(?:همون(?:ه| بود)|همین(?:ه| بود)|درسته)(?![\u0600-\u06FF])")
+_SONG_REJ_FILLER = frozenset((
+    "نه", "بگرد", "درست", "دوباره", "باز", "بازم", "دیگه", "یکی", "یه", "بار", "خب", "لطفا", "لطفاً", "این", "اون",
+    "همین", "آهنگ", "اهنگ", "آهنگه", "اهنگه", "موزیک", "ترانه", "نیست", "نبود", "پیدا", "پیداش", "کن", "نخود",
+    "رو", "که", "حسابی", "بابا", "داداش", "جان", "من", "است", "بود", "بفرست", "فرستادی", "و"))
+_SONG_CARD_MARK_RE = re.compile(r"🎧|🎵|\[موزیک\]|مطمئن نیستم|فایلی نفرستادم")
+
+
+def _song_card_names(text: str):
+    """کارت/جوابِ آهنگِ خودِ ربات ← (اسم‌ها, خواننده‌ها) به هر دو خط (لاتین و فارسیِ داخل پرانتز)."""
+    t = text or ""
+    titles = [x.strip() for x in re.findall(r"«([^«»\n]{1,100})»", t)]
+    artists = []
+    a = _lys_parse_answer(t)[1]
+    if a:
+        artists.append(a)
+    for ft, fa in re.findall(r"\(([^()\n]{1,80}?)\s+[—–]\s+([^()\n]{1,60}?)\)", t):
+        titles.append(ft.strip())
+        artists.append(fa.strip())
+    titles += [x.strip() for x in re.findall(r"اثر\s*:\s*([^\n]{1,100})", t)]        # قالبِ «🎵 اثر: …»
+    artists += [x.strip() for x in re.findall(r"خواننده\s*:\s*([^\n]{1,60})", t)]
+    return list(dict.fromkeys(titles)), list(dict.fromkeys(artists))
+
+
+def _song_segs(values) -> list:
+    out = []
+    for v in values or ():
+        for x in re.split(r"[()\[\]]", v or ""):
+            k = _song_norm(x).replace(" ", "")
+            if len(k) >= 3:
+                out.append(k)
+    return out
+
+
+def _song_same(t1, a1, t2, a2) -> bool:
+    """همان آهنگ؟ «Dooset/Doostet» یکی است؛ خواننده فقط وقتی هر دو طرف به یک خط باشند مقایسه می‌شود."""
+    def _r(x, y):
+        return difflib.SequenceMatcher(None, x, y).ratio()
+    if not any(_r(x, y) >= 0.88 for x in _song_segs(t1) for y in _song_segs(t2)):
+        return False
+    pairs = [(x, y) for x in _song_segs(a1) for y in _song_segs(a2)
+             if bool(_SONG_FA_RE.search(x)) == bool(_SONG_FA_RE.search(y))]
+    return not pairs or any(_r(x, y) >= 0.75 for x, y in pairs)
+
+
+def _song_is_rejected(titles, artists, rejected=None) -> bool:
+    rej = rejected if rejected is not None else (getattr(_SONG_TL, "rejected", None) or ())
+    return any(_song_same(titles, artists, r["titles"], r["artists"]) for r in rej)
+
+
+def _song_ans_rejected(ans: str) -> bool:
+    return bool(ans) and _song_is_rejected(*_song_card_names(ans))
+
+
+def _song_drop_rejected(ans, where: str = ""):
+    if ans and _song_ans_rejected(ans):
+        logger.info(f"[SONG-REJECT] {where}: آهنگی که کاربر رد کرده بود کنار گذاشته شد")
+        return None
+    return ans
+
+
+def _song_title_in_phrase(title: str, phrase: str) -> bool:
+    """برای نتیجهٔ تأییدنشده: همهٔ کلمه‌های اسمِ آهنگ (یکی از بخش‌هایش) باید در خودِ مصرع باشند."""
+    pw = set(_song_norm(phrase).split())
+    return any(ws and all(w in pw for w in ws)
+               for ws in (_song_norm(x).split() for x in re.split(r"[()\[\]]", title or "")))
+
+
+def _song_shown_set(uid, card: str, phrase: str = ""):
+    titles, artists = _song_card_names(card)
+    if not (uid and titles):
+        return
+    prev = _SONG_SHOWN.get(uid) or {}
+    if not phrase and prev and _song_same(titles, artists, prev["titles"], prev["artists"]):
+        phrase = prev.get("phrase") or ""
+    _SONG_SHOWN[uid] = {"phrase": phrase or "", "titles": titles, "artists": artists}
+
+
+def _song_reject_kind(question: str):
+    """None = رد نیست | "pure" = فقط «این نیست / دوباره بگرد» | "more" = رد + سرنخِ تازه (خواننده/مصرع)."""
+    q = _ai_norm_fa(question or "")
+    q = re.sub(r"(?<![\u0600-\u06FF])نخود(?![\u0600-\u06FF])", " ", q).strip()
+    if not q or len(q) > 120 or "http" in q or _SONG_REJ_STOP_RE.search(q):
+        return None
+    if not (_SONG_REJ_RE.search(q) or _SONG_REJ_BARE_RE.search(q)):
+        return None
+    rest = _SONG_REJ_RE.sub(" ", q)
+    return "more" if any(w not in _SONG_REJ_FILLER for w in re.findall(r"\w+", rest)) else "pure"
+
+
+def _song_register_rejection(st):
+    """اگر پیام دربارهٔ کارتِ آهنگِ ربات است، آن آهنگ را رد‌شده ثبت می‌کند ← {phrase, titles}؛ وگرنه None."""
+    rm, card = st.reply_msg, ""
+    if rm is not None:
+        fu = getattr(rm, "from_user", None)
+        if fu is not None and not getattr(fu, "is_bot", True):
+            return None
+        card = getattr(rm, "text", None) or getattr(rm, "caption", None) or ""
+    else:
+        for h in reversed(st.hist or []):
+            if h.get("role") == "assistant":
+                card = h.get("content") or ""
+                break
+    titles, artists = _song_card_names(card)
+    if not (titles and artists):
+        return None
+    shown = _SONG_SHOWN.get(st.uid) or {}
+    same = bool(shown) and _song_same(titles, artists, shown["titles"], shown["artists"])
+    if not same and not _SONG_CARD_MARK_RE.search(card):
+        return None
+    if same:
+        titles = list(dict.fromkeys(titles + shown["titles"]))
+        artists = list(dict.fromkeys(artists + shown["artists"]))
+    old = [r for r in (_SONG_REJECTED.get(st.uid) or ()) if not _song_same(titles, artists, r["titles"], r["artists"])]
+    _SONG_REJECTED[st.uid] = tuple(old + [{"titles": titles, "artists": artists}])[-10:]
+    _SONG_LAST_BY_USER.pop(st.uid, None)
+    logger.info(f"[SONG-REJECT] uid={st.uid} رد شد: {titles[0]!r} / {artists[0]!r}")
+    return {"phrase": (shown.get("phrase") or "") if same else "", "titles": titles}
+
+
+def _song_reject_gate(st) -> bool:
+    """«نه درست بگرد» روی کارت آهنگ ← بدون تصمیمِ مدل: ردش کن و با همان مصرع دوباره بگرد. True = جواب داده شد."""
+    if not (_SONGSEND_ON and _SONG_LOOKUP_ON):
+        return False
+    kind = _song_reject_kind(st.question)
+    if not kind:
+        return False
+    info = _song_register_rejection(st)
+    if info is None:
+        return False
+    if kind == "more":                      # سرنخِ تازه داده ← خودِ عامل ادامه بدهد (گاردِ send_song جلوی تکرار را می‌گیرد)
+        st.sysnotes.append((1, f"The person REJECTED the song «{info['titles'][0]}»: it is WRONG. Never send or name it again. "
+                               f"Use the new detail they gave; do not put the rejected title in `title`."))
+        return False
+    if not info["phrase"]:
+        _agent_t_finish(st, {"text": "باشه، اون رو کنار گذاشتم. یه مصرع دیگه‌ش یا اسم خواننده‌اش رو بگو تا دوباره بگردم."})
+        return True
+    st.__dict__.setdefault("understanding", None)
+    args = {"lyric": info["phrase"]}
+    if st.trace is not None:
+        st.trace.begin_tool("send_song", args, "")
+    out = str(_agent_t_send_song(st, args))
+    if st.trace is not None:
+        st.trace.end_tool("send_song", ok=not out.startswith("ERROR"))
+    return bool(st.handled)
+
+
+def _song_backup_identify(phrase: str):
+    """موتورهای معمولی روی سرور بلاک/خالی‌اند ← آدرسِ صفحه‌ها از جستجوی گوگلِ جمینی (همان کلیدِ موجود) یا بینگِ خواننده
+    (بدون کلید). متنِ خلاصهٔ موتور مدرک حساب نمی‌شود؛ بیت باید داخلِ خودِ صفحه پیدا شود."""
+    if not (_SONG_WEB_ON and _HAS_LYRSVC):
+        return None
+    try:
+        rows = _search_gemini(f"متن آهنگ «{phrase}»", 8) or _search_bing_reader(f"{phrase} متن آهنگ", 10)
+        clean = [{"href": r.get("href") or "", "title": "", "body": ""} for r in rows or ()]
+        if not clean:
+            return None
+        r = _lwb_identify_phrase(phrase, lambda _q, _n=8: clean, llm_fn=lambda _p: _song_gemini_ask(_p, False, 300),
+                                 budget=14.0, cache_tag="|backup")
+        if not (r and r.get("title")):
+            return None
+        return _song_head(r["title"], r.get("artist") or "", sure=(r.get("confidence") == "high"), fa_hint=True)
+    except Exception as e:
+        logger.warning(f"[SONG-BACKUP] خطا :: {_err_cause(e)}")
+        return None
 
 _LYS_JUNK = " \t«»\"'“”()[]*_،,.:؛;؟?!"
 _LYS_JUNK_NB = " \t«»\"'“”*_،,.:؛;؟?!"          # همان فهرست بدونِ براکت‌ها
@@ -34105,8 +34297,12 @@ def _song_identify_phrase(user_text: str, phrase: str):
     identify_song عامل از همین استفاده می‌کنند؛ فقط جوابِ تأییدشده (اپل‌موزیک ← متن آهنگ ← وب+جمینی ← گروک) برمی‌گرداند."""
     ck = _song_norm(phrase)
     _hit = _SONG_CACHE.get(ck, _CACHE_MISS)
-    if _hit is not _CACHE_MISS:
+    if _hit is not _CACHE_MISS and not _song_ans_rejected(_hit):
         return _hit
+
+    def _keep(a):                       # حدسِ نامطمئن کش نمی‌شود، وگرنه ۶ ساعت همان جوابِ غلط برمی‌گشت
+        if "مطمئن نیستم" not in a and "فکر کنم" not in a:
+            _SONG_CACHE[ck] = a
 
     _status_web_search()
     try:
@@ -34118,7 +34314,7 @@ def _song_identify_phrase(user_text: str, phrase: str):
     if _apple_ans and "مطمئن نیستم" in _apple_ans:
         weak = _apple_ans
     elif _apple_ans:
-        _SONG_CACHE[ck] = _apple_ans
+        _keep(_apple_ans)
         return _apple_ans
     try:
         _lys_ans = _song_lyrics_identify(phrase)            # روش صفرم: جستجوی تمام‌متن (Genius) — فقط با تأیید بیت در متن
@@ -34131,28 +34327,33 @@ def _song_identify_phrase(user_text: str, phrase: str):
         except Exception as _le:
             logger.warning(f"[LYS] identify failed: {_err_cause(_le)}")
             _lys_ans = None
+    _lys_ans = _song_drop_rejected(_lys_ans, "lyrics")
     if _lys_ans:
-        _SONG_CACHE[ck] = _lys_ans
+        _keep(_lys_ans)
         return _lys_ans
     ans, partial = _song_ddg_gemini(phrase)                 # روش اول: جستجوی پایتون + تحلیل جمینی
-    ans = ans or _song_gemini_search(phrase)
+    ans = _song_drop_rejected(ans, "web") or _song_drop_rejected(_song_gemini_search(phrase), "gemini")
+    ans = ans or _song_drop_rejected(_song_backup_identify(phrase), "backup")
     if ans:
-        _SONG_CACHE[ck] = ans
+        _keep(ans)
         return ans
 
     g = _song_groq_search(user_text, phrase)                # پشتیبان آخر (جستجوی وب گروک)
+    if g and _song_ans_rejected(g):
+        g = _SONG_NOT_FOUND
     if g is None and not partial and not weak:
         return _SONG_BUSY       # هر دو سرویس در دسترس نبودند؛ به مسیر عادی نرو (آنجا از حافظه حدس می‌زند)
     if g is None or g == _SONG_NOT_FOUND:
         g = partial or weak or _SONG_NOT_FOUND              # حداقل چیزی که قطعی بود (خواننده) را بگو
     if g != _SONG_NOT_FOUND:                                # «پیدا نشد» کش نمی‌شود (قبلاً 6 ساعت: ریت‌لیمیت لحظه‌ای = جواب منفیِ 6 ساعته)
-        _SONG_CACHE[ck] = g
+        _keep(g)
     return g
 
 
 def _song_lookup(user_text: str, reply_ctx: str = "", user_id=None):
     """_song_lookup_impl + حفظ آخرین آهنگ شناسایی‌شده (اسم/خواننده/بیت) برای «متنشو بده»ی بعدی."""
     _SONG_TL.phrase = ""
+    _SONG_TL.rejected = tuple(_SONG_REJECTED.get(user_id) or ()) if user_id else ()
     ans = None
     try:
         _hint = _SONG_MEDIA_HINT.pop(user_id, None) if user_id else None
@@ -34161,9 +34362,13 @@ def _song_lookup(user_text: str, reply_ctx: str = "", user_id=None):
     except Exception as _he:
         logger.warning(f"[SONG-AUDIO] media failed: {_err_cause(_he)}")
     if ans is None:
-        ans = _song_lookup_impl(user_text, reply_ctx)
+        try:
+            ans = _song_lookup_impl(user_text, reply_ctx)
+        finally:
+            _SONG_TL.rejected = ()
     if ans:
         _song_remember(ans, getattr(_SONG_TL, "phrase", "") or "", user_id)
+        _song_shown_set(user_id, ans, getattr(_SONG_TL, "phrase", "") or "")
     return ans
 
 
@@ -43421,6 +43626,8 @@ def _auto_decide(raw, uid, now):
             return "rude", "فحشِ کوتاه"
     if len(t) > 220 or _AUTO_SERIOUS_RE.search(t) or _fact_q(t):
         return "normal", "جدی/کاری/بلند"
+    if _SONG_TRIGGER_RE.search(t):
+        return "normal", "درخواستِ آهنگ (بیتِ عاشقانه، لاس نیست)"
     if _AUTO_LAS_STRONG.search(t) and not _AUTO_LAS_NEG.search(t):
         return "las", "عاشقانهٔ صریح"
     if _AUTO_PLAY_STRONG.search(t):
@@ -67624,15 +67831,20 @@ def _agent_t_identify_song(st: "_AgentState", args: dict) -> str:
     if len(phrase.split()) < 2:
         return "ERROR: pass the exact lyric line (at least 2 words) in `lyric`, copied from the user's text or from a transcript."
     _wait_set(st.msg.chat.id, st.wait_msg, _wt("wait_web"))
+    prev = getattr(_SONG_TL, "rejected", None)
+    _SONG_TL.rejected = tuple(_SONG_REJECTED.get(st.uid) or ())
     try:
         ans = _song_identify_phrase(st.question or phrase, phrase)
     except Exception as e:
         logger.warning(f"[AGENT] identify_song failed: {_err_cause(e)}")
         return "ERROR: the song lookup crashed (" + type(e).__name__ + "). Say honestly that you could not identify it; do not guess a singer."
+    finally:
+        _SONG_TL.rejected = prev
     if not ans:
         return "ERROR: the song lookup returned nothing. Say honestly that you could not identify it; do not guess a singer."
     try:
         _song_remember(ans, phrase, st.uid)          # «متنشو بده» / «لینک اسپاتیفایشو بده»ِ بعدی بداند کدام آهنگ بود
+        _song_shown_set(st.uid, ans, phrase)
     except Exception:
         pass
     try:
@@ -70384,6 +70596,31 @@ def _song_latest(artist: str, artist_fa: str = ""):
 
 @_long_job_tool("send_song")
 def _agent_t_send_song(st: "_AgentState", args: dict) -> str:
+    """لایهٔ محافظ: آهنگِ ردشده حتی اگر مدل اسمش را از تاریخچه بردارد دوباره فرستاده نمی‌شود."""
+    q = _ai_norm_fa(st.question or "")
+    rej = tuple(_SONG_REJECTED.get(st.uid) or ())
+    if rej and not _song_reject_kind(q):
+        # کاربر خودش اسمش را آورده یا گفته «همون بود» ⇒ از فهرستِ ردشده بیرون می‌آید
+        qk = _song_norm(q).replace(" ", "")
+        rej = () if _SONG_REJ_OK_RE.search(q) else tuple(r for r in rej if not any(k in qk for k in _song_segs(r["titles"])))
+        _SONG_REJECTED[st.uid] = rej
+    if rej and _song_is_rejected([str(args.get(k) or "") for k in ("title", "title_fa")],
+                                 [str(args.get(k) or "") for k in ("artist", "artist_fa")], rej):
+        args = {k: v for k, v in args.items() if k not in ("title", "artist", "title_fa", "artist_fa", "_exact")}
+        if not (args.get("lyric") or args.get("line")):
+            args["lyric"] = (_SONG_SHOWN.get(st.uid) or {}).get("phrase") or ""
+        if not args.get("lyric") and not args.get("line"):
+            _agent_t_finish(st, {"text": "اون رو کنار گذاشتم. یه مصرع دیگه‌ش یا اسم خواننده‌اش رو بگو تا دوباره بگردم."})
+            return "done"
+    prev = getattr(_SONG_TL, "rejected", None)
+    _SONG_TL.rejected = rej
+    try:
+        return _agent_t_send_song_impl(st, args)
+    finally:
+        _SONG_TL.rejected = prev
+
+
+def _agent_t_send_song_impl(st: "_AgentState", args: dict) -> str:
     """«آهنگی که میگه X رو بفرست/دانلود کن» ← شناسایی با بیت (اپل‌موزیک اول) ← فرستادن آهنگ (پیش‌نمایش رسمی) + دکمهٔ لینک‌ها.
     pick=true: کاربر اسمی نگفته («یه آهنگ دلی بفرست») ← خودِ ربات متناسب با حال‌وهوا یکی انتخاب و راستی‌آزمایی می‌کند و می‌فرستد."""
     if not (_SONGSEND_ON and _SONG_LOOKUP_ON):
@@ -70449,7 +70686,11 @@ def _agent_t_send_song(st: "_AgentState", args: dict) -> str:
                 exact = True
             logger.info(f"[SONG-SEND] شناسایی {phrase[:30]!r} ← {artist!r} / {title!r} unsure={unsure}")
         if not title:
-            _agent_t_finish(st, {"text": ident if (ident and "«" not in ident) else _SONG_NOT_FOUND})
+            _none = ident if (ident and "«" not in ident) else _SONG_NOT_FOUND
+            if getattr(_SONG_TL, "rejected", None):
+                _none = ("اون آهنگ رو کنار گذاشتم، ولی با این مصرع آهنگِ مطمئنِ دیگه‌ای پیدا نکردم. اسم خواننده یا یه مصرع "
+                         "دیگه بگو؛ یا اگه ویدیو/فایلی ازش داری بفرست تا از روی صداش پیدا کنم.")
+            _agent_t_finish(st, {"text": _none})
             return "done"
         # title_fa/artist_fa از خودِ AGENT (متنِ کاربر را دیده) مرجعِ قطعی است؛ _song_bilingual آن را با LLM بازنویسی نمی‌کند
         head = _song_head(title, artist, sure=not unsure, fa_hint=_fa_req,
@@ -70468,6 +70709,7 @@ def _agent_t_send_song(st: "_AgentState", args: dict) -> str:
                 pass
         try:
             _song_remember(head, phrase, st.uid)
+            _song_shown_set(st.uid, head, phrase)
             _mlink_remember(st.uid, title, [artist])
         except Exception:
             pass
@@ -70600,6 +70842,7 @@ def _agent_t_send_song(st: "_AgentState", args: dict) -> str:
                     head = _fin["head"]
                     try:
                         _song_remember(head, phrase, st.uid)
+                        _song_shown_set(st.uid, head, phrase)
                         _mlink_remember(st.uid, _fin["title"], [_fin["artist"]])
                     except Exception:
                         pass
@@ -81480,6 +81723,11 @@ def _agent_run(msg, reply_msg, question, hist, wait_msg, uid, urls, lr_fut, has_
         _board_start(st)
     except Exception as e:
         logger.warning(f"[BOARD] start failed: {_err_cause(e)}")
+    try:
+        if not force_note and not has_img and _song_reject_gate(st):
+            return _AgentOutcome(handled=True)
+    except Exception as e:
+        logger.warning(f"[SONG-REJECT] gate failed: {_err_cause(e)}", exc_info=True)
     # ── سیاستِ گیف: پیش‌فرض جوابِ متنی است. اگر تصمیم «no» باشد، ابزارِ send_gif اصلاً به پرامپت نمی‌آید
     #    ⇒ مدل حتی گزینهٔ گیف را نمی‌بیند و نمی‌تواند بی‌جا گیف بفرستد.
     try:
