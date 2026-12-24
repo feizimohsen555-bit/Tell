@@ -8925,32 +8925,6 @@ def _env_get(name: str) -> str:
     return os.environ.get(name, "") or ""
 
 
-# ============================================================
-# Gemini خاموش است؛ «جایگاه» داخلیِ gemini به Quotum (سازگار با OpenAI) وصل می‌شود.
-# کلیدهای GEMINI_* در .env دست‌نخورده می‌مانند ولی خوانده نمی‌شوند. برگشت: GEMINI_ENABLED=1
-# ============================================================
-_GEMINI_OFF = (_env_get("GEMINI_ENABLED") or "0").strip().lower() not in ("1", "true", "on", "yes")
-_QUOTUM_BASE = (_env_get("QUOTUM_BASE_URL") or "https://api.quotum.org/v1").strip().rstrip("/")
-if not _QUOTUM_BASE.startswith("http"):
-    _QUOTUM_BASE = "https://" + _QUOTUM_BASE
-_QUOTUM_MODEL = (_env_get("QUOTUM_MODEL") or "officina-deepseek-v4-1-flash-1214-uncensored").strip()
-try:
-    _QUOTUM_TIMEOUT = max(8.0, min(20.0, float(_env_get("QUOTUM_TIMEOUT_SEC") or 20)))
-except ValueError:
-    _QUOTUM_TIMEOUT = 20.0
-_QUOTUM_VISION = {"on": (_env_get("QUOTUM_VISION") or "1").strip() != "0"}
-_QUOTUM_STT_MODEL = (_env_get("QUOTUM_STT_MODEL") or "whisper-large-v3").strip()
-
-if _GEMINI_OFF:
-    AI_PROVIDERS["gemini"].update(
-        label="Quotum (DeepSeek)", short="Quotum", env="QUOTUM_API_KEYS",
-        prefix="qf_", prefixes=("qf_",), example="qf_xxx,qf_yyy",
-        url=_QUOTUM_BASE + "/chat/completions", ping_url=_QUOTUM_BASE + "/models",
-        console="https://quotum.org",
-    )
-    _AI_KEY_ENV_NAMES["gemini"] = ["QUOTUM_API_KEYS", "QUOTUM_API_KEY"]
-
-
 def _ai_prefixes(provider: str) -> tuple:
     p = API_SERVICES[provider]
     return tuple(p.get("prefixes") or (p["prefix"],))
@@ -9060,8 +9034,6 @@ def _parse_gemini_models_env() -> list:
     نکته: اگر GEMINI_MODEL_FALLBACKS در .env باشد، لیست پیش‌فرض پایین «کاملاً» نادیده گرفته می‌شود و ترتیبِ .env حاکم است؛
     اگر GEMINI_MODEL روی یک مدل lite باشد هم همان در صدر چتِ عادی می‌نشیند. عامل (Agent) به این ترتیب وابسته نیست:
     _agent_gemini_models() همیشه مدل‌های غیر-lite را قطعاً قبل از lite می‌گذارد؛ ولی اینجا برای دیدنِ ریشه یک هشدار می‌دهیم."""
-    if _GEMINI_OFF:
-        return [_QUOTUM_MODEL]
     _own = [m.strip().strip('"').strip("'").lower() for m in _split_env_list(_env_get("GEMINI_MODELS") or "")]
     _own = [m for m in dict.fromkeys(_own) if m.startswith("gemini")]
     models = _own or _parse_model_list(          # GEMINI_MODELS (لیستِ کامل به ترتیب) بر دو متغیرِ پایین مقدم است
@@ -9483,7 +9455,7 @@ _AI_PLAIN_PROMPT_CAP = int(_env_num_clamped("AI_PLAIN_PROMPT_CAP", 14000, 6000, 
 
 def _text_hedge_pick(provider: str, models, model: str, key: str) -> list:
     """[(کلید، مدل)، …] حداکثر دو پشتیبان: مدل‌های سالمِ بعدیِ همان لیست، ترجیحاً با کلیدِ دیگر."""
-    if _GEMINI_OFF or _AI_TEXT_HEDGE_SEC <= 0 or provider != "gemini":
+    if _AI_TEXT_HEDGE_SEC <= 0 or provider != "gemini":
         return []
     now = time.time()
     ms = list(models)
@@ -9604,14 +9576,6 @@ def _ai_http_post(provider, key, model, messages, max_tokens, temperature, timeo
     """پوشش با سقف زمانیِ واقعی (wall-clock). timeout در requests فقط «بین دو دریافت بایت» است؛
     اگر سرور/پروکسی کند و قطره‌قطره جواب بدهد یا اتصال گیر کند، یک تلاش می‌تواند ده‌ها ثانیه طول بکشد.
     اینجا بعد از connect+read (+2 ثانیه) صبر را رها می‌کنیم و Timeout می‌دهیم تا مدل بعدی امتحان شود."""
-    if provider == "gemini" and _GEMINI_OFF:
-        hedge = None
-    # کارهای سبک (مهلتِ کمتر از 7 ثانیه) تا 20 ثانیه کش داده نشوند
-    if provider == "gemini" and _GEMINI_OFF and float(timeout[1] if isinstance(timeout, (tuple, list)) else timeout) >= 7:
-        if isinstance(timeout, (tuple, list)):
-            timeout = (timeout[0], max(float(timeout[1]), _QUOTUM_TIMEOUT))
-        else:
-            timeout = max(float(timeout), _QUOTUM_TIMEOUT)
     try:
         if isinstance(timeout, (tuple, list)):
             cap = float(timeout[0]) + float(timeout[1]) + 2.0
@@ -9639,7 +9603,7 @@ def _ai_http_post(provider, key, model, messages, max_tokens, temperature, timeo
         _hs = IMG_HEDGE_SEC
     except NameError:
         _hs = 0.0
-    if vision and provider == "gemini" and not _GEMINI_OFF and _hs > 0 and cap > _hs + 4:
+    if vision and provider == "gemini" and _hs > 0 and cap > _hs + 4:
         try:
             _done, _ = _fut_wait([fut], timeout=_hs)
             if not _done:
@@ -9825,162 +9789,11 @@ def _zai_clean(text: str) -> str:
     return tail
 
 
-_QUOTUM_NO_IMG_NOTE = ("[عکسی ضمیمه شده ولی به تو فرستاده نشده و آن را نمی‌بینی. محتوایش را حدس نزن؛ "
-                       "صادقانه بگو دیدن عکس فعلاً ممکن نیست.]")
-
-
-def _quotum_messages(messages: list, with_images: bool):
-    """پیام‌های داخلی بات ← قالب OpenAI. برمی‌گرداند (messages, has_image)."""
-    out, has_img = [], False
-    for m in messages:
-        texts, imgs = [], []
-        for im in (m.get("images") or []):
-            imgs.append(f"data:{im['mime']};base64,{im['b64']}")
-        content = m.get("content")
-        for p in (content if isinstance(content, list) else [content]):
-            if isinstance(p, str):
-                texts.append(p)
-            elif isinstance(p, dict):
-                inline = p.get("inlineData") or p.get("inline_data")
-                if inline:
-                    mime = inline.get("mimeType") or inline.get("mime_type") or ""
-                    if mime.startswith("image/"):
-                        imgs.append(f"data:{mime};base64,{inline.get('data')}")
-                elif "image_url" in p:
-                    u = p["image_url"]
-                    imgs.append(u.get("url") if isinstance(u, dict) else u)
-                elif p.get("type") == "image" and p.get("b64"):
-                    imgs.append(f"data:{p.get('mime') or 'image/jpeg'};base64,{p['b64']}")
-                elif isinstance(p.get("text"), str):
-                    texts.append(p["text"])
-        text = "\n".join(t for t in texts if t)
-        role = m.get("role") or "user"
-        if imgs:
-            has_img = True
-        if imgs and with_images:
-            parts = [{"type": "text", "text": text}] if text else []
-            parts += [{"type": "image_url", "image_url": {"url": u}} for u in imgs]
-            out.append({"role": role, "content": parts})
-        else:
-            if imgs:
-                text = (text + "\n" + _QUOTUM_NO_IMG_NOTE).strip()
-            out.append({"role": role, "content": text})
-    return out, has_img
-
-
-_QUOTUM_DROP_THINKING = {"on": False}
-
-
-def _quotum_chat(key, messages, max_tokens, temperature, timeout, vision: bool = False):
-    msgs, has_img = _quotum_messages(messages, _QUOTUM_VISION["on"])
-    if (vision or has_img) and not _QUOTUM_VISION["on"]:
-        return _NormResp(415, "quotum: vision disabled")
-    payload = {"model": _QUOTUM_MODEL, "messages": msgs, "max_tokens": max_tokens, "temperature": temperature}
-    if (_env_get("QUOTUM_THINKING") or "0").strip() != "1" and not _QUOTUM_DROP_THINKING["on"]:
-        payload["thinking"] = {"type": "disabled"}
-
-    def _post():
-        t0 = time.time()
-        size = sum(len(str(m.get("content") or "")) for m in msgs)
-        try:
-            resp = _ai_post_retry(_QUOTUM_BASE + "/chat/completions",
-                                  headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
-                                  json=payload, timeout=timeout)
-        except Exception as e:
-            logger.warning(f"[QUOTUM] {type(e).__name__} after {time.time() - t0:.1f}s prompt_chars={size} max_tokens={max_tokens}")
-            raise
-        body = "" if resp.status_code == 200 else " :: " + (resp.text or "")[:600].replace("\n", " ")
-        logger.info(f"[QUOTUM] status={resp.status_code} took={time.time() - t0:.1f}s prompt_chars={size} "
-                    f"thinking_in_reply={'reasoning_content' in (resp.text or '')}{body}")
-        return resp
-
-    r = _post()
-    _low = (r.text or "").lower()
-    if r.status_code == 400 and "thinking" in payload and ("thinking" in _low or "unsupported" in _low):
-        payload.pop("thinking")
-        r = _post()
-        if r.status_code == 200:
-            _QUOTUM_DROP_THINKING["on"] = True
-    if has_img and r.status_code in (400, 415, 422) and any(
-            w in (r.text or "").lower() for w in ("image", "vision", "multimodal")):
-        _QUOTUM_VISION["on"] = False          # مدل عکس قبول نمی‌کند؛ تا ری‌استارت دیگر نفرست
-        logger.warning(f"[QUOTUM] مدل ورودی تصویر را رد کرد :: {_err_brief(r.text)}")
-        return _NormResp(415, r.text)
-    if r.status_code != 200:
-        return r
-    try:
-        d = r.json()
-        choice = d["choices"][0]
-        text = (choice.get("message") or {}).get("content") or ""
-    except Exception:
-        return _NormResp(502, (r.text or "")[:200])
-    text = re.sub(r"(?s)^\s*<think>.*?</think>\s*", "", text)
-    um = d.get("usage") or {}
-    return _NormResp(200, r.text, {
-        "choices": [{"message": {"content": text}, "finish_reason": choice.get("finish_reason") or "stop"}],
-        "_usage": {"think": None, "out": um.get("completion_tokens"), "in": um.get("prompt_tokens")},
-        "_grounded": False,
-    })
-
-
-def _quotum_voice(key, body: dict, timeout):
-    """جایگزین _vx_post: صدا ← Groq Whisper (مدل Quotum صدا نمی‌گیرد)، PDF ← استخراج متن؛ خلاصه با Quotum.
-    خروجی به شکل پاسخ جمینی است تا کدهای فراخوان تغییر نکنند. خطا = 501 (بدون کول‌داونِ مدل)."""
-    try:
-        sys_p = body["systemInstruction"]["parts"][0]["text"]
-        parts = body["contents"][0]["parts"]
-        mime = parts[0]["inlineData"]["mimeType"]
-        raw = _b64.b64decode(parts[0]["inlineData"]["data"])
-        user_p = parts[-1]["text"]
-        wait = max(float(timeout or 0), _QUOTUM_TIMEOUT)
-        need_llm = sys_p in (_VX_PROFILE["sum"][0], _VX_PROFILE["pdf"][0])
-        if mime.startswith(("audio/", "video/")):
-            if not GROQ_API_KEYS:
-                return _NormResp(501, "voice needs GROQ_API_KEYS")
-            sub_type = mime.split("/", 1)[1].split(";")[0]
-            ext = {"mpeg": "mp3", "x-m4a": "m4a", "mp4": "mp4", "x-wav": "wav", "opus": "ogg"}.get(sub_type, sub_type)
-            g = _ai_session.post("https://api.groq.com/openai/v1/audio/transcriptions",
-                                 headers={"Authorization": f"Bearer {random.choice(GROQ_API_KEYS)}"},
-                                 files={"file": (f"audio.{ext}", raw, mime)},
-                                 data={"model": _QUOTUM_STT_MODEL, "response_format": "json", "prompt": "نخود،"},
-                                 timeout=(10, wait))
-            if g.status_code != 200:
-                return _NormResp(501, f"groq stt {g.status_code}: {_err_brief(g.text)}")
-            text = (g.json().get("text") or "").strip()
-            if sys_p == _VX_PROFILE.get("first", (None,))[0]:
-                text = (text.split() or [""])[0]
-        elif mime == "application/pdf":
-            try:
-                from pypdf import PdfReader
-            except ImportError:
-                from PyPDF2 import PdfReader
-            text = "\n".join((pg.extract_text() or "") for pg in PdfReader(io.BytesIO(raw)).pages).strip()[:120000]
-        else:
-            return _NormResp(501, f"unsupported media {mime}")
-        if not text:
-            return _NormResp(501, "no text extracted")
-        fin = "STOP"
-        if need_llm:
-            r = _quotum_chat(key, [{"role": "system", "content": sys_p},
-                                   {"role": "user", "content": f"{user_p}\n\n{text}"}], 4096, 0.3, (10, wait))
-            if r.status_code != 200:
-                return r
-            choice = r.json()["choices"][0]
-            text = choice["message"]["content"]
-            fin = "MAX_TOKENS" if choice.get("finish_reason") == "length" else "STOP"
-        return _NormResp(200, "", {"candidates": [{"content": {"parts": [{"text": text}]}, "finishReason": fin}]})
-    except Exception as e:
-        logger.warning(f"[QUOTUM] voice/pdf :: {_err_cause(e)}")
-        return _NormResp(501, str(e)[:200])
-
-
 def _ai_http_post_raw(provider, key, model, messages, max_tokens, temperature, timeout, vision: bool = False,
                       search_web: bool = False, think=None, img_think=None):
     """یک درخواست چت. گروک: OpenAI-style. جمینی: generateContent بومی.
     vision=True (فقط جمینی): پیام‌های کاربر می‌توانند کلید "images" داشته باشند ([{"mime","b64"}, …]).
     search_web=True (فقط جمینی): جستجوی زندهٔ گوگل (Grounding) برای درخواست متنی هم فعال می‌شود."""
-    if provider == "gemini" and _GEMINI_OFF:
-        return _quotum_chat(key, messages, max_tokens, temperature, timeout, vision)
     if provider != "gemini":
         _msgs = _or_messages(messages) if provider == "openrouter" else messages
         if provider == "zai":
@@ -24990,8 +24803,6 @@ def handle_group_document_scan(msg):
     doc = getattr(msg, "document", None)
     if doc is None:
         return None
-    if not _enf_chat_enabled(msg.chat.id):                 # «ضد فایل خطرناک» در این گروه خاموش است: نه اسکن، نه ریاکشن، نه ریپلای
-        return None
     if _enf_is_allowed(msg.chat.id, doc):                  # قبلاً توسط ادمین به‌عنوان False Positive تأیید شده
         logger.info(f"[ENFORCE] فایل تأییدشدهٔ ادمین؛ اسکن رد شد chat={msg.chat.id}")
         return None
@@ -27558,7 +27369,6 @@ def _ai_disclaimer_suffix() -> str:
 _AI_LEAK_KEY_RE = re.compile(
     r"gsk_[A-Za-z0-9]{20,}"                       # Groq
     r"|sk-or-(?:v1-)?[A-Za-z0-9\-]{24,}"          # OpenRouter
-    r"|qf_[0-9A-Za-z]{32,}"                        # Quotum
     r"|AIza[0-9A-Za-z_\-]{30,}"                   # Gemini (قدیمی)
     r"|AQ\.[A-Za-z0-9_\-]{30,}"                   # Gemini (جدید)
     r"|cfut_[A-Za-z0-9_\-]{20,}"                  # Cloudflare
@@ -27583,7 +27393,7 @@ def _ai_leak_secrets() -> list:
             vals.add(str(_pw))
     except Exception:
         pass
-    for _n in ("GROQ_API_KEYS", "QUOTUM_API_KEYS", "GEMINI_API_KEYS", "ZAI_API_KEYS", "OPENROUTER_API_KEYS", "CLOUDFLARE_API_KEYS", "ELEVENLABS_API_KEYS"):
+    for _n in ("GROQ_API_KEYS", "GEMINI_API_KEYS", "ZAI_API_KEYS", "OPENROUTER_API_KEYS", "CLOUDFLARE_API_KEYS", "ELEVENLABS_API_KEYS"):
         try:
             for k in (globals().get(_n) or []):
                 k = str(k).strip()
@@ -30269,8 +30079,6 @@ def _gsearch_real_url(uri: str, dom: str) -> str:
 def _search_gemini(query: str, max_results: int = 5, stop=None, delay: float = 0.0) -> list:
     """جستجوی گوگل از داخلِ API جمینی (بی‌نیاز به کلیدِ جدا). فقط اگر موتورهای دیگر تا delay ثانیه چیزی نیاوردند اجرا می‌شود
     تا سهمیه الکی خرج نشود. رد شدنِ سهمیه/پلن ⇒ ۳۰ دقیقه کنار.   .env: WEB_GEMINI_SEARCH=0 خاموش | WEB_GEMINI_MODELS=…"""
-    if _GEMINI_OFF:
-        return []
     if not _GSEARCH_ON or not _web_eng_ok("gemini") or not _ai_keys_of("gemini"):
         return []
     if stop is not None and stop.wait(max(0.0, delay)):
@@ -36202,7 +36010,7 @@ def ask_chand_ai(
         logger.info(f"[AI] وب → جمینی با نتایج DDG/بینگ (فالبک: {', '.join(providers[1:]) or 'ندارد'})")
     # وب لازم بود ولی DDG/بینگ چیزی نداد: جمینی با جستجوی گوگل (Grounding) و گروک با مدل‌های compound خودشان جستجو می‌کنند؛
     # اوپن‌روتر ابزار وب ندارد، پس اگر کاربر آن را انتخاب کرده بود در این حالت خاص یکی از آن دو جلو می‌افتد.
-    _gem_native = bool(not _GEMINI_OFF and _web_wanted and not web_ctx and not images and route == "market")
+    _gem_native = bool(_web_wanted and not web_ctx and not images and route == "market")
     if _gem_native and providers and providers[0] == "openrouter":
         for _np in ("gemini", "groq"):
             if _np in providers and (_np == "gemini" or GROQ_WEB_MODELS):
@@ -37058,7 +36866,7 @@ def _test_one_key(provider: str, key: str) -> dict:
         elif provider == "gemini":
             r = _tst_get(
                 AI_PROVIDERS["gemini"]["ping_url"],
-                headers=({"Authorization": f"Bearer {key}"} if _GEMINI_OFF else {"x-goog-api-key": key}), timeout=12,
+                headers={"x-goog-api-key": key}, timeout=12,
             )
             body = (r.text or "")[:400]
             brief = _err_brief(body)
@@ -43028,7 +42836,7 @@ def _flow_generate_once(prompt: str, size=None, refs=None, progress=None, face: 
 #   • ذخیره: users.ai_choice (مدل) و users.ai_style (استایل)؛ کش ۵ دقیقه‌ای.
 #   • دکمه‌ها فقط برای همان کسی که پنل را باز کرده کار می‌کنند (آیدی داخل callback_data).
 # ============================================================
-_AI_CHOICE_LABELS = {"gemini": "Quotum" if _GEMINI_OFF else "جمینی", "groq": "گروک", "openrouter": "پولیناشنز"}   # فقط برای حالت‌های قدیمیِ ذخیره‌شده
+_AI_CHOICE_LABELS = {"gemini": "جمینی", "groq": "گروک", "openrouter": "پولیناشنز"}   # فقط برای حالت‌های قدیمیِ ذخیره‌شده
 _AI_CHOICE_CMDS = ()          # دستور /مدل حذف شد؛ فقط پنل با کلمهٔ «نخود» باز می‌شود
 _AI_MENU_CHAT_PROVIDERS = ("gemini", "groq")
 _AI_CHOICE_CB = "aim:"        # دکمه‌های بخش «مدل‌ها»
@@ -48847,8 +48655,6 @@ PDF_MAX_BYTES = int(_vx_env_num("PDF_MAX_MB", 14) * 1024 * 1024)      # inline �
 
 def _voice_models() -> list:
     """مدل‌های جمینی مخصوص ویس. پیش‌فرض: همان لیست چت، ولی مدل‌های lite آخر (دقتشان برای گفتار کمتر است)."""
-    if _GEMINI_OFF:
-        return [_QUOTUM_MODEL]
     raw = (_env_get("VOICE_AI_MODELS") or "").strip()
     if raw:
         ms = [m.strip().strip('"').strip("'") for m in _split_env_list(raw)]
@@ -48861,8 +48667,6 @@ def _voice_models() -> list:
 
 
 def _vx_post(key: str, model: str, body: dict, timeout: float | None = None):
-    if _GEMINI_OFF:
-        return _quotum_voice(key, body, timeout)
     return _ai_session.post(
         AI_PROVIDERS["gemini"]["url"].format(model=model),
         headers={"x-goog-api-key": key, "Content-Type": "application/json"},
@@ -49402,7 +49206,7 @@ def _vtrig_timeout(dur: int) -> float:
 _VTRIG_EXECUTOR = ThreadPoolExecutor(
     max_workers=max(1, int(_vx_env_num("VOICE_TRIGGER_WORKERS", 12))), thread_name_prefix="voice-trig",
 )
-_VTRIG_NAMES = frozenset(("نخود", "ناخود", "نوخود", "nokhod", "nokhood", "nakhod", "nakhood"))
+_VTRIG_NAMES = frozenset(("نخود", "nokhod", "nokhood", "nakhod", "nakhood"))
 
 _VTRIG_FIRST_SYSTEM = """You listen to the very beginning of a short voice clip from a Persian Telegram group and report ONLY its first spoken word.
 - Output exactly one word, as heard, in the script it was spoken in (Persian words in Persian script, English words in Latin letters). No punctuation, no explanation, no quotes.
@@ -49461,8 +49265,6 @@ _VTRIG_FAST_PREF = ("gemini-3.1-flash-lite", "gemini-3.5-flash-lite")
 
 
 def _vtrig_models() -> list:
-    if _GEMINI_OFF:
-        return [_QUOTUM_MODEL]
     raw = (_env_get("VOICE_TRIGGER_MODELS") or "").strip()
     if raw:
         ms = [m.strip().strip('"').strip("'") for m in _split_env_list(raw)]
@@ -53815,8 +53617,6 @@ def _webpic_name_tokens(asker: str) -> set:
 def _webpic_query(question: str, web_q: str = "", reply_ctx: str = "", hist=None, asker: str = "") -> str:
     """عبارت کوتاه انگلیسی برای سرچ پینترست؛ '' = برای این سؤال عکس نمی‌خواهیم (یا نتوانستیم موضوع را بفهمیم)."""
     question = re.sub(r"\s+", " ", question or "").strip()
-    # اسمِ ربات موضوعِ عکس نیست (قبلاً «ناخود» می‌شد سرچِ پینترستِ Nakhod)
-    question = re.sub(r"^(?:نخود|ناخود|نوخود|nokhod|nakhod)(?!\w)[\s،,:!؟?]*", "", question, flags=re.I)
     if len(question) < 3:
         return ""
     web_q = re.sub(r"\s+", " ", web_q or "").strip()[:120]
@@ -58773,8 +58573,6 @@ def _img_thinking_cfg(model: str, level=None):
 
 def _img_models() -> list:
     """مدل‌های جمینی مخصوص عکس: IMG_AI_MODELS یا همان لیست چت با مدل‌های lite در آخر (دقتشان کمتر است)."""
-    if _GEMINI_OFF:
-        return [_QUOTUM_MODEL]
     raw = (_env_get("IMG_AI_MODELS") or "").strip()
     if raw:
         ms = [m.strip().strip('"').strip("'") for m in _split_env_list(raw)]
@@ -63627,8 +63425,6 @@ def _agent_gemini_models() -> list:
     """ترتیبِ مدل‌های جمینی برای عامل/ابزار: AGENT_GEMINI_MODELS، وگرنه مدل‌های liteِ سریع اول و مدل‌های کامل پشتیبان.
     در لاگِ سرور gemini-3.1-flash-lite ۶۸ از ۶۸ بار با میانهٔ ۰٫۷ ثانیه جواب داد و مدل‌های کامل بیشتر خطا می‌دادند.
     ترتیبِ لحظه‌ای را _ai_rank_models از روی کارنامهٔ ۱۰ دقیقهٔ اخیر اصلاح می‌کند."""
-    if _GEMINI_OFF:
-        return [_QUOTUM_MODEL]
     _oms = [m_.strip().lower() for m_ in _split_env_list(os.environ.get("AGENT_GEMINI_MODELS", "") or "") if m_.strip()]
     if _oms:
         return _oms
@@ -63667,10 +63463,7 @@ def _ai_light_json(system_prompt: str, user_block: str, timeout: float, max_toke
             logger.warning(f"[AGENT-LLM] هیچ مدلی جواب نداد ← {_AI_LIGHT_TL.why}")
         return None
 
-    _providers = _ai_light_providers()
-    if _GEMINI_OFF and not quality:      # فهمیدن/نیت/veto: گروک سریع‌تر است؛ DeepSeek برای تصمیمِ عامل می‌ماند
-        _providers = sorted(_providers, key=lambda p_: 0 if p_ == "groq" else 1)
-    for provider in _providers:
+    for provider in _ai_light_providers():
         keys = _ai_keys_of(provider)
         if not keys:
             continue
@@ -63710,11 +63503,10 @@ def _ai_light_json(system_prompt: str, user_block: str, timeout: float, max_toke
             _think_p = think
             if _agent_gem and _AGENT_THINK_RANK.get(str(think), 1) < _AGENT_THINK_RANK[_AGENT_MIN_THINK]:
                 _think_p = _AGENT_MIN_THINK            # کفِ تفکر: minimal/off → low
-            _think_g = "minimal" if (quality and _GEMINI_OFF and provider == "groq") else think
             # همهٔ مدل‌های این سرویس در کول‌داون‌اند (مثلاً 3.6/3.8 بعد از تایم‌اوتِ vtrig-race و lite هم 503) ⇒ ربات قفل نکند:
             # سریع‌ترین (lite) یا زودتر-آزادشونده را بدونِ توجه به کول‌داون یک بار امتحان کن (مدلِ ناموجود/404 هرگز)
             _force_m = None
-            if not light and not (_GEMINI_OFF and provider == "gemini" and _ai_keys_of("groq")):
+            if not light:
                 _nf = time.time()
                 _cdv = [(max(_AI_MODEL_COOLDOWN.get((provider, m_), 0), _AI_MODEL_COOLDOWN.get((provider, m_, key), 0)), m_)
                         for m_ in models[:_lim] if not _ai_cd_is_gone(provider, m_)]
@@ -63753,13 +63545,10 @@ def _ai_light_json(system_prompt: str, user_block: str, timeout: float, max_toke
                     _per = min(remaining, max(_per, _ZAI_READ_SEC))        # Z.AI: 12 تا 15 ثانیه (نه 5.5)
                 elif not (_agent_gem and "lite" not in model.lower()):
                     # مدلِ کاملِ عامل مهلتِ خودش (AGENT_PRIMARY_TIMEOUT_SEC) را دارد؛ سقفِ 5.5 ثانیه آن را بی‌اثر می‌کرد
-                    if quality and _GEMINI_OFF and provider == "groq":
-                        _per = min(remaining, 10.0)     # پرامپتِ بزرگِ عامل در 5 ثانیه جواب نمی‌داد
-                    else:
-                        _per = min(_per, 5.0 if (provider == "groq" and "gpt-oss-120b" in str(model)) else 5.5)
+                    _per = min(_per, 5.0 if (provider == "groq" and "gpt-oss-120b" in str(model)) else 5.5)
                 try:
                     r = _ai_http_post(provider, key, model, messages, max(max_tokens, 400), 0.0, _per,
-                                      think=(_think_p if provider == "gemini" else _think_g),
+                                      think=(_think_p if provider == "gemini" else think),
                                       hedge=(_text_hedge_pick(provider, models[:_lim], model, key) if _agent_gem else None))
                     model = getattr(r, "via_model", None) or model
                 except requests.exceptions.Timeout:
@@ -63802,9 +63591,7 @@ def _ai_light_json(system_prompt: str, user_block: str, timeout: float, max_toke
                 if r.status_code in (400, 401, 403) and _body_says_bad_key(r.text):
                     _AI_DEAD_KEYS[key] = time.time() + _AI_DEADKEY_SEC
                     break
-                if r.status_code == 400 and _GEMINI_OFF and provider == "gemini":
-                    _ai_cd_set((provider, model), 30, "HTTP 400 Quotum")
-                elif r.status_code in (400, 404):
+                if r.status_code in (400, 404):
                     _ai_cd_set((provider, model), _AI_MODELGONE_SEC, f"HTTP {r.status_code}")
                 elif r.status_code == 429:
                     # فقط خودِ کلید کول‌داون می‌شود (نه کل مدل)، تا کلیدهای سالمِ دیگرِ همین سرویس امتحان شوند
@@ -64481,7 +64268,7 @@ def _agent_num(name: str, default: float, lo: float, hi: float) -> float:
 
 _AGENT_MAX_STEPS = int(_agent_num("AGENT_MAX_STEPS", 12, 2, 14))
 _AGENT_TOTAL_SEC = _agent_num("AGENT_TOTAL_SEC", 120, 15, 150)
-_AGENT_STEP_TIMEOUT = _agent_num("AGENT_STEP_TIMEOUT_SEC", 58 if _GEMINI_OFF else 14, 4, 75)     # v6: 28→14 (سقفِ تصمیمِ هر قدم)
+_AGENT_STEP_TIMEOUT = _agent_num("AGENT_STEP_TIMEOUT_SEC", 14, 4, 45)     # v6: 28→14 (سقفِ تصمیمِ هر قدم)
 _AGENT_THINK = (os.environ.get("AGENT_THINK", "") or "low").strip().lower()
 if _AGENT_THINK not in ("off", "minimal", "low", "medium", "high"):
     _AGENT_THINK = "low"
@@ -64493,7 +64280,7 @@ _AGENT_THINK_RANK = {"off": 0, "minimal": 1, "low": 2, "medium": 3, "high": 4}
 _AGENT_MIN_THINK = (os.environ.get("AGENT_MIN_THINK", "") or "low").strip().lower()      # AGENT_MIN_THINK=minimal → کف خاموش
 if _AGENT_MIN_THINK not in _AGENT_THINK_RANK:
     _AGENT_MIN_THINK = "low"
-_AGENT_PRIMARY_TIMEOUT = _agent_num("AGENT_PRIMARY_TIMEOUT_SEC", 45 if _GEMINI_OFF else 8, 6, 60)      # سقف هر تلاش برای مدل‌های کامل (v6: 16→8)
+_AGENT_PRIMARY_TIMEOUT = _agent_num("AGENT_PRIMARY_TIMEOUT_SEC", 8, 6, 40)      # سقف هر تلاش برای مدل‌های کامل (v6: 16→8)
 _AGENT_LITE_TIMEOUT = _agent_num("AGENT_LITE_TIMEOUT_SEC", 6, 4, 30)            # سقف تلاش برای lite (آخرین فالبک) (v6: 10→6)
 _AGENT_LITE_RESERVE = _agent_num("AGENT_LITE_RESERVE_SEC", 6, 0, 20)            # از مهلت، این‌قدر برای lite کنار می‌ماند
 _AGENT_LLM_MIN_TIMEOUT = _agent_num("AGENT_LLM_MIN_TIMEOUT_SEC", 12, 8, 45)     # کفِ مهلتِ کل فقط برای quality=True (v6: 24→12؛ کارهای سبک دیگر quality نیستند)
@@ -81740,7 +81527,7 @@ def _agent_run(msg, reply_msg, question, hist, wait_msg, uid, urls, lr_fut, has_
             d = _ai_light_json(system, _blk, _tmo, max_tokens=1800, think=_think, quality=True)
         if st.trace is not None and st.trace.cancelled:
             return _AgentOutcome(handled=True)
-        if d is None and step == 1 and _AGENT_RETRY_ON and not force_note and "تایم‌اوت" not in (getattr(_AI_LIGHT_TL, "why", "") or ""):
+        if d is None and step == 1 and _AGENT_RETRY_ON and not force_note:
             d = _ai_light_json(system, _blk, 7.0, max_tokens=1800, think="low", quality=True, no_floor=True)     # v6: سقف 7 ثانیه (قبلاً کفِ 24ثانیه) | v5.0.7: یک تلاشِ دوم قبل از کنار گذاشتنِ عامل (تفکر low؛ minimal در انتخابِ ابزار خطا می‌کرد)
             if d is not None:
                 logger.info("[AGENT] قدم 1 با تلاشِ دوم جواب داد")
