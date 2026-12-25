@@ -35522,7 +35522,10 @@ _SONG_FA_REST_TIMEOUT = 2.0   # REST کند ⇒ سریع به /?s= می‌افت
 _SONG_FAST_BUDGET = 4.0
 _SONG_TITLE_BUDGET = 3.5
 _SONG_FAST_POOL = ThreadPoolExecutor(max_workers=12, thread_name_prefix="song-fast")
-_SONG_FA_POOL = ThreadPoolExecutor(max_workers=14, thread_name_prefix="song-fa")     # جدا، تا deadlock نشود
+_SONG_FA_POOL = ThreadPoolExecutor(max_workers=27, thread_name_prefix="song-fa")     # جدا، تا deadlock نشود
+_SONG_PAGE_POOL = ThreadPoolExecutor(max_workers=12, thread_name_prefix="song-page")
+_SONG_BK_POOL = ThreadPoolExecutor(max_workers=4, thread_name_prefix="song-bk")
+_SONG_BK_WAIT = 10.0       # بعد از «پیدا نشد»ِ گروک، حداکثر این‌قدر برای موتورِ دوم صبر می‌شود
 _SONG_COMPILATION_RE = re.compile(r"گلچین|ریمیکس|میکس|فول ?آلبوم|پلی ?لیست")
 
 
@@ -35750,6 +35753,8 @@ def _song_hypothesize(phrase: str, max_c: int = 5) -> list:
                                       (4, 6), think=("low" if provider == "gemini" else "minimal"))
                 except Exception as e:
                     logger.info(f"[SONG-HYP] {provider}/{model} خطا :: {_err_cause(e)}")
+                    if isinstance(e, requests.exceptions.Timeout):
+                        break                     # مستقیم سراغِ سرویسِ بعدی
                     continue
                 if getattr(r, "status_code", 0) != 200:
                     continue
@@ -35890,6 +35895,10 @@ def _song_fa_queries(line: str) -> list:
 
     if cand:
         _add(" ".join(cand[:3]))                       # دور ۱
+        if len(joined) >= 5:                           # دنبالهٔ پیوستهٔ بیت + املای محاوره‌ایِ آن
+            _tail = " ".join(joined[-3:])
+            _add(_tail)
+            _add(re.sub(r"(\S{2,}?)\u200c?های(?=\s|$)", r"\1ای", _tail))
         if len(cand) >= 2:
             _add(" ".join(cand[:2]))
     for i, w in enumerate(joined):                    # دور ۲: کلمهٔ نادر + همسایه‌اش
@@ -35903,6 +35912,9 @@ def _song_fa_queries(line: str) -> list:
         _add(" ".join(joined[-3:]))
         _add(" ".join(joined[-2:]))
     return out
+
+
+_SONG_FA_JUNK_RE = re.compile(r"تبلیغ|تماس با|درباره ما|صفحه (?:اصلی|نخست)|قوانین|حریم خصوصی|ادامه مطلب")
 
 
 def _song_fa_html_posts(dom: str, query: str, deadline: float = 0.0) -> list:
@@ -35926,7 +35938,9 @@ def _song_fa_html_posts(dom: str, query: str, deadline: float = 0.0) -> list:
         if not pth or _FS_DIRECT_SKIP_RE.search(u):
             continue
         title = re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", m.group(2)))).strip()
-        if not title:
+        if len(title.split()) < 3 or _SONG_FA_JUNK_RE.search(title):
+            continue
+        if any(x["link"] == u for x in out):
             continue
         out.append({"link": u, "title": title, "content": ""})
         if len(out) >= 5:
@@ -35964,7 +35978,8 @@ def _identify_via_fa_sites(phrase: str, singer_hint: str = "", matched: str = ""
     from concurrent.futures import wait as _fwait, FIRST_COMPLETED as _FIRST
     t_end = time.time() + budget
     # دور ۱ = ۲ تا ۳ کلمهٔ نادر ؛ دور ۲ = تکِ کلمهٔ نادر (پست‌های بیشتری برمی‌گرداند)
-    _rounds = [_qs[:2]] + ([_qs[2:]] if len(_qs) > 2 else [])
+    _rounds = [_qs[:3]] + ([_qs[3:]] if len(_qs) > 3 else [])
+    pages = {}                                      # future → post (بینِ دو دور حفظ می‌شود)
     for _ri, _round_q in enumerate(_rounds):
         if found or not _round_q:
             break
@@ -35976,34 +35991,43 @@ def _identify_via_fa_sites(phrase: str, singer_hint: str = "", matched: str = ""
         _pp = 5 if _ri == 0 else 8
         jobs = [_SONG_FA_POOL.submit(_song_fa_site_posts, dom, q, _pp, _r_end)
                 for q in dict.fromkeys(_round_q) for dom in _SONG_FA_SITES]
-        pending = set(jobs)
+        pending = set(jobs) | set(pages)
         while pending and time.time() < _r_end:
             done, pending = _fwait(pending, timeout=max(0.05, _r_end - time.time()), return_when=_FIRST)
             for f in done:
+                p = pages.pop(f, None)
                 try:
-                    posts = f.result() or []
+                    res = f.result()
                 except Exception as e:
                     logger.info(f"[SONG-FA] خطا: {type(e).__name__}")
                     continue
-                for p in posts:
-                    if p["link"] in seen:
-                        continue
-                    seen.add(p["link"])
-                    text = _song_post_text_full(p.get("link") or "", p.get("content") or "")
-                    win = _song_post_match(line, text)
-                    names = _song_post_names(p["title"], phrase, singer_hint) if win else None
-                    if not names:
-                        score = _song_key_score(line, text)[0]
-                        if score > best_miss[0]:
-                            best_miss = (score, _song_post_text(p["title"]).strip(), len(text.split()), bool(win))
-                    if names:
-                        found.append({"title": names[0], "artist": names[1], "matched": win, "url": p["link"]})
+                if p is None:                       # نتیجهٔ جستجو ⇒ متنِ هر پست جداگانه و موازی
+                    for post in res or []:
+                        if post["link"] in seen:
+                            continue
+                        seen.add(post["link"])
+                        pf = _SONG_PAGE_POOL.submit(_song_post_text_full, post["link"], post.get("content") or "")
+                        pages[pf] = post
+                        pending.add(pf)
+                    continue
+                text = res or ""
+                win = _song_post_match(line, text)
+                names = _song_post_names(p["title"], phrase, singer_hint) if win else None
+                if names:
+                    found.append({"title": names[0], "artist": names[1], "matched": win, "url": p["link"]})
+                else:
+                    score = _song_key_score(line, text)[0]
+                    if score > best_miss[0]:
+                        best_miss = (score, _song_post_text(p["title"]).strip(), len(text.split()), bool(win))
             if found:
                 _r_end = min(_r_end, time.time() + 0.6)       # کمی صبر برای رأی سایت دوم
         for f in pending:
-            f.cancel()
+            if f not in pages:
+                f.cancel()
         if found:
             break
+    for f in pages:
+        f.cancel()
     if not found:
         logger.info(f"[SONG-FA] مصرع در {len(seen)} پست تأیید نشد q={_qs[0]!r} best={best_miss[1][:60]!r} "
                     f"score={max(best_miss[0], 0):.2f} words={best_miss[2]}"
@@ -36085,6 +36109,11 @@ def _song_identify_phrase(user_text: str, phrase: str, from_voice: bool = False)
         _keep(ans)
         return ans
     partial = None
+    bk_f = None
+    try:      # گوگل/بینگ + تأییدِ بیت داخلِ خودِ صفحه؛ «پیدا نشد»ِ گروک دیگر حرفِ آخر نیست
+        bk_f = _SONG_BK_POOL.submit(_song_backup_identify, phrase)
+    except Exception as e:
+        logger.info(f"[SONG-BACKUP] شروع نشد :: {_err_cause(e)}")
     g = _song_groq_search(user_text, phrase, from_voice)    # بلافاصله جستجوی وب گروک
     if g and _song_ans_rejected(g):
         logger.info("[SONG-GROQ] found=true -> not-found reason=user_rejected")
@@ -36107,6 +36136,15 @@ def _song_identify_phrase(user_text: str, phrase: str, from_voice: bool = False)
                 logger.info(f"[SONG-HYP] جوابِ تأییدشده: {_ans2[:80]!r}")
                 _keep(_ans2)
                 return _ans2
+        if bk_f is not None:
+            try:
+                _bk = _song_drop_rejected(bk_f.result(timeout=_SONG_BK_WAIT), "backup")
+            except Exception as e:
+                logger.info(f"[SONG-BACKUP] نتیجه نرسید :: {type(e).__name__}")
+                _bk = None
+            if _bk:
+                _keep(_bk)
+                return _bk
     if g is None or g == _SONG_NOT_FOUND:                   # گروک جواب نداد ← مسیرهای کندتر به‌عنوان آخرین فرصت
         # اگر گروک واقعاً با ابزارِ جستجو اجرا شد، یا گروک تایم‌اوت خورد، یا موتورهای رایگان مرده‌اند
         # ⇒ آبشارِ کُندِ lyrics-web + song-multi + r.jina.ai (۹ ثانیه) اجرا نشود.
@@ -36132,7 +36170,8 @@ def _song_identify_phrase(user_text: str, phrase: str, from_voice: bool = False)
             if not ans:
                 ans, partial = _song_ddg_gemini(phrase)
                 ans = _song_drop_rejected(ans, "web") or _song_drop_rejected(_song_gemini_search(phrase), "gemini")
-                ans = ans or _song_drop_rejected(_song_backup_identify(phrase), "backup")
+                if bk_f is None:
+                    ans = ans or _song_drop_rejected(_song_backup_identify(phrase), "backup")
             if ans:
                 _keep(ans)
                 return ans
