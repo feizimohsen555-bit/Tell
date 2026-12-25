@@ -34898,7 +34898,7 @@ def _song_lookup_impl(user_text: str, reply_ctx: str = ""):
 # ---- جستجوی مصرع در متن پست سایت‌های موزیک فارسی (WP REST؛ مستقل از موتورهای جستجو) ----
 _SONG_FA_IDENT_ON = os.environ.get("SONG_FA_IDENTIFY", "1").strip().lower() not in ("0", "false", "off", "no")
 _SONG_FA_SITES = tuple(x.strip().lower() for x in (os.environ.get("SONG_FA_SITES") or
-                       "musicdel.ir,sevilmusics.com,rozmusic.com,roz-music.ir,upmusics.com,musics-fa.com,mokhtalefmusic.com"
+                       "musicdel.ir,sevilmusics.com,rozmusic.com,roz-music.ir,upmusics.com,musics-fa.com,mokhtalefmusic.com,shabamusic.com,musicset.ir"
                        ).split(",") if x.strip())
 _SONG_FA_BUDGET = 3.5
 _SONG_FAST_BUDGET = 4.0
@@ -70070,9 +70070,32 @@ _FULLSONG_BAD_FILE_NOVARIANT_RE = re.compile(
     re.I)
 
 
-def _fullsong_bad_file(s, want_variant: bool = False) -> bool:
-    """نامِ فایل/URL نشانهٔ نمونه/ریمیکس/لایو/… دارد؟ با want_variant=True فقط کلمه‌های بی‌ربط رد می‌شوند."""
-    return bool((_FULLSONG_BAD_FILE_NOVARIANT_RE if want_variant else _FULLSONG_BAD_FILE_RE).search(str(s or "")))
+def _fs_strip_title_phrases(s: str, titles) -> str:
+    """حذفِ عبارتِ عنوانِ خواسته‌شده از نامِ فایل.
+
+    «زنده باد عشق» ⇒ کلمهٔ «زنده» (که در فهرستِ نشانه‌های «لایو» است) نباید فایلِ همین آهنگ را رد کند."""
+    txt = _fam_norm_txt(s, False)
+    for t in (titles or []):
+        tn = _fam_norm_txt(t, False).strip()
+        if len(tn) < 3:
+            continue
+        tn2 = re.sub(r"\s+", " ", re.sub(_FAM_SEP_RE, " ", tn)).strip()
+        if len(tn2) < 3:
+            continue
+        t2 = re.sub(r"\s+", " ", re.sub(_FAM_SEP_RE, " ", txt)).strip()
+        if tn2 in t2:
+            txt = t2.replace(tn2, " ")
+    return txt
+
+
+def _fullsong_bad_file(s, want_variant: bool = False, titles=()) -> bool:
+    """نامِ فایل/URL نشانهٔ نمونه/ریمیکس/لایو/… دارد؟ با want_variant=True فقط کلمه‌های بی‌ربط رد می‌شوند.
+
+    titles: عنوان‌های خواسته‌شده ⇒ عبارتِ عنوان از متن حذف می‌شود (تا «زنده» در «زنده باد عشق» ردّکننده نباشد)."""
+    txt = str(s or "")
+    if titles:
+        txt = _fs_strip_title_phrases(txt, titles)
+    return bool((_FULLSONG_BAD_FILE_NOVARIANT_RE if want_variant else _FULLSONG_BAD_FILE_RE).search(txt))
 
 
 def _fs_url_key(url: str) -> str:
@@ -70092,8 +70115,304 @@ def _fs_url_key(url: str) -> str:
         return str(url or "").strip()
 
 
+# ──────────────────────────────────────────────────────────────────────────────
+# 1) نرمال‌سازیِ فارسی (نیم‌فاصله ⇒ فاصله، ی/کِ عربی ⇒ فارسی) + واریانتِ کوئری
+#    «حسن شماعی‌زاده» در WP REST و /?s= بیشترِ سایت‌های فارسی با «حسن شماعی زاده» مچ نمی‌شود
+# ──────────────────────────────────────────────────────────────────────────────
+_FS_FA_INVISIBLE = "\u200c\u200d\u2060\ufeff\u00ad"
+
+
+def _fs_norm_fa(s: str) -> str:
+    """متنِ فارسی ⇒ شکلِ قابل‌جست‌وجو: نیم‌فاصله/کاراکترهای نامرئی ⇒ فاصلهٔ عادی، ي/كِ عربی ⇒ ی/کِ فارسی."""
+    s = str(s or "")
+    for _ch in _FS_FA_INVISIBLE:
+        s = s.replace(_ch, " ")
+    s = s.replace("\u064a", "\u06cc").replace("\u0649", "\u06cc").replace("\u0643", "\u06a9")
+    s = s.replace("\u0640", "").replace("\u200e", "").replace("\u200f", "")
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def _fs_fa_variants(title: str, artist: str, max_n: int = 3) -> list:
+    """واریانت‌های کوئری برای DIRECT-SITE: کامل → «نامِ خانوادگی + عنوان» → فقطِ عنوان.
+
+    «حسن شماعی زاده» ⇒ ["حسن شماعی زاده زنده باد عشق", "شماعی زاده زنده باد عشق", "زنده باد عشق"]"""
+    t = _fs_norm_fa(title)
+    a = _fs_norm_fa(artist)
+    out = []
+
+    def _add(q):
+        q = re.sub(r"\s+", " ", str(q or "")).strip()
+        if q and q not in out:
+            out.append(q)
+
+    if a and t:
+        _add(f"{a} {t}")
+        _at = a.split()
+        if len(_at) >= 2:                       # بخشِ متمایزِ نامِ خانوادگی (۱ یا ۲ واژهٔ پایانی)
+            _sur = " ".join(_at[-2:]) if len(_at) >= 3 else _at[-1]
+            if _sur:
+                _add(f"{_sur} {t}")
+    if t:
+        _add(t)
+    return out[:max(1, int(max_n or 3))]
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# 2) اولویتِ کیفیتِ MP3: 320 همیشه بالاتر از 128 و 64 (در DIRECT-SITE و FULLSONG-WEB)
+# ──────────────────────────────────────────────────────────────────────────────
+_FS_QUAL_RE = re.compile(r"(?<!\d)(320|256|192|128|96|64|32)(?!\d)")
+_FS_QUAL_SCORE = {320: 100, 256: 90, 192: 80, 128: 70, 96: 60, 64: 50, 32: 40}
+_FS_QUAL_DEFAULT = 75          # فایلِ بی‌نشانه (فایلِ اصلیِ سایت) ⇒ بالاتر از 128، پایین‌تر از 320
+
+
+def _fs_quality_score(url: str) -> int:
+    """امتیازِ کیفیتِ MP3 از نامِ فایل/URL (320 > 256 > … > 128 > 64 > بی‌نشانه)."""
+    try:
+        s = _fam_up.unquote(str(url or ""))
+    except Exception:
+        s = str(url or "")
+    m = _FS_QUAL_RE.search(s)
+    if m:
+        return _FS_QUAL_SCORE.get(int(m.group(1)), _FS_QUAL_DEFAULT)
+    return _FS_QUAL_DEFAULT
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# 3) لینک‌یابِ وب با سرچِ داخلیِ Groq (بدونِ کلیدِ APIِ جدید، بدونِ SoundCloud/YouTube)
+# ──────────────────────────────────────────────────────────────────────────────
+_FS_GROQ_BUDGET_SEC = _env_int_simple("FULL_SONG_GROQ_BUDGET_SEC", 12, 4, 60)
+_FS_GROQ_MAX_URLS = _env_int_simple("FULL_SONG_GROQ_MAX_URLS", 8, 2, 20)
+_FS_GROQ_MODEL = (os.environ.get("FULL_SONG_GROQ_MODEL", "") or "openai/gpt-oss-120b").strip()
+# استریم/شبکه‌های اجتماعی/مرجع ⇒ هرگز به‌عنوان «صفحهٔ دانلودِ MP3» پذیرفته نمی‌شوند
+_FS_GROQ_BLOCK_HOSTS = (
+    "spotify.com", "music.apple.com", "apple.com", "itunes.apple.com", "youtube.com", "youtu.be",
+    "youtube-nocookie.com", "soundcloud.com", "jiosaavn.com", "deezer.com", "tidal.com", "bandcamp.com",
+    "dailymotion.com", "mixcloud.com", "last.fm", "vk.com", "ok.ru", "t.me", "telegram.me",
+    "aparat.com", "instagram.com", "facebook.com", "pinterest.com", "linkedin.com", "reddit.com",
+    "twitter.com", "x.com", "amazon.com", "ebay.com", "wikipedia.org", "genius.com", "shazam.com",
+    "discogs.com", "musicbrainz.org", "qobuz.com", "napster.com", "audiomack.com", "boomplay.com",
+    "joox.com", "quizlet.com", "scribd.com", "blogfa.com", "wordpress.com", "wixsite.com",
+    "google.com", "bing.com", "yahoo.com", "duckduckgo.com", "r.jina.ai", "aparat.ir")
+# سایت‌های دانلودِ موزیکِ شناخته‌شده (فقط اگر واقعاً در نتایجِ جستجو آمده باشند پذیرفته می‌شوند)
+_FS_GROQ_KNOWN_MUSIC = frozenset((
+    "4abamusic.com", "musicset.ir", "chamedon.com", "faazmusic.com", "aparatmusic.com", "media-music.ir",
+    "media-music.com", "musicdel.ir", "upmusics.com", "sevilmusics.com", "musics-fa.com", "musighi.ir",
+    "nex1music.com", "navahang.ir", "pop-music.ir", "rozmusic.com", "sh3.ir", "mokhtalefmusic.com",
+    "golsarmusic.ir", "shabamusic.com", "tinytunes.ir", "mahjamusic.ir", "dlsong.ir", "iransong.ir",
+    "khazinmusic.ir", "melody-music.ir", "novinmusic.ir", "pars-music.ir", "dornmusic.ir"))
+_FS_GROQ_MUSIC_TOKENS = ("music", "muzik", "song", "mp3", "meli", "sound", "track", "audio")
+_FS_GROQ_PATH_TOKENS = ("music", "song", "mp3", "danlod", "download", "track")
+
+_FS_GROQ_PAGES_PROMPT = """You MUST use the web search tool to find REAL pages.
+
+Song title (Persian): {title_fa}
+Singer (Persian): {artist_fa}
+Song title (Latin): {title}
+Singer (Latin): {artist}
+
+Goal: find up to {max_urls} WEB PAGES (not audio files) on music-download sites that host THIS EXACT song
+by THIS EXACT singer, where an MP3 download link (prefer 320 kbps) is available.
+
+Preferred site families (use one ONLY if it really appeared in the search results):
+4abamusic.com, musicset.ir, chamedon.com, faazmusic.com, aparatmusic.com, media-music.ir, musicdel.ir,
+upmusics.com, sevilmusics.com, musics-fa.com, musighi.ir, nex1music.com, navahang.ir, pop-music.ir,
+rozmusic.com, sh3.ir, and any other Persian/Iranian music-download site that really showed up.
+
+Hard rules:
+- Output ONLY URLs you literally saw in the search results or in a page you opened. NEVER invent or guess a URL from memory.
+- EXCLUDE streaming platforms without a direct MP3 download: spotify.com, music.apple.com, apple.com,
+  youtube.com, youtu.be, soundcloud.com, jiosaavn.com, deezer, tidal, bandcamp, dailymotion, last.fm.
+- EXCLUDE pages of other singers, EXCLUDE cover/remix/live/karaoke/instrumental versions, EXCLUDE lyrics-only
+  or video pages, EXCLUDE home pages and tag/category/search listing pages.
+- Answer ONLY with a JSON array of URL strings — no explanation, no markdown fence.
+- If nothing suitable exists, answer exactly: []"""
+
+
+def _fs_groq_url_ok(u: str) -> bool:
+    """لینکِ برگشتیِ مدل ⇒ صفحهٔ دانلودِ موزیکِ معتبر است؟ (استریم/خوانندهٔ دیگر/پوشهٔ خالی حذف)"""
+    u = str(u or "").strip()
+    if not u.startswith("http"):
+        return False
+    h = _fam_host(u)
+    if not h:
+        return False
+    if any(h == b or h.endswith("." + b) for b in _FS_GROQ_BLOCK_HOSTS):
+        return False
+    try:
+        if _FAM__DIRECT_AUDIO_RE.match(u):        # فایلِ صوتیِ مستقیم ⇒ صفحه نیست
+            return False
+    except Exception:
+        pass
+    try:
+        path = _fam_up.urlparse(u).path
+    except Exception:
+        path = "/"
+    if len(path.strip("/")) < 3:                  # صفحهٔ خانگی ⇒ بی‌فایده
+        return False
+    try:
+        if _FS_DIRECT_SKIP_RE.search(u):          # tag/category/author/… و فایلِ صوتی
+            return False
+    except Exception:
+        pass
+    if h in _FS_GROQ_KNOWN_MUSIC:
+        return True
+    if any(t in h for t in _FS_GROQ_MUSIC_TOKENS):
+        return True
+    if (h.endswith(".ir") or h.endswith(".com")) and any(t in path.lower() for t in _FS_GROQ_PATH_TOKENS):
+        return True
+    return False
+
+
+def _fs_parse_url_list(content: str) -> list:
+    """متنِ مدل ← فهرستِ URL (JSON آرایه، وگرنه اسکنِ متن)."""
+    txt = _ai_strip_think(str(content or ""))
+    out = []
+    m = re.search(r"\[.*?\]", txt, re.S)
+    if m:
+        try:
+            arr = _json_loads(m.group(0))
+        except Exception:
+            arr = None
+        if isinstance(arr, list):
+            for it in arr:
+                if isinstance(it, str):
+                    u = it.strip().strip("\"'")
+                    if u.startswith("http"):
+                        out.append(u)
+                elif isinstance(it, dict):
+                    u = str(it.get("url") or it.get("href") or "").strip()
+                    if u.startswith("http"):
+                        out.append(u)
+    if not out:
+        for mm in re.finditer(r"https?://[^\s\"'<>\]\)]+", txt):
+            u = mm.group(0).rstrip(".,;")
+            if u not in out:
+                out.append(u)
+    seen, res = set(), []
+    for u in out:
+        try:
+            k = _fs_url_key(u)
+        except Exception:
+            k = u
+        if k in seen:
+            continue
+        seen.add(k)
+        res.append(u)
+    return res
+
+
+def _groq_find_song_pages(title_fa, artist_fa, title, artist, max_urls: int = 8) -> list:
+    """لینک‌های واقعیِ «صفحهٔ دانلودِ MP3» از سرچِ داخلیِ Groq (بدونِ کلیدِ APIِ جدید).
+
+    فقط URLهایی برگردانده می‌شوند که واقعاً در خروجیِ ابزارِ جستجو دیده شده‌اند (هیچ URLی از حافظه
+    ساخته نمی‌شود) و صفحهٔ دانلودِ موزیک‌اند؛ استریم/صفحهٔ خوانندهٔ دیگر/کاور/ریمیکس حذف می‌شود.
+
+    → list[str]"""
+    if not _FULLSONG_ON:
+        return []
+    t_fa = _fs_norm_fa(title_fa)
+    a_fa = _fs_norm_fa(artist_fa)
+    t_lat = str(title or "").strip()
+    a_lat = str(artist or "").strip()
+    if not (t_fa or t_lat):
+        return []
+    if not _ai_keys_of("groq"):
+        logger.info("[FULLSONG-GROQ] کلیدِ گروک در دسترس نیست ⇒ لینک‌یابِ وب انجام نشد")
+        return []
+    models = []
+    for m in ([_FS_GROQ_MODEL] + list(GROQ_WEB_MODELS or []) + ["openai/gpt-oss-120b", "openai/gpt-oss-20b"]):
+        if m and m not in models:
+            models.append(m)
+    deadline = time.monotonic() + _FS_GROQ_BUDGET_SEC
+    _mx = max(2, int(max_urls or 8))
+    prompt = _FS_GROQ_PAGES_PROMPT.format(title_fa=t_fa or "-", artist_fa=a_fa or "-",
+                                          title=t_lat or t_fa or "-", artist=a_lat or a_fa or "-",
+                                          max_urls=_mx)
+    for model in models:
+        if time.monotonic() > deadline:
+            logger.info("[FULLSONG-GROQ] بودجهٔ زمانی تمام شد")
+            break
+        slot = _next_ai_slot("groq")
+        if not slot:
+            break
+        _, key = slot
+        try:
+            r = _ai_http_post("groq", key, model, [{"role": "user", "content": prompt}], 1200, 0.1,
+                              (4, 7), vision=False, search_web=True)
+        except BaseException as e:
+            logger.info(f"[FULLSONG-GROQ] {model} خطا :: {_err_cause(e)}")
+            continue
+        if getattr(r, "status_code", 0) != 200:
+            logger.info(f"[FULLSONG-GROQ] {model} HTTP {getattr(r, 'status_code', 0)}")
+            continue
+        try:
+            msg = ((r.json() or {}).get("choices") or [{}])[0].get("message") or {}
+        except Exception:
+            msg = {}
+        content = _ai_strip_think(str(msg.get("content") or ""))
+        _tools = msg.get("executed_tools")
+        if _tools is not None and not len(_tools or []):
+            logger.info(f"[FULLSONG-GROQ] {model}: ابزارِ جستجو اجرا نشد ⇒ URLهای حافظه‌ای رد شد")
+            continue
+        urls = [u for u in _fs_parse_url_list(content) if _fs_groq_url_ok(u)]
+        if not urls:
+            logger.info(f"[FULLSONG-GROQ] {model}: لینکِ معتبر برنگرداند")
+            continue
+        urls = urls[:_mx]
+        logger.info(f"[FULLSONG-GROQ] {len(urls)} لینک وب پیدا شد: "
+                    + ", ".join(_fam_host(u) for u in urls))
+        return urls
+    logger.info("[FULLSONG-GROQ] لینکِ معتبری پیدا نشد")
+    return []
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# 4) fast-fail: آیا موتورِ سرچِ وب (Yahoo/DDGS) روی این IP بلاک/بی‌ربط است؟
+#    (بدونِ کلیدِ APIِ پولی ⇒ بعد از ۲ شکستِ پیاپی، رفتن به لینک‌یابِ گروک)
+# ──────────────────────────────────────────────────────────────────────────────
+_FS_WEB_SEARCH_FAILS = 0
+_FS_WEB_SEARCH_LAST_FAIL = 0.0
+_FS_WEB_SEARCH_FAIL_TTL = 180.0        # بعد از این‌مدت، سرچِ وب دوباره امتحان می‌شود
+_FS_WAVE1_SEC = _env_int_simple("FULL_SONG_WAVE1_SEC", 8, 2, 30)
+_FS_WAVE2_SEC = _env_int_simple("FULL_SONG_WAVE2_SEC", 22, 5, 60)
+
+
+def _fs_web_search_broken() -> bool:
+    """موتورِ سرچِ وب روی این IP بلاک/بی‌ربط است؟ (بدونِ کلیدِ APIِ پولی)"""
+    if _ddgs_api_configured():
+        return False
+    if _FS_WEB_SEARCH_FAILS >= 2 and (time.time() - _FS_WEB_SEARCH_LAST_FAIL) < _FS_WEB_SEARCH_FAIL_TTL:
+        return True
+    try:
+        return bool(_DDGS_BACKENDS) and all(
+            _DDGS_BE_STATE.get(b, {}).get("until", 0.0) > time.time() for b in _DDGS_BACKENDS)
+    except Exception:
+        return False
+
+
+def _fullsong_groq_pages(titles, artists, tmpd, deadline, ref_dur: float = 0.0, cancel=None,
+                          ref_soft: bool = False, weak_sink=None):
+    """موج ۲: لینک‌یابِ Groq ⇒ اسکرپِ موازیِ صفحه‌های واقعیِ وب ⇒ دانلودِ MP3 (320 اولویت)."""
+    if not _FULLSONG_ON:
+        return None
+    _fa_rx = re.compile(r"[\u0600-\u06FF]")
+    t_all = [str(t or "").strip() for t in (titles or []) if str(t or "").strip()]
+    a_all = [str(a or "").strip() for a in (artists or []) if str(a or "").strip()]
+    if not t_all:
+        return None
+    t_fa = next((t for t in t_all if _fa_rx.search(t)), "")
+    a_fa = next((a for a in a_all if _fa_rx.search(a)), "")
+    t_lat = next((t for t in t_all if not _fa_rx.search(t)), t_all[0])
+    a_lat = next((a for a in a_all if not _fa_rx.search(a)), (a_all[0] if a_all else ""))
+    urls = _groq_find_song_pages(t_fa, a_fa, t_lat, a_lat, max_urls=_FS_GROQ_MAX_URLS)
+    if not urls:
+        return None
+    return _fullsong_web_full(t_all, a_all, tmpd, deadline, ref_dur, cancel, ref_soft, weak_sink,
+                              seed_urls=urls)
+
+
 def _fullsong_web_full(titles, artists, tmpd, deadline, ref_dur: float = 0.0, cancel=None, ref_soft: bool = False,
-                       weak_sink=None):
+                       weak_sink=None, seed_urls=None, allow_search: bool = True):
     """«نتیجهٔ اپل/شناسایی را ببر سرچ کن» ← فایلِ کاملِ آهنگ از وب.
 
     تضمینِ «نسخهٔ کامل بودن»:
@@ -70101,8 +70420,12 @@ def _fullsong_web_full(titles, artists, tmpd, deadline, ref_dur: float = 0.0, ca
       • اگر ffmpeg نصب باشد: مدتِ فایل بین ۵۵ ثانیه و سقفِ مجاز (دمو/تیزر رد می‌شود)
       • نامِ فایل/مسیر نباید نشانهٔ پیش‌نمایش/ریمیکس/لایو داشته باشد
       • نامِ آهنگ باید با عنوانِ خواسته‌شده بخواند (فازی/آوایی)
+      • کیفیتِ 320 همیشه بر 128 و 64 مقدم است
+
+    seed_urls: صفحه‌های آمادهٔ وب (خروجیِ لینک‌یابِ گروک) ⇒ بدونِ سرچِ موتور استفاده می‌شود.
 
     → (مسیرِ فایل، اسمِ آهنگ، خواننده، نامِ سایت) | None"""
+    global _FS_WEB_SEARCH_FAILS, _FS_WEB_SEARCH_LAST_FAIL
     if not _FULLSONG_ON:
         return None
     t_all, a_all = [], []
@@ -70170,40 +70493,66 @@ def _fullsong_web_full(titles, artists, tmpd, deadline, ref_dur: float = 0.0, ca
 
     def _hay_rel(_h):                 # با «هر» عنوان/خوانندهٔ شناخته‌شده (فارسی یا لاتین) بخواند کافی است
         return any(_fs_browser_hay_ok(_h, _ct, _an) for _ct in (q_titles[:4] or [_c0]) for _an in (a_all[:3] or [""]))
-    for q in queries[:2]:
-        if time.monotonic() > deadline - 14 or (cancel is not None and cancel.is_set()):
-            break
-        try:
-            with _ddgs_alt_names(t_all + a_all):     # املای دیگرِ نام‌ها هم در فیلترِ ربطِ DDGS پذیرفته شود
-                rows = _fam_web_search_music(q, 10)
-        except BaseException as e:         # CancelledError هم BaseException است
-            logger.info(f"[FULLSONG-WEB] سرچ خطا :: {_err_cause(e)}")
-            if "500" in str(e):            # Yahoo خطای 500 داد ⇒ دیگر روی آن ری‌ترای/کوئریِ بعدی نزن
-                break
-            rows = []
-        logger.info(f"[FULLSONG-WEB] «{q[:60]}» → {len(rows or [])} نتیجه")
-        for u, txt in (rows or []):
-            u = str(u or "").strip()
-            if not u or _fam_skip_host(u) or _blocked(u):
-                continue
-            if "archive.org" in _fam_host(u):        # آرشیو ⇒ کارِ _fullsong_ia (با چکِ مجوز)
+    _seeds = [str(u).strip() for u in (seed_urls or []) if str(u or "").strip()]
+    if _seeds:
+        # صفحه‌های واقعیِ برگشتی از لینک‌یابِ گروک ⇒ بدونِ سرچِ موتور (Yahoo/DDGS) باز می‌شوند
+        for u in _seeds:
+            if _fam_skip_host(u) or _blocked(u) or "archive.org" in _fam_host(u):
                 continue
             _k = _fs_url_key(u)
             if _k in _seen_pg:
                 continue
             _seen_pg.add(_k)
-            # ربط (مثل مسیر BROWSER): صفحهٔ نامربوط ۷ثانیهٔ بودجهٔ خواندنِ صفحه‌ها را می‌سوزاند و ۰ لینکِ صوتی می‌دهد
-            if _hay_rel(f"{txt} {_fam_up.unquote(u)}"):
-                urls.append((u, str(txt or "")[:200]))
-            else:
-                _junk_w.append((u, str(txt or "")[:200]))
-        if len(urls) >= 16:
-            break
-    if _junk_w:
-        logger.info(f"[FULLSONG-WEB] {len(_junk_w)} نتیجهٔ نامربوط کنار گذاشته شد: "
-                    + " | ".join(_fam_host(x[0]) for x in _junk_w[:5]))
-    if not urls and _junk_w:           # هیچ نتیجهٔ مرتبطی نبود ⇒ فقط چند تای اول از بی‌ربط‌ها (آخرین شانس)؛ دامنهٔ بلاک‌شده هرگز
-        urls = [x for x in _junk_w if not _fam_skip_host(x[0]) and not _blocked(x[0])][:4]
+            urls.append((u, ""))
+        logger.info(f"[FULLSONG-WEB] {len(urls)} صفحه از لینک‌یابِ گروک (بدونِ سرچِ موتور)")
+    else:
+        if not allow_search or _fs_web_search_broken():
+            logger.info("[FULLSONG-WEB] موتورِ سرچِ وب بلاک/بی‌ربط است ⇒ این موج رد شد "
+                        "(لینک‌یابِ گروک در موج ۲ اجرا می‌شود)")
+            return None
+        for q in queries[:2]:
+            if time.monotonic() > deadline - 14 or (cancel is not None and cancel.is_set()):
+                break
+            try:
+                with _ddgs_alt_names(t_all + a_all):     # املای دیگرِ نام‌ها هم در فیلترِ ربطِ DDGS پذیرفته شود
+                    rows = _fam_web_search_music(q, 10)
+            except BaseException as e:         # CancelledError هم BaseException است
+                logger.info(f"[FULLSONG-WEB] سرچ خطا :: {_err_cause(e)}")
+                if "500" in str(e):            # Yahoo خطای 500 داد ⇒ دیگر روی آن ری‌ترای/کوئریِ بعدی نزن
+                    break
+                rows = []
+            logger.info(f"[FULLSONG-WEB] «{q[:60]}» → {len(rows or [])} نتیجه")
+            for u, txt in (rows or []):
+                u = str(u or "").strip()
+                if not u or _fam_skip_host(u) or _blocked(u):
+                    continue
+                if "archive.org" in _fam_host(u):        # آرشیو ⇒ کارِ _fullsong_ia (با چکِ مجوز)
+                    continue
+                _k = _fs_url_key(u)
+                if _k in _seen_pg:
+                    continue
+                _seen_pg.add(_k)
+                # ربط (مثل مسیر BROWSER): صفحهٔ نامربوط ۷ثانیهٔ بودجهٔ خواندنِ صفحه‌ها را می‌سوزاند و ۰ لینکِ صوتی می‌دهد
+                if _hay_rel(f"{txt} {_fam_up.unquote(u)}"):
+                    urls.append((u, str(txt or "")[:200]))
+                else:
+                    _junk_w.append((u, str(txt or "")[:200]))
+            if len(urls) >= 16:
+                break
+        if _junk_w:
+            logger.info(f"[FULLSONG-WEB] {len(_junk_w)} نتیجهٔ نامربوط کنار گذاشته شد: "
+                        + " | ".join(_fam_host(x[0]) for x in _junk_w[:5]))
+        _had_rel = bool(urls)               # نتیجهٔ مرتبط داشت یا فقط بی‌ربط بود؟
+        if not urls and _junk_w:           # هیچ نتیجهٔ مرتبطی نبود ⇒ فقط چند تای اول از بی‌ربط‌ها (آخرین شانس)؛ دامنهٔ بلاک‌شده هرگز
+            urls = [x for x in _junk_w if not _fam_skip_host(x[0]) and not _blocked(x[0])][:4]
+        if _had_rel:
+            _FS_WEB_SEARCH_FAILS = 0
+            _FS_WEB_SEARCH_LAST_FAIL = 0.0
+        else:
+            _FS_WEB_SEARCH_FAILS += 1
+            _FS_WEB_SEARCH_LAST_FAIL = time.time()
+            logger.info(f"[FULLSONG-WEB] سرچِ وب ناموفق/نامربوط ({_FS_WEB_SEARCH_FAILS} بارِ پیاپی) ⇒ "
+                        "موج ۲ (لینک‌یابِ گروک) راه می‌افتد")
     urls.sort(key=_prio)
     if not urls:
         logger.info("[FULLSONG-WEB] هیچ لینکی از سرچ نیامد")
@@ -70284,14 +70633,15 @@ def _fullsong_web_full(titles, artists, tmpd, deadline, ref_dur: float = 0.0, ca
 
     def _ckey(c):
         # لینک‌های نام‌دار (نامِ فایل واقعی) همیشه قبل از هش‌های CDN (am-…mp3)؛ درونِ هر گروه ترتیبِ قبلی
+        # کیفیت: 320 همیشه بالاتر از 256/192/128/64 (امتیازِ _fs_quality_score)
         try:
             _mu = c[0]
-            _q = -_fam_quality(_mu)
+            _q = -_fs_quality_score(_mu)
             _h = 1 if _fs_hashed_name(_fam_fname_of(_mu) or "") else 0
             if _mu in _strong:
                 _fn = _fam_fname_of(_mu) or ""
                 _rank = 0 if _fam_name_matches(_fn, t_match) else (1 if _re320.search(str(_mu).lower()) else 2)
-                return (_h, 0, _rank, _q)
+                return (_h, 0, _q, _rank)          # کیفیت (320 بر 128/64) ⇒ سپس تطبیقِ نام
             return (_h, 1, 0, _q)
         except Exception:
             return (2, 2, 0, 0)
@@ -70340,7 +70690,7 @@ def _fullsong_web_full(titles, artists, tmpd, deadline, ref_dur: float = 0.0, ca
         if not fname:
             _rej(mu.rsplit("/", 1)[-1], "بدونِ نامِ فایل")
             continue
-        if _fullsong_bad_file(fname, _want_variant_w) or _fullsong_bad_file(low, _want_variant_w):
+        if _fullsong_bad_file(fname, _want_variant_w, t_all) or _fullsong_bad_file(low, _want_variant_w, t_all):
             _rej(fname, "ریمیکس/بی‌ربط (نامِ فایل)")
             continue
         if not _want_variant_w and _fs_cover_hit(fname, a_all):
@@ -70464,7 +70814,8 @@ def _fullsong_web_full(titles, artists, tmpd, deadline, ref_dur: float = 0.0, ca
 # سایت‌های اضافه با .env: FULL_SONG_DIRECT_SITES_EXTRA=a.com,b.ir  (باید سرچِ وردپرسیِ /?s= داشته باشند)
 _FS_DIRECT_SITES = tuple(dict.fromkeys(
     ("mokhtalefmusic.com", "golsarmusic.ir", "musicdel.ir", "musics-fa.com",
-     "upmusics.com", "rozmusic.com", "sevilmusics.com", "tinytunes.ir")
+     "upmusics.com", "rozmusic.com", "sevilmusics.com", "tinytunes.ir",
+     "shabamusic.com", "musicset.ir", "chamedon.com", "faazmusic.com")
     + tuple(d.strip().lower() for d in (os.environ.get("FULL_SONG_DIRECT_SITES_EXTRA", "") or "").split(",") if d.strip())))
 _FS_DIRECT_SKIP_RE = re.compile(
     r"/(?:tag|tags|category|categories|cat|page|author|feed|comments?|artist|singer|album|albums|genre|search)/"
@@ -70472,6 +70823,8 @@ _FS_DIRECT_SKIP_RE = re.compile(
 _FS_DIRECT_REMIX_RE = re.compile(r"remix|ریمیکس|میکس|گلچین|(?<![a-z])mix(?![a-z])", re.I)
 _FS_DIRECT_FEAT_RE = re.compile(r"(?:feat\.?|ft\.?|featuring)\s+([^)\]\[]+)", re.I)
 _FS_DIRECT_BUDGET_SEC = 22
+# سقفِ زمانیِ هر سایت (۴ کوئریِ نرمال‌شده/واریانتی نباید کلِ بودجه را بخورد)
+_FS_DIRECT_SITE_SEC = _env_int_simple("FULL_SONG_DIRECT_SITE_SEC", 16, 5, 60)
 # گروهِ آرشیوی/ریمیکس (در لاگ‌ها دیده شد: «gogoosh--5-remix(iran-music.com).mp3»). فقط وقتی کاربر ریمیکس/کاور/لایو خواسته جست‌وجو می‌شود
 # (برای درخواستِ عادی همهٔ پست‌هایشان به‌خاطرِ فیلترِ ریمیکس رد می‌شد و فقط یک ترد/درخواستِ اضافه می‌سوخت). tinytunes.ir و بقیهٔ
 # سایت‌های گروهِ اصلی اینجا تکرار نمی‌شوند. .env: FULL_SONG_DIRECT_ARCHIVE_SITES_EXTRA=a.com,b.ir
@@ -70633,14 +70986,17 @@ def _direct_fa_sites_fetch(artists, titles, clean_title, tmpd, deadline, ref_dur
 
     def _stop():
         return _stop_ev.is_set() or (cancel is not None and cancel.is_set())
-    fa_title = next((t for t in titles if _fa_rx.search(t)), "")
-    fa_artist = next((a for a in artists if _fa_rx.search(a)), "")
+    # نیم‌فاصله (\u200c) در «حسن شماعی‌زاده» ⇒ «حسن شماعی زاده» (وگرنه WP REST و /?s= مچ نمی‌شوند)
+    fa_title = next((_fs_norm_fa(t) for t in titles if _fa_rx.search(t)), "")
+    fa_artist = next((_fs_norm_fa(a) for a in artists if _fa_rx.search(a)), "")
+    queries = []
     if fa_title:
-        queries = [f"{fa_title} {fa_artist}".strip(), fa_title]
-        if clean_title not in queries:
-            queries.append(clean_title)
-    else:
-        queries = [clean_title]
+        # کامل → «نامِ خانوادگی + عنوان» → فقطِ عنوان (۳ کوئریِ حداکثر؛ بودجه نسوزد)
+        queries.extend(_fs_fa_variants(fa_title, fa_artist, 3))
+    if not queries:
+        queries.append(clean_title)
+    elif clean_title and clean_title not in queries:
+        queries.append(clean_title)          # نسخهٔ لاتین/تمیزِ عنوان (برای اسلاگِ سایت‌ها)
     queries = list(dict.fromkeys(q for q in queries if q))
     _a_out = artists[0] if artists else ""
     _t_out = titles[0] if titles else clean_title
@@ -70686,10 +71042,11 @@ def _direct_fa_sites_fetch(artists, titles, clean_title, tmpd, deadline, ref_dur
         posts = []
         wp_content = {}                 # لینکِ پست ← content.rendered از WP REST (بدونِ درخواستِ دومِ صفحه)
         _tpl = _FS_DIRECT_SEARCH_TPL.get(dom, "https://{dom}/?s={q}")
+        _site_dead = min(deadline - 8, time.monotonic() + _FS_DIRECT_SITE_SEC)
         for q in queries:
-            if time.monotonic() > deadline - 8 or _stop():
+            if time.monotonic() > _site_dead or _stop():
                 return None
-            rest = _fs_wp_rest_posts(dom, q, deadline)          # None ⇒ خطا/403/404/غیرJSON ⇒ /?s= قبلی
+            rest = _fs_wp_rest_posts(dom, q, _site_dead)          # None ⇒ خطا/403/404/غیرJSON ⇒ /?s= قبلی
             if rest:
                 found = {}
                 for it in rest:
@@ -70706,7 +71063,7 @@ def _direct_fa_sites_fetch(artists, titles, clean_title, tmpd, deadline, ref_dur
                     logger.info(f"[DIRECT-SITE] {dom}: WP REST ⇒ {len(posts)} پستِ مرتبط")
                     break
             st, page = _fam_get(_tpl.replace("{dom}", dom).replace("{q}", _upx.quote_plus(q)), timeout=6, referer=base,
-                                deadline=min(deadline, time.monotonic() + 6), tls=True)
+                                deadline=min(_site_dead, time.monotonic() + 6), tls=True)
             if st != 200 or not page:
                 continue
             posts = _posts(page, dom, base)
@@ -70737,7 +71094,7 @@ def _direct_fa_sites_fetch(artists, titles, clean_title, tmpd, deadline, ref_dur
                 fn = _fam_fname_of(mu) or ""
                 if not want_remix and _FS_DIRECT_REMIX_RE.search(_upx.unquote(mu)):
                     continue
-                if _fullsong_bad_file(fn, want_variant):      # کاربر کاور/لایو/ریمیکس خواسته ⇒ فقط preview/sample/demo/… رد می‌شود
+                if _fullsong_bad_file(fn, want_variant, titles):      # کاربر کاور/لایو/ریمیکس خواسته ⇒ فقط preview/sample/demo/… رد می‌شود
                     continue
                 if not want_variant and _fs_cover_hit(f"{_pt} {fn}", artists):
                     logger.info(f"[DIRECT-SITE] {dom} ✘ کاور/بازخوانی/اجرای دیگر: {fn[:60]!r}")
@@ -70750,8 +71107,9 @@ def _direct_fa_sites_fetch(artists, titles, clean_title, tmpd, deadline, ref_dur
                 urls.append(mu)
 
             def _rank(mu):
+                # کیفیتِ MP3 (320 همیشه بر 128 و 64 مقدم) ⇒ سپس تطبیقِ عبارتِ عنوان
                 n = _nz(_fam_fname_of(mu) or "") + _nz(mu)
-                return -((1 if re.search(r"(?<!\d)320(?!\d)", mu) else 0) + (1 if any(p in n for p in phrases) else 0))
+                return (-_fs_quality_score(mu), -(1 if any(p in n for p in phrases) else 0))
             urls.sort(key=lambda _u: (0 if _verd.get(_u) == "ok" else 1, _rank(_u)))   # فایل‌های دارای نامِ خواننده اول
             for mu in urls[:3]:
                 if time.monotonic() > deadline - 6 or _stop():
@@ -71131,6 +71489,8 @@ def _fullsong_fetch(names, persian_hint: bool = False, deadline: float = 0.0, ex
         _gate = {"done": 0, "hit": False}
         _gate_lock = _thr_fs.Lock()
         _gate_ev = _thr_fs.Event()
+        # پایانِ همهٔ موج‌ها (موج ۱ + موج ۲): fallbackِ مرورگر فقط بعد از آن شروع می‌شود
+        _waves_done = _thr_fs.Event()
         # cancel_event مشترکِ DIRECT-SITE / fa-music / FULLSONG-WEB: به‌محضِ انتخابِ فایلِ تأییدشده (یا پایانِ شکار) ست می‌شود
         _cancel = _thr_fs.Event()
         if ref_dur:
@@ -71163,7 +71523,12 @@ def _fullsong_fetch(names, persian_hint: bool = False, deadline: float = 0.0, ex
             # fallback: همان رشتهٔ اپل/دیزر/شزم در مرورگر — فقط بعد از تمام‌شدنِ DIRECT-SITE و FULLSONG-WEB بی‌نتیجه
             def _browser_fallback(d=_sub("br")):
                 _gate_ev.wait(timeout=max(1.0, deadline - time.monotonic() - 12))
+                if not _waves_done.wait(timeout=max(0.5, deadline - time.monotonic() - 6)):
+                    return None
                 if _gate.get("stop") or _cancel.is_set() or _gate["hit"] or _gate["done"] < 2:
+                    return None
+                if _fs_web_search_broken():
+                    logger.info("[BROWSER] موتورِ سرچِ وب بلاک/بی‌ربط است ⇒ fallbackِ مرورگر لغو شد")
                     return None
                 logger.info("[BROWSER] DIRECT-SITE و FULLSONG-WEB فایلی ندادند ⇒ fallback")
                 return _fullsong_browser_exact(_exact_titles, _exact_artists, d, deadline)
@@ -71179,7 +71544,7 @@ def _fullsong_fetch(names, persian_hint: bool = False, deadline: float = 0.0, ex
         _hunt_left = max(8.0, min(deadline - time.monotonic(), _FULLSONG_HUNT_SEC))
         # «با» استفاده نمی‌شود: خروجِ زودهنگام باید منتظرِ بقیهٔ آینده‌ها نماند
         # (shutdown(wait=True) دوباره همان انتظارِ طولانی را می‌ساخت).
-        _hex = _TPE(max_workers=len(_plan))
+        _hex = _TPE(max_workers=len(_plan) + 2)
         try:
             _futures = {}
             for _lbl, _fn in _plan:
@@ -71245,30 +71610,80 @@ def _fullsong_fetch(names, persian_hint: bool = False, deadline: float = 0.0, ex
                         "tag_title": _tt, "tag_artist": _ta, "dur": _dur}
 
             try:
-                for _f in _as_completed(_futures, timeout=_hunt_left):
-                    _lbl = _futures[_f]
+                from concurrent.futures import wait as _fut_wait
+                _pending = set(_futures)
+                _deadline_all = _t_start + _hunt_left
+                _win = None
+
+                def _handle(_f):
+                    """نتیجهٔ یک آینده ← خروجیِ قابل‌ارسال یا None (نتیجهٔ fallback در _fb می‌رود)."""
+                    _lbl = _futures.get(_f, "")
                     try:
                         res = _f.result()
                     except BaseException as e:      # CancelledError هم BaseException است
                         logger.warning(f"[FULLSONG] {_lbl.split()[0]} خطا :: {_err_cause(e) or type(e).__name__}")
-                        continue
+                        return None
                     if not res:
-                        continue
+                        return None
                     _src_l = res[3] if len(res) >= 4 else _lbl
                     _tri, _cf, _why = _triage(res, _lbl)
                     if _tri == "drop":
                         logger.info(f"[FULLSONG] ✘ {_src_l}: {_why}")
-                        continue
+                        return None
                     if _tri == "fb":
                         _fb.append((_FS_CONF_RANK.get(_cf, 2), len(_fb), res, _lbl))
                         logger.info(f"[FULLSONG] ≈ {_src_l}: "
                                     f"{(_why + ' ⇒ ') if _why else 'خواننده در نامِ فایل/تگ تأیید نشد ⇒ '}"
                                     f"فقط fallback ({_cf})؛ منتظرِ نسخهٔ بهتر")
-                        continue
-                    _out = _accept(res, _lbl)
-                    if _out:
-                        _cancel.set()          # بقیهٔ تردها (DIRECT-SITE / fa-music / FULLSONG-WEB) همین حالا متوقف شوند
-                        return _out
+                        return None
+                    try:
+                        return _accept(res, _lbl)
+                    except Exception as e:
+                        logger.info(f"[FULLSONG] خواندنِ نتیجه خطا :: {_err_cause(e) or type(e).__name__}")
+                        return None
+
+                def _drain(_futs, _timeout):
+                    """آینده‌های تمام‌شده ⇒ بررسی؛ خروجیِ برنده در _win."""
+                    nonlocal _win
+                    if not _futs:
+                        return set()
+                    _done, _nd = _fut_wait(list(_futs), timeout=max(0.2, float(_timeout or 0)))
+                    for _f in _done:
+                        _o = _handle(_f)
+                        if _o and _win is None:
+                            _win = _o
+                    return set(_done)
+
+                # ── موج ۱ (موازی، سقفِ کوتاه): DIRECT-SITE + FULLSONG-WEB ───────
+                _w1 = min(float(_FS_WAVE1_SEC), max(1.0, _deadline_all - time.monotonic()))
+                logger.info(f"[FULLSONG] موج ۱ (سقفِ {_w1:.0f}s): سرچِ مستقیمِ سایت‌های موزیک + وب")
+                _pending -= _drain(_pending, _w1)
+                if _win:
+                    _cancel.set()          # بقیهٔ تردها متوقف شوند
+                    return _win
+                # ── موج ۲: لینک‌یابِ گروک ⇒ اسکرپِ موازیِ صفحه‌های واقعیِ وب ────
+                if (not _cancel.is_set()) and time.monotonic() < _deadline_all - 10:
+                    try:
+                        _f2 = _hex.submit(lambda d=_sub("wg"): _fullsong_groq_pages(
+                            titles, artists, d, deadline, ref_dur, _cancel, ref_soft, _weak_sink))
+                        _futures[_f2] = "وب (لینک‌یابِ گروک)"
+                        _pending.add(_f2)
+                    except Exception as e:
+                        logger.info(f"[FULLSONG] موج ۲ شروع نشد :: {_err_cause(e)}")
+                    _w2 = min(float(_FS_WAVE2_SEC), max(1.0, _deadline_all - time.monotonic()))
+                    logger.info(f"[FULLSONG] موج ۲: لینک‌یابِ گروک ⇒ اسکرپِ موازیِ صفحه‌های وب (سقفِ {_w2:.0f}s)")
+                    _pending -= _drain(_pending, _w2)
+                    if _win:
+                        _cancel.set()
+                        return _win
+                _waves_done.set()
+                # ── باقیِ موج ۱ (fa-music / آرشیو / مرورگر) تا پایانِ بودجه ─────
+                while _pending and _win is None and time.monotonic() < _deadline_all:
+                    _t = max(0.5, _deadline_all - time.monotonic())
+                    _pending -= _drain(_pending, min(_t, 3.0))
+                if _win:
+                    _cancel.set()
+                    return _win
             except Exception as e:
                 logger.info(f"[FULLSONG] پایانِ بودجه: {_err_cause(e) or type(e).__name__}")
             # weakهایی که future‌شان قبل از پایانِ بودجه برنگشت ولی دانلود/تأییدِ مدت شده بودند (weak_sink)
@@ -71303,6 +71718,7 @@ def _fullsong_fetch(names, persian_hint: bool = False, deadline: float = 0.0, ex
             _cancel.set()                      # شکار تمام شد ⇒ ترد‌های پس‌زمینه دیگر دانلود/سرچِ تازه شروع نکنند
             _gate["stop"] = True               # fallbackِ مرورگر بعد از پایانِ شکار دیگر شروع نشود
             _gate_ev.set()
+            _waves_done.set()
             _hex.shutdown(wait=False)          # بقیهٔ آینده‌ها کشته نمی‌شوند ولی منتظرشان نمی‌مانیم
         logger.info(f"[FULLSONG] منبع پیدا نشد برای {artists[:1]}/{titles[:1]}")
         return None
