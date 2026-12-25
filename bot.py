@@ -30694,6 +30694,137 @@ def _web_enrich(query: str, res: list) -> list:
     return out
 
 
+# ──────────────────────────────────────────────────────────────────────────────
+# فالبکِ سرچِ وب با سرچِ داخلیِ Groq (بدونِ کلیدِ APIِ جدید)
+# وقتی موتورهای معمولی (ddg/bing/yahoo/searxng/gnews) روی این IP صفر نتیجه دادند — یا در حالت fresh
+# فقط خبرِ قدیمی برگشت — با همان کلاینت/کلیدِ Groq یک سرچِ کوتاه زده می‌شود تا نتیجهٔ واقعی و تازهٔ وب
+# با URL و تاریخِ واقعی برگردد. شرطِ ضدتوهم: بدونِ executed_tools ⇒ هیچ نتیجه‌ای پذیرفته نمی‌شود.
+# ──────────────────────────────────────────────────────────────────────────────
+_WEB_GROQ_ON = (os.environ.get("WEB_GROQ_FALLBACK", "1") or "1").strip().lower() not in ("0", "false", "off", "no")
+_WEB_GROQ_TIMEOUT = _env_float("WEB_GROQ_TIMEOUT_SEC", 8.0)
+_WEB_GROQ_MAX_AGE_DAYS = _env_int_simple("WEB_GROQ_MAX_AGE_DAYS", 2, 1, 30)
+_WEB_GROQ_MODEL = (os.environ.get("WEB_GROQ_MODEL", "") or "openai/gpt-oss-120b").strip()
+_WEB_GROQ_MODELS = tuple(dict.fromkeys(
+    [m for m in ([_WEB_GROQ_MODEL] + list(GROQ_WEB_MODELS or []) + ["openai/gpt-oss-120b", "openai/gpt-oss-20b"]) if m]))
+_WEB_GROQ_PROMPT = """You MUST use the web search tool and report REAL web pages.
+
+Query: {query}
+
+Find up to {n} web pages that answer this query with REAL, current information (today's prices, latest news, current versions).
+- Output ONLY URLs and facts you literally saw in the search results or in a page you opened. NEVER invent a URL, a price or a date from memory.
+- Prefer authoritative and up-to-date sources (official shops, price-comparison and reference sites, major news sites).
+- If the page shows a date (publication or update date), put that exact date in "date" as YYYY-MM-DD. If you do not see a date, leave "date" empty.
+- Answer ONLY with a JSON array of objects, no prose, no markdown fence:
+  [{{"title": "<page title>", "url": "https://...", "snippet": "<one short factual line, with the number/date if shown>", "date": "YYYY-MM-DD"}}]
+- If you found nothing usable, answer exactly: []"""
+
+
+def _web_groq_rows(content: str) -> list:
+    """متنِ مدل ← فهرستِ ردیف‌های نتیجه ({title, body, href, date})."""
+    txt = _ai_strip_think(str(content or ""))
+    arr = None
+    m = re.search(r"\[.*\]", txt, re.S)
+    if m:
+        try:
+            arr = _json_loads(m.group(0))
+        except Exception:
+            arr = None
+    if not isinstance(arr, list):
+        return []
+    out = []
+    for it in arr:
+        if isinstance(it, str):
+            u = it.strip()
+            if u.startswith("http"):
+                out.append({"title": u, "body": "", "href": u, "date": "", "source": "groq"})
+            continue
+        if not isinstance(it, dict):
+            continue
+        u = str(it.get("url") or it.get("href") or it.get("link") or "").strip()
+        if not u.startswith("http"):
+            continue
+        d = str(it.get("date") or "").strip()
+        if not re.match(r"^\d{4}-\d{2}-\d{2}$", d):
+            d = ""
+        out.append({"title": str(it.get("title") or u)[:200],
+                    "body": str(it.get("snippet") or it.get("body") or it.get("description") or "")[:400],
+                    "href": u, "date": d, "source": "groq"})
+    return out
+
+
+def _search_web_groq(query: str, max_results: int = 6, fresh: bool = False) -> list:
+    """فالبکِ سرچِ وب با Groq (browser_search) → ردیف‌های نتیجه (هم‌فرمتِ بقیهٔ موتورها) یا []."""
+    if not _WEB_GROQ_ON:
+        return []
+    q = re.sub(r"\s+", " ", str(query or "")).strip()
+    if len(q) < 3 or not _ai_keys_of("groq"):
+        return []
+    t0 = time.time()
+    _n = max(1, min(int(max_results or 6), 10))
+    prompt = _WEB_GROQ_PROMPT.format(query=q[:300], n=_n)
+    for model in _WEB_GROQ_MODELS:
+        slot = _next_ai_slot("groq")
+        if not slot:
+            break
+        _, key = slot
+        try:
+            r = _ai_http_post("groq", key, model, [{"role": "user", "content": prompt}], 1200, 0.1,
+                              (4, max(4.0, _WEB_GROQ_TIMEOUT - 4.0)), vision=False, search_web=True)
+        except BaseException as e:
+            logger.info(f"[WEB-GROQ] {model} خطا :: {_err_cause(e)}")
+            continue
+        if getattr(r, "status_code", 0) != 200:
+            logger.info(f"[WEB-GROQ] {model} HTTP {getattr(r, 'status_code', 0)}")
+            continue
+        try:
+            msg = ((r.json() or {}).get("choices") or [{}])[0].get("message") or {}
+        except Exception:
+            msg = {}
+        content = _ai_strip_think(str(msg.get("content") or ""))
+        _tools = msg.get("executed_tools")
+        if not len(_tools or []):
+            # ابزارِ سرخ اجرا نشد ⇒ هر URLی که مدل داده از حافظه است ⇒ پذیرفته نمی‌شود (شرطِ ضدتوهم)
+            logger.info(f"[WEB-GROQ] {model}: ابزارِ جستجو اجرا نشد ⇒ نتیجه‌ای پذیرفته نشد ({time.time() - t0:.1f}s)")
+            return []
+        rows = _web_groq_rows(content)[:_n]
+        logger.info(f"[WEB-GROQ] {len(rows)} نتیجه ({time.time() - t0:.1f}s)")
+        if rows:
+            return rows
+    return []
+
+
+def _web_groq_wanted(named: list, fresh: bool, allow_fallback: bool, query: str) -> bool:
+    """آیا فالبکِ Groq لازم است؟ (موتورها صفر دادند / فقط خبرِ قدیمی آمد)"""
+    if not allow_fallback or not _WEB_GROQ_ON:
+        return False
+    if re.search(r"(?i)\bsite:", query or ""):
+        return False
+    if not _ai_keys_of("groq"):
+        return False
+    keys = {k for k, l in (named or []) if l}
+    if not keys:
+        return True                                     # هیچ موتوری چیزی نداد
+    if not fresh:
+        return False
+    _web_keys = {"ddg", "bing", "yahoo", "searxng", "bing-html", "bing-reader", "ddg-html", "mojeek", "gemini", "groq"}
+    if keys & _web_keys:
+        return False                                    # نتیجهٔ وبِ مستقیم هست ⇒ فالبک لازم نیست
+    # فقط خبرِ قدیمی از ddg-news/gnews/feeds آمد ⇒ اگر همهٔ تاریخ‌ها از ۲ روز پیش بیشتر است ⇒ فالبکِ Groq
+    _cut = time.time() - _WEB_GROQ_MAX_AGE_DAYS * 86400
+    for _k, l in (named or []):
+        for r in (l or []):
+            d = str(r.get("date") or "")
+            if not d:
+                continue
+            try:
+                ts = datetime.strptime(d, "%Y-%m-%d").timestamp()
+            except Exception:
+                continue
+            if ts >= _cut:
+                return False                            # تازه هست ⇒ فالبک لازم نیست
+    return True
+
+
 def _search_web_run(query: str, max_results: int, fresh: bool, event: bool, allow_fallback: bool = True) -> list:
     """یک بار جستجوی واقعی (بدون کش). چند منبع هم‌زمان؛ SearXNG با «سایهٔ» فالبک؛ خروجی با RRF ادغام می‌شود."""
     from concurrent.futures import wait, FIRST_COMPLETED
@@ -30817,6 +30948,15 @@ def _search_web_run(query: str, max_results: int, fresh: bool, event: bool, allo
         logger.warning(f"[WEB] خطا در انتظار نتایج: {_err_cause(e)}")
     _gstop.set()
     named = [(k, l) for k, f in jobs.items() for l in [_res(f)] if l]
+    # ── فالبکِ Groq: موتورهای معمولی صفر دادند (یا فقط خبرِ قدیمی) ⇒ یک سرچِ کوتاهِ وب با Groq
+    if _web_groq_wanted(named, fresh, allow_fallback, query):
+        try:
+            _gr = _search_web_groq(query, max_results, fresh)
+        except Exception as _ge:
+            logger.info(f"[WEB-GROQ] خطا :: {_err_cause(_ge)}")
+            _gr = []
+        if _gr:
+            named.append(("groq", _gr))
     if fresh:
         # تازه‌ترین تاریخ اول (نتایج بی‌تاریخ آخر). نتایج بی‌تاریخ از روی متنشان تاریخ می‌گیرند (شمسی هم). ادغام با سهمیهٔ
         # «نتیجهٔ اولِ هر موتور» تا خبر انگلیسیِ تازه (bing-en/gnews-en) قبل از مرتب‌سازی تاریخ حذف نشود؛ نتایجِ صفرِ‌ربط کنار می‌روند.
@@ -30827,6 +30967,10 @@ def _search_web_run(query: str, max_results: int, fresh: bool, event: bool, allo
             if len(keep) >= 3:
                 pool = keep
         res = sorted(pool, key=lambda x: x.get("date") or "", reverse=True)[:limit]
+        if any(r.get("source") == "groq" for r in pool):      # نتیجهٔ وبِ مستقیمِ Groq جلوتر از خبرِ تاریخ‌دار
+            _g = sorted([r for r in pool if r.get("source") == "groq"], key=lambda x: x.get("date") or "", reverse=True)
+            _o = sorted([r for r in pool if r.get("source") != "groq"], key=lambda x: x.get("date") or "", reverse=True)
+            res = (_g + _o)[:limit]
     elif event:
         pool = _web_fuse(named, limit * 2, qt)
         res = sorted(pool, key=lambda r: not _web_is_event_hit(r))[:limit]      # مرتبط‌ها اول (مرتب‌سازی پایدار)
@@ -36460,6 +36604,10 @@ _COLLOQUIAL_FINAL = ("یادآوری لحن: فارسی محاوره‌ای و �
 # ============================================================
 _CHAT_LEAN_ON = os.environ.get("CHAT_LEAN_PROMPT", "1").strip().lower() not in ("0", "false", "off", "no")
 _CHAT_LEAN_CARD_RULES = os.environ.get("CHAT_LEAN_CARD_RULES", "0").strip().lower() in ("1", "true", "on", "yes")
+# مسیرِ «بازار» (قیمت/داده‌محور) هم پرامپتِ لاغر می‌گیرد: این مسیر فقط باید نتایجِ ابزارها را جمع‌بندی کند،
+# پس کارتِ خودشناسی، قوانینِ کد/عکس و فهرستِ توانایی‌ها (≈۱۲ کاراکتر از پرامپت) حذف می‌شوند ⇒ پاسخ ۲-۳ برابر سریع‌تر.
+# خاموش: MARKET_LEAN_PROMPT=0
+_MARKET_LEAN_ON = os.environ.get("MARKET_LEAN_PROMPT", "1").strip().lower() not in ("0", "false", "off", "no")
 
 _LEAN_RTL = (
     "زبان: جواب یک‌دست فارسی؛ حروف لاتین را با فارسی قاطی نکن و معادل لاتینِ واژه را پشتش نیاور («خوبه (good)»)؛ "
@@ -37057,6 +37205,8 @@ def ask_chand_ai(
                     {"role": "user", "content": _OCR_PROMPT, "images": images}]
         _gem_web_now = bool(_gem_web and provider == "gemini")    # جمینی روی مسیر وب (با نتایج DDG/بینگ)
         _lean = bool(_CHAT_LEAN_ON and route == "chat" and not images and not _gem_web_now)   # گپ عادی ⇒ پرامپتِ لاغر
+        # مسیرِ بازار ⇒ پرامپتِ لاغرِ داده‌محور (بخش‌های غیرمرتبطِ کارتِ ربات/کد/عکس هرس می‌شوند)
+        _mkt_lean = bool(_MARKET_LEAN_ON and route == "market" and not images)
         use_chat_persona = route == "chat" or _gem_web_now or (route == "market" and provider != "groq")
         pkey = "ai_personality_openrouter" if use_chat_persona else "ai_personality"
         personality = render_text(pkey) or _AI_PERSONALITY_DEFAULT
@@ -37081,7 +37231,8 @@ def ask_chand_ai(
                         _live_cache["c"] = live
                 _lv = _live_cache["c"]
             # قالب 6بخشی تحلیل فقط وقتی کاربر تحلیل/پیش‌بینی/خرید و فروش خواسته؛ قوانین جستجوی وب فقط وقتی وب لازم است
-            _kn = _BOT_KNOWLEDGE if (not compact and _market_wants_analysis(user_text)) else _BOT_KNOWLEDGE_LITE
+            # مسیرِ لاغرِ بازار ⇒ دانشِ «کامل» (۵.۳KB) به «لایت» (۳.۸KB) می‌رسد؛ خودِ قوانینِ داده/لحن/حریم حفظ می‌شوند.
+            _kn = _BOT_KNOWLEDGE if (not compact and not _mkt_lean and _market_wants_analysis(user_text)) else _BOT_KNOWLEDGE_LITE
             if provider == "groq":
                 _wr = _GROQ_WEB_RULES if (_web_wanted or (web and GROQ_WEB_MODELS)) and not compact else ""
                 if _wr and intent.get("fresh"):
@@ -37102,17 +37253,22 @@ def ask_chand_ai(
         _sty_top = _ai_style_block(user_id, "fa", text=user_text)
         if _sty_top:
             system = _sty_top + "\n\n" + system
-        system = (_LEAN_RTL if _lean else _AI_RTL_RULE) + "\n\n" + system          # قاعدهٔ راست‌به‌چپ: اولِ پرامپت
+        system = ((_LEAN_RTL if (_lean or _mkt_lean) else _AI_RTL_RULE) + "\n\n" + system)   # قاعدهٔ راست‌به‌چپ: اولِ پرامپت
         if _lean:
             system += _chat_lean_mid(user_text, bool(reply_ctx), user_id, bool(compact))
             if _st_on and not compact:
                 system += "\n\n" + _feature_status_simple()
                 if _st_note == "sent":
                     system += ("\nمالک ربات همین را پرسید و گزارش فنی دقیق همین الان در پیوی خودش فرستاده شد؛ "
-                               "در جواب گروه فقط وضعیت ساده را بگو و اضافه کن که جزئیات دقیق را در پیوی فرستادی. جزئیات فنی را در گروه نگو.")
+                               "در جواب گروه فقط وضعیت ساده را بگو و اضافه کن که جزئیات دقیق در پیوی فرستادی. جزئیات فنی را در گروه نگو.")
                 elif _st_note == "fail":
                     system += ("\nمالک ربات جزئیات دقیق را خواسته ولی ارسال به پیوی نشد؛ وضعیت ساده را بگو و بگو "
                                "یک‌بار ربات را در پیوی /start کند تا جزئیات را بفرستی. جزئیات فنی را در گروه نگو.")
+        elif _mkt_lean:
+            # مسیرِ بازارِ داده‌محور ⇒ فقط بخش‌های لازم (صداقت/لحن/تاریخ/نتایجِ ابزارها).
+            # کارتِ خودشناسی، فهرستِ توانایی‌ها، قوانینِ کد/عکس و قوانینِ مخصوصِ ربات اینجا بی‌ربط‌اند و حذف می‌شوند.
+            if _st_on and not compact:
+                system += "\n\n" + _feature_status_simple()
         else:
             system += "\n\n" + _AI_SCOPE_RULE
             try:
@@ -37180,8 +37336,8 @@ def ask_chand_ai(
             system += "\n\n" + _GC_MK
         if not images and (web_ctx or route == "market" or _gem_web_now):
             system += "\n\n" + _WEB_TONE_FINAL           # آخرین چیزی که مدل می‌بیند، نه متن رسمی نتایج جستجو
-        system += "\n\n" + (_LEAN_HONESTY if _lean else _AI_HONESTY_RULE)
-        system += "\n\n" + (_LEAN_COLLOQUIAL_FINAL if _lean else _COLLOQUIAL_FINAL)
+        system += "\n\n" + (_LEAN_HONESTY if (_lean or _mkt_lean) else _AI_HONESTY_RULE)
+        system += "\n\n" + (_LEAN_COLLOQUIAL_FINAL if (_lean or _mkt_lean) else _COLLOQUIAL_FINAL)
         # استایلِ حرف زدنِ خودِ کاربر (پنل «نخود») — روی همهٔ مدل‌ها یکسان؛ آخرین چیزی که مدل می‌بیند
         _sty_blk = _ai_style_block(user_id, "fa", text=user_text)
         if _sty_blk:
@@ -37245,7 +37401,7 @@ def ask_chand_ai(
         _ex = len(web_ctx or "") + len(sports_ctx or "") + len(weather_ctx or "")
         _psz.clear()
         _psz.update(sys=max(0, len(system) - len(_gcv) - _ex), mem=len(_gcv), hist=_hsz(_hist_l), extra=_ex,
-                    user=len(user_content), plain=_plain, lean=_lean)
+                    user=len(user_content), plain=_plain, lean=bool(_lean or _mkt_lean))
         msgs = [{"role": "system", "content": system}] + _hist_l + [_um]
         return msgs
 
@@ -54593,9 +54749,27 @@ _WEBPIC_LOCK = threading.Lock()
 _WEBPIC_AFTER_CAP = "📌 تصویر مرتبط از پینترست"
 _WEBPIC_LANG_RE = re.compile(
     r"(?:اسم|نام)\s*(?:ش\w*\s*)?(?:رو\s*)?(?:به\s*)?(?:لاتین|انگلیسی|انگلیس|فرانسه|عربی|ترکی|آلمانی)|"
-    r"(?:لاتین|انگلیسی|فینگلیش)(?:ش|شو|شم|ه)?\b|به\s*(?:لاتین|انگلیسی|فارسی|عربی|ترکی|فرانسه)|"
+    r"(?:لاتین|انگلیسی|انگلیس|فینگلیش)(?:ش|شو|شم|ه)?\b|به\s*(?:لاتین|انگلیسی|فارسی|عربی|ترکی|آلمانی)|"
     r"معنی|معنا(?:ش|یش)|ترجمه|املا|تلفظ|چطور\s*نوشته|چجوری\s*نوشته|یعنی\s*چ[یه]|\bmeaning\b|\btranslate\b|\bspelling\b",
     re.I)
+# موضوع‌هایی که عکسشان بی‌فایده است (قیمت/ارز/طلا/رمزارز) ⇒ بدونِ هیچ تماسِ AI رد می‌شوند.
+# قبلاً تشخیصش فقط داخلِ پرامپتِ مدل بود ⇒ یعنی برای «قیمت آیفون ۱۳ چنده» یک تماسِ AI (و تایم‌اوتِ آن) لازم می‌شد.
+_WEBPIC_NOPIC_RE = re.compile(
+    r"قیمت|بهای|تومان|تومن|ریال|دلار|یورو|پوند|سکه|طلا|بنس|تتر|بیت ?کوین|شبه ?بیت ?کوین|ارز دیجیتال|کریپتو|"
+    r"(?:نرخ|ارزش)\s*(?:روز|دلار|تومان|ارز|بازار)"
+    r"|\b(?:toman|rial|dollar|usd|eur|gold|crypto)\b", re.I)
+# مهلتِ تصمیمِ «عکس لازم است؟» (فقط مدلِ سبک، فقط lite/سریع) — کلِ کارِ webpic نباید از ~۳.۵ ثانیه رد شود
+_WEBPIC_AI_TIMEOUT = _env_float("PIN_WEB_IMAGE_AI_TIMEOUT", 3.5)
+# سقفِ انتظارِ جوابِ متنی برای آماده‌شدنِ عکس (جوابِ متنی نباید معطلِ عکس بماند)
+_WEBPIC_ANSWER_WAIT_SEC = _env_float("PIN_WEB_IMAGE_ANSWER_WAIT_SEC", 0.5)
+
+
+def _webpic_no_pic(question: str, web_q: str = "") -> str:
+    """دلیلِ ردِ سریعِ عکس (قیمت/ارز/…)؛ '' = موضوعِ دیدنی هست ⇒ ادامه."""
+    blob = f"{question or ''} {web_q or ''}"
+    if _WEBPIC_NOPIC_RE.search(blob):
+        return "قیمت/ارز (عکس بی‌فایده)"
+    return ""
 
 _WEBPIC_QUERY_PROMPT = """You pick ONE Pinterest search phrase for a picture that illustrates the topic of an answer a Persian Telegram bot is about to give after searching the web.
 Input: the user's question (Persian, English or Finglish), maybe the web-search query the bot used, maybe the text of the message the user replied to.
@@ -54671,6 +54845,10 @@ def _webpic_query(question: str, web_q: str = "", reply_ctx: str = "", hist=None
         return _wp_hit
     if _WEBPIC_LANG_RE.search(question):               # سؤال زبانی (اسم لاتین/ترجمه/معنی/املا) = عکس بی‌معنی
         return ""
+    _np = _webpic_no_pic(question, web_q)              # قیمت/ارز ⇒ بدونِ تماسِ AI رد شو
+    if _np:
+        logger.info(f"[WEBPIC] {_np} ⇒ بدونِ تماسِ AI رد شد")
+        return ""
     block = f"User question: {question[:300]}"
     if web_q:
         block += f"\nWeb search query: {web_q}"
@@ -54678,8 +54856,10 @@ def _webpic_query(question: str, web_q: str = "", reply_ctx: str = "", hist=None
         block += f"\nReplied-to message: {snip}"
     if hsn:
         block += f"\nRecent conversation (oldest first): {hsn}"
-    # هر تلاش حداقل 4.5 ثانیه (قبلاً 3 ثانیه بود و Gemini لایت بارها تایم‌اوت می‌داد ← «عکس لازم نیست» بدون سرچ پینترست)
-    d = _ai_light_json(_WEBPIC_QUERY_PROMPT, block, 10.0, max_tokens=80, per_min=4.5, per_frac=0.45)
+    # تصمیمِ «عکس لازم است؟» ⇒ فقط مدلِ سبک/کم‌تأخیر (lite) و با سقفِ ~۳.۵ ثانیه:
+    # light=True ⇒ تایم‌اوت/شلوغی فقط «کول‌داونِ سبک» می‌سازد و مدل‌های اصلیِ عامل (3.6/3.8) را سالم نگه می‌دارد.
+    d = _ai_light_json(_WEBPIC_QUERY_PROMPT, block, _WEBPIC_AI_TIMEOUT, max_tokens=80, per_min=1.2, per_frac=0.35,
+                       light=True)
     if isinstance(d, dict):
         q = str(d.get("query") or "")
     else:
@@ -54775,6 +54955,10 @@ def _webpic_begin(question: str, web_q: str = "", reply_ctx: str = "", hist=None
     # آموزش/تنظیمات/«سرچ کن مسیرش»: عکسِ تصادفیِ پینترست گمراه‌کننده است
     if _WEBPIC_HOWTO_RE.search(f"{question} {web_q}") or _web_is_again(question):
         return
+    _np = _webpic_no_pic(question, web_q)          # قیمت/ارز ⇒ بدونِ تماسِ AI و بدونِ کول‌داونِ مدل‌ها
+    if _np:
+        logger.info(f"[WEBPIC] بدونِ تماسِ AI رد شد: {_np} | {question[:50]!r}")
+        return
     brand = _webpic_brand(f"{question} {web_q}")
     if brand and _WEBPIC_LATEST_RE.search(question or ""):
         ctx["latest"] = brand                        # بعد از آماده‌شدن جواب انتخاب می‌شود
@@ -54801,7 +54985,8 @@ def _webpic_take(timeout: "float | None" = None, reply: str = "") -> "dict | Non
         return None
     ctx["taken"] = True
     try:
-        res = fut.result(timeout=_WEBPIC_WAIT_SEC if timeout is None else timeout)
+        # جوابِ متنی نباید معطلِ عکس بماند ⇒ سقفِ انتظارِ پیش‌فرض ۰.۵ ثانیه (اگر عکس آماده نبود، بعداً خودش می‌آید)
+        res = fut.result(timeout=(_WEBPIC_ANSWER_WAIT_SEC if timeout is None else timeout))
     except Exception as e:
         logger.info(f"[WEBPIC] عکس به‌موقع آماده نشد؛ فقط متن | {type(e).__name__}")
         return None
@@ -64627,6 +64812,10 @@ def _ai_light_json(system_prompt: str, user_block: str, timeout: float, max_toke
                     # 503 «high demand»: مدلِ شلوغ 45 ثانیه کنار برود تا پیام بعدی دوباره 3 ثانیه رویش نسوزد
                     if provider == "gemini" and r.status_code in (503, 504) and not light:
                         _llm_slow_mark(provider, model, f"HTTP {r.status_code} (شلوغ)")
+                    elif light:
+                        # کارِ سبک/فرعی (مثل webpic) ⇒ فقط کول‌داونِ سبک؛ مدلِ اصلیِ عامل نباید قربانیِ یک کارِ اختیاری شود
+                        _LIGHT_CD[(provider, model)] = time.time() + 45
+                        _why.append(f"{provider}/{model}: HTTP {r.status_code} ⇒ فقط کول‌داونِ سبک")
                     else:
                         _ai_cd_set((provider, model), (45 if r.status_code == 503 else _AI_BUSY_SEC), f"HTTP {r.status_code} (شلوغ)")
                 else:
@@ -66992,10 +67181,30 @@ def _rich_build(reply: str, buttons: list, question: str = "") -> str:
     return out if len(out) < 30000 else ""
 
 
+def _dev_rich_out(method: str, body: str, chat_id, dt: float = 0.0):
+    """پیامِ ریچ را در ردگیریِ dev ثبت کن (تا متنِ نهاییِ جواب در گزارش دیده شود، نه فقط «▰▱▱»)."""
+    try:
+        tr = _DEV_CUR.get()
+        if tr is None or tr.done:
+            return
+        txt = ""
+        try:
+            txt = _rich_plain(body) if isinstance(body, str) else ""
+        except Exception:
+            txt = ""
+        txt = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", txt)).strip()
+        if not txt:
+            txt = re.sub(r"<[^>]+>", " ", str(body or "")).strip()
+        tr.add_out(method, txt[:1500], chat_id, dt)
+    except Exception:
+        pass
+
+
 def _rich_send(msg, wait_msg, rich_html: str, image_url: str = ""):
     """پیامِ ریچ را روی پیامِ انتظار ویرایش می‌کند یا تازه می‌فرستد → message_id یا None (فراخوان پیامِ معمولی می‌فرستد)."""
     if not rich_html or time.time() < _RICH_OFF_UNTIL[0]:
         return None
+    _t_rich = time.perf_counter()
     variants = ([f'<img src="{html.escape(image_url, quote=True)}"/>' + rich_html] if image_url else []) + [rich_html]
     base = {"chat_id": msg.chat.id}
     for body in variants:
@@ -67017,10 +67226,12 @@ def _rich_send(msg, wait_msg, rich_html: str, image_url: str = ""):
                     except Exception:
                         pass
                 logger.info(f"[RICH] ✅ {method} len={len(body)} img={bool(image_url and body is variants[0])}")
+                _dev_rich_out(method, body, msg.chat.id, time.perf_counter() - _t_rich)
                 return mid or getattr(wait_msg, "message_id", None)
             except Exception as e:
                 code = getattr(e, "error_code", None)
                 logger.info(f"[RICH] {method} نشد: {_err_cause(e)}")
+                _dev_rich_out(method, f"[RICH] {method} نشد: {_err_cause(e)}", msg.chat.id, time.perf_counter() - _t_rich)
                 if code == 429:
                     return None
                 if method == "sendRichMessage" and code in (404, 405):       # سرورِ Bot API قدیمی است ⇒ ۶ ساعت امتحان نکن
@@ -70345,19 +70556,21 @@ def _groq_find_song_pages(title_fa, artist_fa, title, artist, max_urls: int = 8)
         if getattr(r, "status_code", 0) != 200:
             logger.info(f"[FULLSONG-GROQ] {model} HTTP {getattr(r, 'status_code', 0)}")
             continue
+        # پاسخِ سالمِ ۲۰۰ ⇒ فالبکِ مدلِ بعدی (gpt-oss-20b) اجرا نمی‌شود؛ فقط خطای شبکه/۵xx/۴۲۹ به آن می‌رسد
         try:
             msg = ((r.json() or {}).get("choices") or [{}])[0].get("message") or {}
         except Exception:
             msg = {}
         content = _ai_strip_think(str(msg.get("content") or ""))
         _tools = msg.get("executed_tools")
-        if _tools is not None and not len(_tools or []):
-            logger.info(f"[FULLSONG-GROQ] {model}: ابزارِ جستجو اجرا نشد ⇒ URLهای حافظه‌ای رد شد")
-            continue
+        if not len(_tools or []):
+            logger.info(f"[FULLSONG-GROQ] {model}: ابزارِ جستجو اجرا نشد ⇒ URLهای حافظه‌ای رد شد "
+                        "(فالبکِ مدلِ بعدی اجرا نشد)")
+            break
         urls = [u for u in _fs_parse_url_list(content) if _fs_groq_url_ok(u)]
         if not urls:
-            logger.info(f"[FULLSONG-GROQ] {model}: لینکِ معتبر برنگرداند")
-            continue
+            logger.info(f"[FULLSONG-GROQ] {model}: پاسخِ سالم ولی لینکِ معتبری نبود ⇒ فالبکِ مدلِ بعدی اجرا نشد")
+            break
         urls = urls[:_mx]
         logger.info(f"[FULLSONG-GROQ] {len(urls)} لینک وب پیدا شد: "
                     + ", ".join(_fam_host(u) for u in urls))
@@ -71801,44 +72014,264 @@ def _agent_t_send_song_guarded(st: "_AgentState", args: dict) -> str:
 _SONG_LATEST_RE = re.compile(r"(?:جدید[\s\u200c]*ترین|تازه[\s\u200c]*ترین|آخرین|اخرین)\s+(?:آهنگ|اهنگ|موزیک|ترک|کار)|(?:آهنگ|اهنگ|موزیک|ترک)\s+(?:جدید|تازه)"
                              r"|\b(?:latest|newest|new)\s+(?:song|track|music)", re.I)
 
+# ── انتخابِ خوانندهٔ واقعی در SONG-LATEST ─────────────────────────────────────
+# تلهٔ «حذفِ فاصله»: «Tata Loo» با حذفِ فاصله «Tataloo» می‌شود ⇒ خوانندهٔ روسی جای «Amir Tataloo» انتخاب می‌شد
+# و آهنگِ سیریلیکِ او («Охота под луной») به‌جای آخرین آهنگِ امیر تتلو برگشت.
+# ⇒ ۱) تطابق فقط روی «توکنِ کامل» («تتلو» ⊂ «امیر تتلو» ✔ ولی ⊄ «Tata Loo») ۲) محبوبیت (nb_fanِ دیزر /
+# تعدادِ آثار در اپل) ۳) خطِ نامربوطِ آهنگ (سیریلیک/چینی/ژاپنی/…) برای خوانندهٔ فارسی ⇒ ردِ فوری.
+_FS_FOREIGN_SCRIPT_RE = re.compile(
+    r"[\u0400-\u052F\u0530-\u058F\u0590-\u05FF"      # سیریلیک/ارمنی/عبری
+    r"\u0900-\u097F\u0E00-\u0E7F"                  # هندی/تایلندی
+    r"\u3040-\u30FF\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF"   # ژاپنی/چینی
+    r"\uAC00-\uD7AF\u1100-\u11FF\u3130-\u318F]")   # کره‌ای
+_SONG_LATEST_STALE_DAYS = _env_int_simple("SONG_LATEST_STALE_DAYS", 240, 30, 1000)
+
+_SONG_LATEST_GROQ_PROMPT = """You MUST use the web search tool to find the NEWEST OFFICIAL song of this singer.
+
+Singer (Persian): {fa}
+Singer (Latin): {lat}
+
+Find the most recently released OFFICIAL song/single (official music channel, official album on the artist's label or
+store, or the artist's own verified page).
+- EXCLUDE: cover versions, remixes, live/mashup videos, AI-generated songs, fan uploads, unofficial reposts,
+  lyric pages, "top songs" lists and other artists' songs with a similar name.
+- The title must be the EXACT official title in its original language. Give the release date you actually see as
+  YYYY-MM-DD, and the page URL you saw it on.
+- Answer ONLY one JSON object, no prose:
+  {{"found": true|false, "title": "...", "artist": "...", "date": "YYYY-MM-DD", "source_url": "https://..."}}
+- If you cannot find a certain newest official release, answer exactly: {{"found": false}}"""
+
+
+def _song_log10(x) -> float:
+    """لگاریتمِ مقیاسِ محبوبیت (nb_fan / تعدادِ آثار) — مقایسه‌پذیر و بدونِ انفجارِ عدد."""
+    try:
+        import math as _m
+        return _m.log10(max(1.0, float(x or 0)))
+    except Exception:
+        return 0.0
+
+
+def _fs_has_foreign_script(s: str) -> bool:
+    """متن به خطِ سیریلیک/چینی/ژاپنی/کره‌ای/تایلندی/هندی/ارمنی/عبری نوشته شده؟"""
+    return bool(_FS_FOREIGN_SCRIPT_RE.search(str(s or "")))
+
+
+def _song_name_tokens(s: str) -> list:
+    """توکن‌های نام — بدونِ حذفِ فاصله! («Tata Loo» ⇒ ['tata','loo'])."""
+    return [w for w in _song_norm(s or "").split() if w]
+
+
+def _song_token_match(q_names, cand: str) -> float:
+    """کیفیتِ تطابقِ نامِ خواسته‌شده با نامِ کاندید: ۱.۰ = یکی، ۰.۹ = توکنِ کامل داخلِ کاندید، ۰.۵ = نیمه، ۰ = نامربوط."""
+    ctoks = set(_song_name_tokens(cand))
+    if not ctoks:
+        return 0.0
+    best = 0.0
+    for q in (q_names or []):
+        qt = _song_name_tokens(q)
+        if not qt:
+            continue
+        cn, cc = _song_norm(q), _song_norm(cand)
+        if cn and cn == cc:
+            best = max(best, 1.0)
+            continue
+        hit = sum(1 for w in qt if w in ctoks)
+        if hit == len(qt):
+            best = max(best, 0.9)                      # «تتلو» داخلِ «امیر تتلو» ✔
+        elif hit:
+            best = max(best, 0.5 * hit / len(qt))
+        if best < 0.5:
+            # فقط وقتی هیچ توکنی نخورد ⇒ فازی (و ضعیف: تلهٔ حذفِ فاصله اینجا امتیازِ بالا نمی‌گیرد)
+            r = difflib.SequenceMatcher(None, cn, cc).ratio() if (cn and cc) else 0.0
+            if r >= 0.85:
+                best = max(best, 0.35)
+    return best
+
+
+def _song_latest_groq(artist_fa: str, artist: str = ""):
+    """نامِ دقیقِ جدیدترین آهنگِ رسمیِ خواننده با سرچِ داخلیِ Groq (فقط اگر ابزارِ جستجو واقعاً اجرا شده باشد).
+
+    → (عنوان، خواننده، تاریخ) یا None"""
+    if not artist_fa and not artist:
+        return None
+    if not _ai_keys_of("groq"):
+        return None
+    models = []
+    for m in (["openai/gpt-oss-120b"] + list(GROQ_WEB_MODELS or []) + ["openai/gpt-oss-120b", "openai/gpt-oss-20b"]):
+        if m and m not in models:
+            models.append(m)
+    t0 = time.time()
+    prompt = _SONG_LATEST_GROQ_PROMPT.format(fa=artist_fa or "-", lat=artist or "-")
+    for model in models:
+        slot = _next_ai_slot("groq")
+        if not slot:
+            break
+        try:
+            r = _ai_http_post("groq", slot[1], model, [{"role": "user", "content": prompt}], 900, 0.1, (4, 8),
+                              vision=False, search_web=True)
+        except BaseException as e:
+            logger.info(f"[SONG-LATEST-GROQ] {model} خطا :: {_err_cause(e)}")
+            continue
+        if getattr(r, "status_code", 0) != 200:
+            logger.info(f"[SONG-LATEST-GROQ] {model} HTTP {getattr(r, 'status_code', 0)}")
+            continue
+        try:
+            msg = ((r.json() or {}).get("choices") or [{}])[0].get("message") or {}
+        except Exception:
+            msg = {}
+        if not len(msg.get("executed_tools") or []):
+            logger.info("[SONG-LATEST-GROQ] ابزارِ جستجو اجرا نشد ⇒ نتیجه‌ای پذیرفته نشد")
+            return None
+        d = _song_json(msg.get("content") or "") or {}
+        if not _song_flag(d.get("found")):
+            logger.info(f"[SONG-LATEST-GROQ] {model}: آهنگِ رسمیِ جدیدی پیدا نشد")
+            return None
+        t = _song_s(d.get("title"))
+        a = _song_s(d.get("artist")) or artist_fa or artist
+        dt = str(d.get("date") or "").strip()[:10]
+        if not re.match(r"^\d{4}-\d{2}-\d{2}$", dt):
+            dt = ""
+        if not t:
+            return None
+        logger.info(f"[SONG-LATEST-GROQ] {model}: {t!r} / {a!r} ({dt or 'تاریخ؟'}) ({time.time() - t0:.1f}s)")
+        return t, a, dt
+    return None
+
+
+def _song_latest_stale(date_str: str) -> bool:
+    """تاریخِ انتشار خیلی قدیمی/نامعلوم است؟ (⇒ فالبکِ Groq)"""
+    try:
+        d = datetime.strptime(str(date_str or "")[:10], "%Y-%m-%d")
+        return (datetime.now() - d).days > _SONG_LATEST_STALE_DAYS
+    except Exception:
+        return True
+
 
 def _song_latest(artist: str, artist_fa: str = ""):
-    """تازه‌ترین آهنگِ منتشرشدهٔ یک خواننده از کاتالوگِ رسمی (اپل، بعد دیزر) → (عنوان، خواننده، تاریخ) یا None. حدس نمی‌زند."""
-    want = [a for a in (artist, artist_fa) if a]
-    today = time.strftime("%Y-%m-%d", time.gmtime(time.time() + 86400))
+    """تازه‌ترین آهنگِ منتشرشدهٔ یک خواننده از کاتالوگِ رسمی (اپل، بعد دیزر) → (عنوان، خواننده، تاریخ) یا None.
 
-    def _same(got: str) -> bool:        # کلِ نام، نه بخشی از آن («شایع» ≠ «محمد شايع»)
-        return bool(got) and any(max(difflib.SequenceMatcher(None, _song_norm(w), _song_norm(got)).ratio(), _song_name_sim([w], got)) >= 0.85
-                                 for w in want)
+    گام‌ها: ۱) نامزدهای «خواننده» از اپل/دیزر (نه از جستجوی متنیِ ترک) ۲) انتخابِ خوانندهٔ واقعی با تطابقِ
+    توکنی + محبوبیت ۳) تازه‌ترین ترک فقط از artistId همان خواننده ۴) فالبکِ Groq برای خوانندهٔ فارسی وقتی کاتالوگ
+    خالی/قدیمی بود."""
+    want = [str(a).strip() for a in (artist, artist_fa) if str(a or "").strip()]
+    if not want:
+        return None
+    today = time.strftime("%Y-%m-%d", time.gmtime(time.time() + 86400))
+    fa_name = next((a for a in want if _SONG_FA_RE.search(a or "")), "")
 
     def _js(url, **p):
         r = _ai_session.get(url, params=p, timeout=(4, 7))
         return r.json() if r.status_code == 200 else {}
+
+    # ── ۱) نامزدهای خواننده (فقط «خواننده»، نه ترک) ──────────────────────────
+    cands: dict = {}
+
+    def _add(name, itunes_id="", dz_id="", fans=0):
+        name = str(name or "").strip()
+        if not name:
+            return
+        k = _song_norm(name).replace(" ", "")
+        c = cands.setdefault(k, {"name": name, "itunes_id": "", "dz_id": "", "fans": 0, "tracks": 0})
+        if itunes_id and not c["itunes_id"]:
+            c["itunes_id"] = itunes_id
+            c["name"] = name
+        if dz_id and not c["dz_id"]:
+            c["dz_id"] = dz_id
+        try:
+            c["fans"] = max(c["fans"], int(fans or 0))
+        except Exception:
+            pass
+
     for name in want:
         try:
-            arts = _js("https://itunes.apple.com/search", term=name[:80], entity="musicArtist", limit=3).get("results") or []
-            a0 = next((x for x in arts if _same(x.get("artistName") or "")), None)
-            if a0:
-                rows = _js("https://itunes.apple.com/lookup", id=a0["artistId"], entity="song", limit=60, sort="recent").get("results") or []
-                rows = [x for x in rows if x.get("trackName") and "" < (x.get("releaseDate") or "")[:10] <= today
-                        and _song_artist_match([a0["artistName"]], x.get("artistName") or "")
-                        and _fs_title_variant_kind(x["trackName"]) != "hard"]
-                if rows:
-                    b = max(rows, key=lambda x: x["releaseDate"][:10])
-                    return b["trackName"], a0["artistName"], b["releaseDate"][:10]
-            arts = _js("https://api.deezer.com/search/artist", q=name[:80], limit=3).get("data") or []
-            a0 = next((x for x in arts if _same(x.get("name") or "")), None)
-            if a0:
-                al = [x for x in _js(f"https://api.deezer.com/artist/{a0['id']}/albums", limit=100).get("data") or []
-                      if "" < (x.get("release_date") or "") <= today]
-                if al:
-                    b = max(al, key=lambda x: x["release_date"])
-                    tr = _js(f"https://api.deezer.com/album/{b['id']}/tracks", limit=1).get("data") or []
-                    if tr and tr[0].get("title"):
-                        return tr[0]["title"], a0["name"], b["release_date"]
+            arts = _js("https://itunes.apple.com/search", term=name[:80], entity="musicArtist", limit=12).get("results") or []
+            for x in arts:
+                _add(x.get("artistName") or "", itunes_id=x.get("artistId") or "")
         except Exception as e:
-            logger.info(f"[SONG-LATEST] {name!r}: {_err_cause(e) or type(e).__name__}")
-    return None
+            logger.info(f"[SONG-LATEST] اپل {name!r}: {_err_cause(e) or type(e).__name__}")
+    for name in want:
+        try:
+            arts = _js("https://api.deezer.com/search/artist", q=name[:80], limit=12).get("data") or []
+            for x in arts:
+                _add(x.get("name") or "", dz_id=x.get("id") or "", fans=x.get("nb_fan") or 0)
+        except Exception as e:
+            logger.info(f"[SONG-LATEST] دیزر {name!r}: {_err_cause(e) or type(e).__name__}")
+    if not cands:
+        # کاتالوگ هیچ خواننده‌ای نداد ⇒ برای خوانندهٔ فارسی فالبکِ Groq (نامِ دقیقِ آهنگِ رسمیِ جدید)
+        if fa_name:
+            g0 = _song_latest_groq(fa_name, artist)
+            if g0 and (not _fs_has_foreign_script(fa_name)) and _fs_has_foreign_script(g0[0]):
+                logger.info(f"[SONG-LATEST-GROQ] رد شد (خطِ نامرباط): {g0[0]!r}")
+                g0 = None
+            if g0:
+                return g0
+        return None
+
+    # ── ۲) انتخابِ خوانندهٔ اصلی: تطابقِ توکنی + محبوبیت ───────────────────
+    def _pop(c) -> float:
+        return max(_song_log10(1 + c["fans"]), _song_log10(1 + c["tracks"]))
+
+    scored = [(_song_token_match(want, c["name"]), c) for c in cands.values()]
+    best_tk = max(s[0] for s in scored)
+    if best_tk >= 0.9:
+        pool = [c for tk, c in scored if tk >= 0.9]        # تلهٔ حذفِ فاصله: نامزدِ بدونِ توکنِ کامل حذف می‌شود
+    elif best_tk >= 0.5:
+        pool = [c for tk, c in scored if tk >= 0.5]
+    else:
+        pool = [c for _tk, c in scored]
+    pool.sort(key=lambda c: (-_song_token_match(want, c["name"]), -_pop(c)))
+    for c in pool[:2]:                                    # محبوبیتِ اپل = تعدادِ آثار
+        if c["itunes_id"] and not c["tracks"]:
+            try:
+                d = _js("https://itunes.apple.com/lookup", id=c["itunes_id"], entity="song", limit=200)
+                c["tracks"] = int(d.get("resultCount") or len(d.get("results") or []))
+            except Exception:
+                pass
+    best = max(pool, key=lambda c: (3.0 * _song_token_match(want, c["name"]) + _pop(c)))
+    logger.info(f"[SONG-LATEST] خوانندهٔ منتخب: {best['name']!r} "
+                f"(توکن={_song_token_match(want, best['name']):.2f} fans={best['fans']} tracks={best['tracks']})")
+
+    # ── ۳) تازه‌ترین ترک فقط از artistId همان خواننده ────────────────────────
+    res = None
+    if best["itunes_id"]:
+        try:
+            rows = _js("https://itunes.apple.com/lookup", id=best["itunes_id"], entity="song", limit=60,
+                       sort="recent").get("results") or []
+            rows = [x for x in rows if x.get("trackName") and "" < (x.get("releaseDate") or "")[:10] <= today
+                    and _song_artist_match([best["name"]], x.get("artistName") or "")
+                    and _fs_title_variant_kind(x["trackName"]) != "hard"]
+            if rows:
+                b = max(rows, key=lambda x: x["releaseDate"][:10])
+                res = (b["trackName"], best["name"], b["releaseDate"][:10])
+        except Exception as e:
+            logger.info(f"[SONG-LATEST] اپل/lookup: {_err_cause(e) or type(e).__name__}")
+    if res is None and best["dz_id"]:
+        try:
+            al = [x for x in _js(f"https://api.deezer.com/artist/{best['dz_id']}/albums", limit=100).get("data") or []
+                  if "" < (x.get("release_date") or "") <= today]
+            if al:
+                b = max(al, key=lambda x: x["release_date"])
+                tr = _js(f"https://api.deezer.com/album/{b['id']}/tracks", limit=1).get("data") or []
+                if tr and tr[0].get("title"):
+                    res = (tr[0]["title"], best["name"], b["release_date"])
+        except Exception as e:
+            logger.info(f"[SONG-LATEST] دیزر/آلبوم: {_err_cause(e) or type(e).__name__}")
+
+    # ── ۴) فیلترِ خطِ نامربوط: خوانندهٔ فارسی/لاتین + آهنگِ سیریلیک/چینی/… ⇒ رد ──
+    if res:
+        _t, _a, _d = res
+        if not _fs_has_foreign_script(best["name"]) and (_fs_has_foreign_script(_t) or _fs_has_foreign_script(_a)):
+            logger.info(f"[SONG-LATEST] رد شد (خطِ نامربوطِ آهنگ): {_a!r} / {_t!r}")
+            res = None
+    # ── ۵) فالبکِ Groq برای خوانندهٔ فارسی وقتی کاتالوگ خالی/خیلی قدیمی/مشکوک بود ──
+    if fa_name and (res is None or _song_latest_stale(res[2])):
+        g = _song_latest_groq(fa_name, artist)
+        if g and (not _fs_has_foreign_script(fa_name)) and _fs_has_foreign_script(g[0]):
+            logger.info(f"[SONG-LATEST-GROQ] رد شد (خطِ نامرباط): {g[0]!r}")
+            g = None
+        if g:
+            return g
+    return res
 
 
 @_long_job_tool("send_song")
@@ -71896,6 +72329,12 @@ def _agent_t_send_song_impl(st: "_AgentState", args: dict) -> str:
         elif not title:
             return ("ERROR: the newest release of this singer is not in the official catalog. Find its title with web_search (fresh=true), "
                     "then call send_song with that title.")
+    # خوانندهٔ فارسی + عنوانِ سیریلیک/چینی/ژاپنی/… ⇒ خوانندهٔ هم‌نامِ خارجی (تلهٔ «Tata Loo»): هرگز ساخته نشود
+    if (artist_fa or _SONG_FA_RE.search(artist or "")) and _fs_has_foreign_script(f"{title} {title_fa}"):
+        logger.info(f"[SONG] رد شد (خوانندهٔ فارسی + عنوانِ با خطِ نامرباط): {title[:50]!r}")
+        return ("ERROR: that title is written in a foreign script (Cyrillic/Chinese/Japanese/…) while the singer is Persian — "
+                "it belongs to a different, same-sounding singer. Find the correct Persian/Latin title with web_search and call "
+                "send_song again with the full name of the singer.")
     # «عیناً»: نام از اپل/دیزر/شزم آمده ⇒ بدونِ ترجمه/لاتین‌سازی، همان رشته به مرورگر می‌رود.
     # این پرچم فقط از داخلِ کد (hear_song / شناساییِ اپل) ست می‌شود، نه از argsِ مدل.
     exact = bool(args.pop("_exact", False))
@@ -81194,6 +81633,10 @@ def _agent_tool_table(st=None) -> dict:
             'cannot be found, say so honestly instead of sending a preview. '
             'latest=true + artist (no title, no web_search first): the user wants the NEWEST song of a singer ("جدیدترین / آخرین آهنگ X", "آهنگ جدید X"); '
             'the tool finds it by release date. '
+            'FULL NAME FOR FAMOUS PERSIAN SINGERS: always give the singer\'s FULL official name in BOTH `artist` and `artist_fa` '
+            '(e.g. «امیر تتلو» / «Amir Tataloo» — not just «تتلو» / «Tataloo»), because a bare surname can match a different, '
+            'same-sounding artist from another country (e.g. the Russian "Tata Loo"); the tool looks the singer up in the official '
+            'catalog and sends the newest release of the RIGHT artist. '
             'SINGER NAMED: when the user names a singer («یه آهنگ شاد از هایده»), ALWAYS fill `artist` AND `artist_fa` as separate args '
             '(also with pick=true; never put the singer only inside `mood`). '
             'pick=true: the user named NO song and wants YOU to choose and send one ("یه آهنگ بفرست", "یه آهنگ دلی بفرست", "یه آهنگ خوب بده", '
