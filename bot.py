@@ -5912,6 +5912,9 @@ _DDGS_API_WARN: dict = {}
 # cooldownِ backendهای DDGS: backendی که پیاپی خطا/صفر نتیجهٔ مرتبط داد موقتاً کنار می‌رود تا اولویت به backendِ بعدی برسد
 _DDGS_BE_FAILS = _ddgs_envint("DDGS_BACKEND_FAILS", 2, 1, 20)
 _DDGS_BE_COOLDOWN = _ddgs_envint("DDGS_BACKEND_COOLDOWN_SEC", 300, 5, 86400)
+# تایم‌اوتِ سرچِ خبریِ DDG کوتاه‌تر است (۲ ثانیه): روی این IP ۴.۳ ثانیه معطلی می‌سوزاند و فالبکِ Groq دیر می‌رسد.
+# پس از ۲ تایم‌اوتِ پیاپی هم کول‌داونِ ۵ دقیقه‌ایِ backendِ «news» (همان _DDGS_BE_COOLDOWN) فعال می‌شود.
+_DDGS_NEWS_TIMEOUT = _ddgs_envint("DDGS_NEWS_TIMEOUT_SEC", 2, 1, 10)
 _DDGS_BE_STATE: dict = {}                  # backend -> {"fails": پیاپی, "until": زمانِ پایانِ cooldown}
 _DDGS_BE_LOCK = threading.Lock()
 _DDGS_PROBE_AT = [0.0, -1]                 # [زمانِ مجازِ آزمایشِ بعدی وقتی همه خراب‌اند، شمارندهٔ چرخش]
@@ -6130,7 +6133,7 @@ def _ddgs_text(query: str, max_results: int = 5, news: bool = False, tag: str = 
                 _DDGS_SEM.release()
                 break
             try:
-                with cls(timeout=4) as d:            # نمونهٔ ایزوله برای همین فراخوانی
+                with cls(timeout=(_DDGS_NEWS_TIMEOUT if news else 4)) as d:   # نمونهٔ ایزوله برای همین فراخوانی
                     if news:
                         rows = d.news(q, max_results=max_results) or []
                     else:
@@ -27271,6 +27274,73 @@ def handle_trace_cancel_cb(call: types.CallbackQuery):
 # هر ویرایشِ دیگری روی پیام (جواب، حذف، لغو، نوار پیشرفت …) نقطه‌ها را فوراً متوقف می‌کند تا هرگز روی جواب نوشته نشوند.
 # خاموش‌کردن: AI_WAIT_DOTS=0
 _DOTS_ON = os.environ.get("AI_WAIT_DOTS", "1").strip().lower() not in ("0", "false", "off", "no")
+# ──────────────────────────────────────────────────────────────────────────────
+# نگهبانِ پیامِ در حال پردازش: نوارِ انتظار (▰▱▱) هرگز نباید بعد از جوابِ نهایی دوباره بنویسد
+# باگ: [RICH] editMessageText مستقیم می‌رود (نه از bot.edit_message_text) ⇒ نوارِ انتظار متوقف نمی‌شد
+# و فریمِ بعدی، جوابِ نهایی را بازنویسی می‌کرد (کاربر: «یک لحظه جواب نشان داده شد و برگشت به ▰▱▱»).
+# ⇒ برای هر پیامِ placeholder یک stop_event + یک Lock (کلید (chat_id, message_id)) + فلگِ finalized.
+# ──────────────────────────────────────────────────────────────────────────────
+class _WaitGuard:
+    """نگهبانِ نوشتن روی یک پیامِ placeholder: نوارِ انتظار و جوابِ نهایی هرگز هم‌زمان نمی‌نویسند."""
+    __slots__ = ("key", "stop", "lock", "finalized", "thread")
+
+    def __init__(self, key):
+        self.key = key
+        self.stop = threading.Event()          # «نوارِ انتظار دیگر هیچ فریمی نفرست»
+        self.lock = threading.RLock()          # قفلِ مشترکِ نوشتن روی همان پیام
+        self.finalized = False                 # جوابِ نهایی نوشته شد
+        self.thread = None                     # تردِ انیمیشنِ نوارِ انتظار (برای join)
+
+
+_WAIT_GUARD: dict = {}                      # (chat_id, message_id) -> _WaitGuard
+_WAIT_GUARD_LOCK = threading.Lock()
+
+
+def _wait_guard(key) -> _WaitGuard:
+    """نگهبانِ پیام (ساخته‌شده اگر نبوده)."""
+    if not key or key[0] is None or key[1] is None:
+        return _WaitGuard((0, 0))
+    with _WAIT_GUARD_LOCK:
+        g = _WAIT_GUARD.get(key)
+        if g is None:
+            g = _WaitGuard(key)
+            _WAIT_GUARD[key] = g
+            if len(_WAIT_GUARD) > 2000:
+                _WAIT_GUARD.pop(next(iter(_WAIT_GUARD)), None)
+        return g
+
+
+def _wait_guard_forget(key) -> None:
+    with _WAIT_GUARD_LOCK:
+        _WAIT_GUARD.pop(key, None)
+
+
+def _wait_finalize(key, join_sec: float = 2.0) -> bool:
+    """پیش از نوشتنِ جوابِ نهایی: نوارِ انتظار متوقف، قفل گرفته و finalized=True ⇒ بعد از این هیچ فریمی نمی‌آید.
+
+    True = این پیام نهایی شد (دیگر نباید ادیت شود)."""
+    try:
+        if not key or key[0] is None or key[1] is None:
+            return False
+        g = _wait_guard(key)
+        g.stop.set()                       # ۱) تردِ انیمیشن بفهمد که باید فوراً خارج شود
+        with g.lock:                       # ۲) صبر تا فریمِ در حال ارسال کامل شود
+            g.finalized = True             # ۳) پرچمِ «نهایی شد»
+        th = g.thread
+        if th is not None and th.is_alive():
+            try:
+                th.join(timeout=join_sec)   # ۴) تردِ انیمیشن هم فرصتِ خاموش‌شدن بگیرد
+            except Exception:
+                pass
+        try:
+            _dots_stop(key)                # ثبتِ داخلیِ نوارِ ▰▱▱ هم بسته شود
+        except Exception:
+            pass
+        return bool(g.finalized)
+    except Exception:
+        return False
+
+
 # شکلِ فریم‌ها: پیش‌فرض نوارِ کوچکِ هم‌سبک با کارتِ پیشرفت (▰▱▱ ← ▰▰▱ ← ▰▰▰، بدون نوشته)؛ AI_WAIT_STYLE=dots همان • ← •• ← ••• قدیمی
 if os.environ.get("AI_WAIT_STYLE", "bar").strip().lower() == "dots":
     _DOTS_FRAMES = ("•", "••", "•••")
@@ -27289,7 +27359,8 @@ class _DotsState:
         self.chat_id = wait_msg.chat.id
         self.mid = wait_msg.message_id
         self.wait_msg = wait_msg
-        self.lock = threading.Lock()
+        self.guard = _wait_guard((self.chat_id, self.mid))   # قفلِ مشترک با جوابِ نهایی
+        self.lock = self.guard.lock
         self.done = False               # نقطهٔ سوم ظاهر شد
         self.closed = False             # کس دیگری پیام را ویرایش/حذف کرد
         self.pending = None             # آخرین متنِ انتظاری که قبل از تمام‌شدنِ نقطه‌ها رسید
@@ -27330,6 +27401,10 @@ def _dots_stop(key) -> None:
         st = _DOTS.get(key)
         if st is None:
             return
+        try:
+            st.guard.stop.set()          # نگهبان هم بفهمد: نوارِ انتظار تعطیل
+        except Exception:
+            pass
         with st.lock:
             st.closed = True
         _dots_forget(st)
@@ -27347,9 +27422,9 @@ def _dots_run(st) -> None:
     try:
         for stage in (1, 2):
             time.sleep(_DOTS_STEP)
-            with st.lock:                       # ویرایشِ نقطه و بسته‌شدنِ توسط دیگران هرگز هم‌زمان نمی‌شوند
-                if st.closed:
-                    return
+            with st.guard.lock:                 # چک و ادیتِ فریم داخلِ همان قفلِ نگهبان
+                if st.closed or st.guard.finalized or st.guard.stop.is_set():
+                    return                      # جوابِ نهایی رفته ⇒ هیچ فریمی بعد از آن ممکن نیست
                 try:
                     _TRACE_RAW_EDIT(_DOTS_FRAMES[stage], st.chat_id, st.mid)
                 except Exception as e:
@@ -27358,8 +27433,8 @@ def _dots_run(st) -> None:
                         st.closed = True
                         break
                     # 429 یا خطای گذرا: همین فریم رد می‌شود، نقطه‌های بعدی ادامه پیدا می‌کنند
-        with st.lock:
-            if st.closed:
+        with st.guard.lock:
+            if st.closed or st.guard.finalized or st.guard.stop.is_set():
                 _dots_forget(st)
                 return
             st.done = True
@@ -27386,6 +27461,7 @@ def _dots_start(wait_msg) -> bool:
             if len(_DOTS) > 2000:
                 _DOTS.pop(next(iter(_DOTS)), None)
         t_ = threading.Thread(target=_dots_run, args=(st,), name="wait-dots", daemon=True)
+        st.guard.thread = t_            # تا _wait_finalize بتواند join کند
         t_.start()
         return True
     except Exception as e:
@@ -30685,6 +30761,11 @@ def _web_enrich(query: str, res: list) -> list:
         else:
             new = desc[:300] if (desc and len(base) < 60) else ""
         if new:
+            if _web_has_price(base) and not _web_has_price(new):
+                # اسنیپتِ [WEB-GROQ] (که عددِ قیمت دارد) با متنِ بی‌قیمتِ صفحهٔ JS-محور بازنویسی نشود
+                r["body"] = base[:700]
+                r["enriched"] = False
+                continue
             r["body"] = new[:700]
             r["enriched"] = True
             n_ok += 1
@@ -30702,21 +30783,68 @@ def _web_enrich(query: str, res: list) -> list:
 # ──────────────────────────────────────────────────────────────────────────────
 _WEB_GROQ_ON = (os.environ.get("WEB_GROQ_FALLBACK", "1") or "1").strip().lower() not in ("0", "false", "off", "no")
 _WEB_GROQ_TIMEOUT = _env_float("WEB_GROQ_TIMEOUT_SEC", 8.0)
-_WEB_GROQ_MAX_AGE_DAYS = _env_int_simple("WEB_GROQ_MAX_AGE_DAYS", 2, 1, 30)
+_WEB_GROQ_MAX_AGE_DAYS = _env_int_simple("WEB_GROQ_MAX_AGE_DAYS", 60, 7, 3650)
+_WEB_GROQ_NEWS_AGE_DAYS = _env_int_simple("WEB_GROQ_NEWS_AGE_DAYS", 2, 1, 30)
 _WEB_GROQ_MODEL = (os.environ.get("WEB_GROQ_MODEL", "") or "openai/gpt-oss-120b").strip()
 _WEB_GROQ_MODELS = tuple(dict.fromkeys(
     [m for m in ([_WEB_GROQ_MODEL] + list(GROQ_WEB_MODELS or []) + ["openai/gpt-oss-120b", "openai/gpt-oss-20b"]) if m]))
 _WEB_GROQ_PROMPT = """You MUST use the web search tool and report REAL web pages.
 
 Query: {query}
+Today is {today}.
 
 Find up to {n} web pages that answer this query with REAL, current information (today's prices, latest news, current versions).
 - Output ONLY URLs and facts you literally saw in the search results or in a page you opened. NEVER invent a URL, a price or a date from memory.
 - Prefer authoritative and up-to-date sources (official shops, price-comparison and reference sites, major news sites).
+- FRESHNESS: a page whose content is older than {max_age} days is NOT acceptable for a current price/news question — leave it out.
+- The "snippet" must be the EXACT factual line you saw, WITH the number you actually saw (price + unit + currency, or the exact
+  figure/date), for exactly the product/variant that was asked (e.g. the price of the iPhone 13 128GB, not the site's front page).
+  A bare link with no figure is useless — do not return it.
 - If the page shows a date (publication or update date), put that exact date in "date" as YYYY-MM-DD. If you do not see a date, leave "date" empty.
 - Answer ONLY with a JSON array of objects, no prose, no markdown fence:
-  [{{"title": "<page title>", "url": "https://...", "snippet": "<one short factual line, with the number/date if shown>", "date": "YYYY-MM-DD"}}]
+  [{{"title": "<page title>", "url": "https://...", "snippet": "<one short factual line, with the exact number/date>", "date": "YYYY-MM-DD"}}]
 - If you found nothing usable, answer exactly: []"""
+
+# عددِ قیمت در متن (برای اینکه اسنیپتِ گروک با متنِ بی‌قیمتِ صفحهٔ JS-محور پاک نشود)
+_WEB_PRICE_RE = re.compile(
+    r"(?:\d[\d.,\u0660-\u0669]*\s*(?:تومان|تومن|ریال|دلار|درهم|یورو|پوند|فرهنگ|fr\.?|eur|usd|irr|\$|€|£))"
+    r"|(?:قیمت|قیمتِ|n Price)\s*[:\-]?\s*[\d\u0660-\u0669][\d.,\u0660-\u0669]*", re.I)
+
+
+def _web_has_price(text: str) -> bool:
+    """متن عددِ قیمت دارد؟"""
+    return bool(_WEB_PRICE_RE.search(str(text or "")))
+
+
+def _web_mark_stale(rows: list, fresh: bool, days: int = 0) -> list:
+    """نتیجهٔ تازه‌نما ولی قدیمی (>۶۰ روز) ⇒ در حالت fresh حذف می‌شود؛ اگر همه قدیمی باشند برچسبِ صریحِ «قدیمی» می‌خورد.
+
+    (قیمتِ دو سال پیش نباید به اسمِ «قیمتِ امروز» اعلام شود.)"""
+    rows = list(rows or [])
+    if not fresh or not rows:
+        return rows
+    days = days or _WEB_GROQ_MAX_AGE_DAYS
+    cut = time.time() - days * 86400
+    fresh_rows, old_rows = [], []
+    for r in rows:
+        d = str(r.get("date") or "")[:10]
+        ts = 0.0
+        if re.match(r"^\d{4}-\d{2}-\d{2}$", d):
+            try:
+                ts = datetime.strptime(d, "%Y-%m-%d").timestamp()
+            except Exception:
+                ts = 0.0
+        if ts and ts < cut:
+            old_rows.append(r)
+        else:
+            fresh_rows.append(r)
+    if fresh_rows:
+        return fresh_rows
+    for r in old_rows:
+        r["body"] = (f"(⚠️ اطلاعاتِ قدیمی — مربوط به {str(r.get('date') or 'تاریخ نامعلوم')}) "
+                     + str(r.get("body") or "")).strip()
+        r["stale"] = True
+    return old_rows
 
 
 def _web_groq_rows(content: str) -> list:
@@ -30761,7 +30889,8 @@ def _search_web_groq(query: str, max_results: int = 6, fresh: bool = False) -> l
         return []
     t0 = time.time()
     _n = max(1, min(int(max_results or 6), 10))
-    prompt = _WEB_GROQ_PROMPT.format(query=q[:300], n=_n)
+    _today = time.strftime("%Y-%m-%d", time.localtime())
+    prompt = _WEB_GROQ_PROMPT.format(query=q[:300], n=_n, today=_today, max_age=_WEB_GROQ_MAX_AGE_DAYS)
     for model in _WEB_GROQ_MODELS:
         slot = _next_ai_slot("groq")
         if not slot:
@@ -30787,6 +30916,7 @@ def _search_web_groq(query: str, max_results: int = 6, fresh: bool = False) -> l
             logger.info(f"[WEB-GROQ] {model}: ابزارِ جستجو اجرا نشد ⇒ نتیجه‌ای پذیرفته نشد ({time.time() - t0:.1f}s)")
             return []
         rows = _web_groq_rows(content)[:_n]
+        rows = _web_mark_stale(rows, fresh)        # تاریخِ منقضی ⇒ حذف (یا برچسبِ «قدیمی»)
         logger.info(f"[WEB-GROQ] {len(rows)} نتیجه ({time.time() - t0:.1f}s)")
         if rows:
             return rows
@@ -30810,7 +30940,7 @@ def _web_groq_wanted(named: list, fresh: bool, allow_fallback: bool, query: str)
     if keys & _web_keys:
         return False                                    # نتیجهٔ وبِ مستقیم هست ⇒ فالبک لازم نیست
     # فقط خبرِ قدیمی از ddg-news/gnews/feeds آمد ⇒ اگر همهٔ تاریخ‌ها از ۲ روز پیش بیشتر است ⇒ فالبکِ Groq
-    _cut = time.time() - _WEB_GROQ_MAX_AGE_DAYS * 86400
+    _cut = time.time() - _WEB_GROQ_NEWS_AGE_DAYS * 86400
     for _k, l in (named or []):
         for r in (l or []):
             d = str(r.get("date") or "")
@@ -30971,6 +31101,7 @@ def _search_web_run(query: str, max_results: int, fresh: bool, event: bool, allo
             _g = sorted([r for r in pool if r.get("source") == "groq"], key=lambda x: x.get("date") or "", reverse=True)
             _o = sorted([r for r in pool if r.get("source") != "groq"], key=lambda x: x.get("date") or "", reverse=True)
             res = (_g + _o)[:limit]
+        res = _web_mark_stale(res, fresh)      # تاریخِ منقضی (>۶۰ روز) ⇒ حذف/برچسبِ «قدیمی» (قیمتِ ۲ سال پیش = «الان» نیست)
     elif event:
         pool = _web_fuse(named, limit * 2, qt)
         res = sorted(pool, key=lambda r: not _web_is_event_hit(r))[:limit]      # مرتبط‌ها اول (مرتب‌سازی پایدار)
@@ -67205,6 +67336,12 @@ def _rich_send(msg, wait_msg, rich_html: str, image_url: str = ""):
     if not rich_html or time.time() < _RICH_OFF_UNTIL[0]:
         return None
     _t_rich = time.perf_counter()
+    # پیش از نوشتنِ جوابِ نهایی: نوارِ انتظار متوقف + finalized ⇒ بعد از این هیچ فریمِ ▰▱▱ ممکن نیست
+    if wait_msg is not None:
+        try:
+            _wait_finalize((msg.chat.id, wait_msg.message_id))
+        except Exception:
+            pass
     variants = ([f'<img src="{html.escape(image_url, quote=True)}"/>' + rich_html] if image_url else []) + [rich_html]
     base = {"chat_id": msg.chat.id}
     for body in variants:
@@ -67347,13 +67484,18 @@ def _agent_t_finish(st: "_AgentState", args: dict) -> str:
         if sent is not None:
             _wp = None
     if sent is None:
-        # اگر تلگرام HTML را نپذیرفت (تگِ ناقص/خراب)، یک تلاش دیگر با متنِ سادهٔ escape‌شده (بدون هیچ تگ)
-        # انجام می‌شود تا پیامِ کاربر هیچ‌وقت گم نشود. parse_mode صریحاً HTML است؛ متنِ escape‌شده تگی ندارد که خراب شود.
+        # اگر تلگرام HTML را نپذیرفت (تگِ ناقص/خراب)، یک تلاش دیگر با متنِ سادهٔ escape‌شده (بدونِ هیچ تگ)
+        # انجام می‌شود تا پیامِ کاربر هرگز گم نشود. parse_mode صریحاً HTML است؛ متنِ escape‌شده تگی ندارد که خراب شود.
         plain = html.escape(text, quote=False)
         _bodies = [safe] if safe == plain else [safe, plain]
         for _bi, _body in enumerate(_bodies):
             try:
                 if st.wait_msg is not None and not st.wait_gone:
+                    # نوارِ انتظار باید پیش از جوابِ نهایی متوقف شود (وگرنه فریمِ ▰▱▱ جواب را بازنویسی می‌کند)
+                    try:
+                        _wait_finalize((st.msg.chat.id, st.wait_msg.message_id))
+                    except Exception:
+                        pass
                     sent = bot.edit_message_text(_body, st.msg.chat.id, st.wait_msg.message_id, parse_mode="HTML")
                 else:
                     sent = bot.reply_to(st.msg, _body, parse_mode="HTML")
@@ -85808,6 +85950,11 @@ def handle_group_ai(msg: types.Message):
             _mk = _lb_kb if i == len(chunks) - 1 else None      # دکمه‌ها زیر آخرین تکه
             try:
                 if i == 0 and wait_msg:
+                    # نوارِ انتظار متوقف + finalized ⇒ بعد از این هیچ فریمِ ▰▱▱ روی همین پیام نوشته نمی‌شود
+                    try:
+                        _wait_finalize((msg.chat.id, wait_msg.message_id))
+                    except Exception:
+                        pass
                     sent = bot.edit_message_text(chunk, msg.chat.id, wait_msg.message_id, reply_markup=_mk)
                 else:
                     sent = bot.reply_to(msg, chunk, reply_markup=_mk)
@@ -85853,6 +86000,10 @@ def handle_group_ai(msg: types.Message):
             if wait_msg:
                 _fail_txt = ("❌ مشکلی در تحلیل عکس پیش اومد. دوباره امتحان کن." if has_img
                              else (render_text_or_default("ai_fail_msg") or "❌ مشکلی پیش اومد. دوباره امتحان کن."))
+                try:
+                    _wait_finalize((msg.chat.id, wait_msg.message_id))
+                except Exception:
+                    pass
                 bot.edit_message_text(_fail_txt, msg.chat.id, wait_msg.message_id)
         except Exception:
             pass
