@@ -26840,6 +26840,16 @@ def _iso(x: str) -> str:
     return "\u2068" + str(x) + "\u2069"
 
 
+class _NullCtx:
+    """قفلِ تهی (وقتی نگهبان نداریم) — با RLock سازگار است."""
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+
 class _Trace:
     """کارتِ زندهٔ یک پیام انتظار. هیچ متدی استثنا بالا نمی‌دهد."""
 
@@ -26863,6 +26873,7 @@ class _Trace:
         self.live_every = 8.0 if chat_id < 0 else 4.0   # تازه‌سازیِ زمانِ مرحلهٔ در حال اجرا (فقط وقتی مرحله طولانی است)
         self.frame = 0
         self.key = (chat_id, self.mid)
+        self.guard = _wait_guard(self.key)      # همان رجیستریِ نگهبانِ نوارِ ▰▱▱ (finalized ⇒ ادیتِ کارت ممنوع)
         self.final_summary = ""
         self._last_sig = None            # (متن، دکمه دارد؟) آخرین ارسالِ موفق؛ ارسال تکراریِ بی‌تغییر (مثل نقطه‌ها) رد می‌شود
 
@@ -27046,10 +27057,21 @@ class _Trace:
         global _TRACE_CE_BAD
         if _dots_hold(self.key):          # نقطه‌ها هنوز در حال ظاهر شدن‌اند؛ بعد از نقطهٔ سوم ticker همین کارت را می‌فرستد
             return False
+        _g = self.guard
+        if _g is not None and (_g.stop.is_set() or _g.finalized):
+            # جوابِ نهایی روی همین پیام نوشته شده ⇒ کارتِ وضعیت دیگر حقِ ادیت ندارد
+            logger.info(f"[PROGRESS-GUARD] blocked stale progress edit ({self.chat_id},{self.mid})")
+            self.closed = True
+            return False
         for attempt in (1, 2):
             try:
-                _kb_now = self._kb()
-                _TRACE_RAW_EDIT(txt, self.chat_id, self.mid, parse_mode="HTML", reply_markup=_kb_now)
+                with (_g.lock if _g is not None else _NullCtx()):
+                    if _g is not None and (_g.stop.is_set() or _g.finalized):
+                        logger.info(f"[PROGRESS-GUARD] blocked stale progress edit ({self.chat_id},{self.mid})")
+                        self.closed = True
+                        return False
+                    _kb_now = self._kb()
+                    _TRACE_RAW_EDIT(txt, self.chat_id, self.mid, parse_mode="HTML", reply_markup=_kb_now)
                 self._last_sig = (txt, _kb_now is not None)
                 self.last_edit, self.dirty = time.time(), False
                 try:
@@ -27158,6 +27180,10 @@ def _trace_ticker_loop():
             now = time.time()
             for tr in items:
                 try:
+                    _g = getattr(tr, "guard", None)
+                    if _g is not None and (_g.stop.is_set() or _g.finalized):
+                        tr.close(final_push=False)      # جوابِ نهایی نوشته شده ⇒ کارت بی‌صدا بسته شود
+                        continue
                     if now - tr.t0 > tr.ttl:
                         tr.close(final_push=True)
                     elif (tr.dirty or tr.phase or tr._running() is not None) and now - tr.last_edit >= tr.interval:
@@ -27356,6 +27382,44 @@ def _wait_guard_forget(key) -> None:
         _WAIT_GUARD.pop(key, None)
 
 
+def stop_and_finalize(chat_id, message_id, join_sec: float = 2.0) -> bool:
+    """پیش از نوشتنِ جوابِ نهایی روی پیامِ placeholder:
+
+    • نوارِ انتظارِ «▰▱▱» و کارتِ وضعیتِ «◆ نخود» هر دو متوقف می‌شوند
+    • داخلِ قفلِ نگهبان صبر می‌کنیم تا ادیتِ در حال ارسال تمام شود
+    • `finalized=True` ⇒ هیچ ادیتِ بعدیِ کارت/نوار روی این پیام ممکن نیست
+    """
+    if chat_id is None or message_id is None:
+        return False
+    key = (chat_id, message_id)
+    try:
+        g = _wait_guard(key)
+        g.stop.set()                                   # ۱) توقفِ فوریِ نوار و کارت
+        try:                                           #    کارتِ وضعیتِ زنده: بسته شود (بدونِ pushِ نهایی)
+            with _TRACES_LOCK:
+                tr = _TRACES.get(key)
+            if tr is not None:
+                tr.close(final_push=False)
+                tr.cancel_ev.set()
+        except Exception:
+            pass
+        try:
+            _dots_stop(key)                            #    نوارِ ▰▱▱
+        except Exception:
+            pass
+        with g.lock:                                   # ۲) صبر تا ادیتِ در حال ارسال تمام شود
+            g.finalized = True                         # ۳) پرچمِ «نهایی شد»
+        th = g.thread
+        if th is not None and th.is_alive():
+            try:
+                th.join(timeout=join_sec)              # ۴) فرصتِ خاموش‌شدنِ تردِ نوار
+            except Exception:
+                pass
+        return True
+    except Exception:
+        return False
+
+
 def _wait_finalize(key, join_sec: float = 2.0) -> bool:
     """پیش از نوشتنِ جوابِ نهایی: نوارِ انتظار متوقف، قفل گرفته و finalized=True ⇒ بعد از این هیچ فریمی نمی‌آید.
 
@@ -27363,21 +27427,7 @@ def _wait_finalize(key, join_sec: float = 2.0) -> bool:
     try:
         if not key or key[0] is None or key[1] is None:
             return False
-        g = _wait_guard(key)
-        g.stop.set()                       # ۱) تردِ انیمیشن بفهمد که باید فوراً خارج شود
-        with g.lock:                       # ۲) صبر تا فریمِ در حال ارسال کامل شود
-            g.finalized = True             # ۳) پرچمِ «نهایی شد»
-        th = g.thread
-        if th is not None and th.is_alive():
-            try:
-                th.join(timeout=join_sec)   # ۴) تردِ انیمیشن هم فرصتِ خاموش‌شدن بگیرد
-            except Exception:
-                pass
-        try:
-            _dots_stop(key)                # ثبتِ داخلیِ نوارِ ▰▱▱ هم بسته شود
-        except Exception:
-            pass
-        return bool(g.finalized)
+        return stop_and_finalize(key[0], key[1], join_sec)
     except Exception:
         return False
 
@@ -32055,8 +32105,8 @@ def _song_head(title: str, artist: str = "", sure: bool = True, fa_hint: bool = 
 # ---------------------------------------------------------------------------
 _APPLE_LYR_ON = os.environ.get("APPLE_LYRIC_SEARCH", "1").strip().lower() not in ("0", "false", "off", "no")
 # «ae» و «de» استورهای قوی برای آهنگ‌های فارسی‌اند (کاتالوگِ ایرانی در us ضعیف است)
-_APPLE_LYR_STOREFRONTS = tuple(c.strip().lower() for c in os.environ.get("APPLE_LYRIC_STOREFRONTS", "us,ae,de").split(",")
-                               if c.strip()) or ("us", "ae", "de")
+_APPLE_LYR_STOREFRONTS = tuple(c.strip().lower() for c in os.environ.get("APPLE_LYRIC_STOREFRONTS", "ae,us,de").split(",")
+                               if c.strip()) or ("ae", "us", "de")
 _APPLE_LYR_DEBUG = os.environ.get("APPLE_LYRIC_DEBUG", "").strip().lower() in ("1", "true", "on", "yes")
 _APPLE_LYR_MIN_WORDS = 2
 _APPLE_LYR_DEADLINE = _env_float("APPLE_LYRIC_DEADLINE_SEC", 2.5)    # کلِ نردبانِ واریانتها
@@ -32138,26 +32188,35 @@ def _apple_lyric_variants(phrase: str) -> list:
 
 
 def _apple_lyric_search(phrase: str):
-    """نردبانِ واریانتها روی اپل‌موزیک ⇒ (title, artist, lyric_hl) یا None."""
+    """نردبانِ واریانتها روی اپل‌موزیک ⇒ فهرستِ کاندیداها [(title, artist, lyric_hl)] یا [].
+
+    همهٔ نتایجِ یک زیرکوئری برگردانده می‌شود (نه فقط اولی) تا چند کاندیدای برتر موازی بررسی شوند."""
     dl = time.monotonic() + _APPLE_LYR_DEADLINE
+    out = []
+    seen = set()
     for q in _apple_lyric_variants(phrase):
-        r = _apple_lyric_search_term(q, phrase, deadline=dl)
-        if r:
-            return r[0], r[1], r[2]
-    return None
+        for c in _apple_lyric_search_term(q, phrase, deadline=dl) or []:
+            k = (c["title"], c["artist"])
+            if k in seen:
+                continue
+            seen.add(k)
+            out.append(c)
+            if len(out) >= 8:
+                return out
+    return out
 
 
 def _apple_lyric_search_term(term: str, phrase: str = "", deadline: float = 0.0):
-    """یک عبارت در اپل‌موزیک (با lyricHighlights) ⇒ (title, artist, lyric_hl, hits) یا None."""
+    """یک عبارت در اپل‌موزیک (با lyricHighlights) ⇒ فهرستِ کاندیداها [{title, artist, hl}] یا []."""
     q = re.sub(r"\s+", " ", term or "").strip()[:120]
     if not q:
-        return None
+        return []
     for sf in _APPLE_LYR_STOREFRONTS:
         if deadline and time.monotonic() > deadline:
-            return None
+            return []
         tok = _apple_web_token()
         if not tok:
-            return None
+            return []
         try:
             r = _ai_session.get(
                 f"https://amp-api.music.apple.com/v1/catalog/{sf}/search",
@@ -32168,18 +32227,19 @@ def _apple_lyric_search_term(term: str, phrase: str = "", deadline: float = 0.0)
                 timeout=6)
         except Exception as e:
             logger.info(f"[APPLE-LYR] {sf} خطا :: {_err_cause(e)}")
-            return None
+            return []
         if r.status_code != 200:
             logger.info(f"[APPLE-LYR] {sf}: HTTP {r.status_code} (q={q[:30]!r})")
             continue
         try:
             data = r.json() or {}
         except Exception:
-            return None
+            return []
         res = (data.get("results") or {})
         songs = ((res.get("songs") or {}).get("data")) or []
         top = ((res.get("topResults") or {}).get("data")) or []
         cands = []
+        _wv = _fs_want_variant(q)                   # کاربر/بیت خودش live/acoustic/remix خواسته؟
         for d in list(songs) + list(top):
             a = d.get("attributes") or {}
             nm, ar = str(a.get("name") or "").strip(), str(a.get("artistName") or "").strip()
@@ -32192,69 +32252,78 @@ def _apple_lyric_search_term(term: str, phrase: str = "", deadline: float = 0.0)
             hl = bool(phrase and txt and _song_colloq_match(phrase, txt))
             if any(c["title"] == nm and c["artist"] == ar for c in cands):
                 continue
+            if _song_is_rejected([nm], [ar]):
+                continue
             cands.append({"title": nm, "artist": ar, "hl": hl})
-        if not cands:
-            logger.info(f"[APPLE-LYR] q={q[:40]!r} store={sf} hits=0 lyric_hl=False")
-            continue
-        # کاندیدایی که lyricHighlightsِ خودِ اپل‌موزیک مچ شده ⇒ با اطمینانِ بالا
-        pick = next((c for c in cands if c["hl"]), None)
-        if pick is None:
-            _wv = _fs_want_variant(q)                   # کاربر/بیت خودش live/acoustic/remix خواسته؟
-            pick = next((c for c in cands if _wv or not _fs_title_variant_kind(c["title"])), None) or cands[0]
-        if _song_is_rejected([pick["title"]], [pick["artist"]]):
-            continue
-        logger.info(f"[APPLE-LYR] q={q[:40]!r} store={sf} hits={len(cands)} lyric_hl={bool(pick['hl'])} "
-                    f"picked={pick['artist']} - {pick['title']!r}")
-        return pick["title"], pick["artist"], bool(pick["hl"]), len(cands)
-    return None
+        # نامزدهای نسخهٔ فرعی (Live/Remix) آخر می‌روند
+        cands.sort(key=lambda c: 0 if (c["hl"] or (_wv or not _fs_title_variant_kind(c["title"]))) else 1)
+        logger.info(f"[APPLE-LYR] q={q[:40]!r} store={sf} hits={len(cands)} "
+                    f"lyric_hl={sum(1 for c in cands if c['hl'])}"
+                    + (f" picked={cands[0]['artist']} - {cands[0]['title']!r}" if cands else ""))
+        if cands:
+            return cands
+        continue
+    return []
 
 
-def _song_apple_identify(phrase: str):
+def _song_apple_identify(phrase: str, cancel=None):
     """اپل‌موزیک: بیت ← «Title» از Artist. None = نتیجه‌ای نبود؛ مسیرهای بعدی ادامه می‌دهند.
 
-    تأیید بدونِ Genius (که 403 می‌خورد):
-      • اگر خودِ اپل‌موزیک `lyricHighlights` داده و با کلماتِ متمایزِ بیت مچ شده ⇒ اطمینانِ بالا (بدونِ اسکنِ ۲۰ آهنگ).
-      • وگرنه ⇒ کاندیدای برتر سریع با متنِ واقعی (lrclib / سایتِ موزیکِ فارسی) چک می‌شود؛ فقط در صورتِ تطابق پذیرفته می‌شود."""
+    ① چند کاندیدای برترِ اپل (تا ۸) **موازی** با متنِ واقعی (lrclib / سایتِ موزیکِ فارسی) بررسی می‌شوند
+       و فقط کاندیدایی پذیرفته می‌شود که **کلِ بیتِ کاربر** را پوشش دهد (پوششِ ≥۸۰٪ + کلمهٔ لنگر).
+    ② اگر خودِ اپل `lyricHighlights` داده و با کلماتِ متمایزِ بیت مچ شده ⇒ اطمینانِ بالا (بدونِ اسکنِ Genius)."""
     if not (_APPLE_LYR_ON and phrase and len(phrase.split()) >= _APPLE_LYR_MIN_WORDS):
         return None
-    ck = _song_norm(phrase)
-    hit = _APPLE_LYR_CACHE.get(ck)
-    if hit and _song_is_rejected([hit[0]], [hit[1]]):
-        hit = None
-    hl_ok = False
-    if not hit:
-        _r = _apple_lyric_search(phrase)
-        if _r:
-            hit = (_r[0], _r[1])
-            hl_ok = bool(_r[2])
-            if not getattr(_SONG_TL, "rejected", None):
-                _APPLE_LYR_CACHE[ck] = hit
-    if not hit:
+    cands = _apple_lyric_search(phrase) or []
+    if not cands:
         logger.info(f"[APPLE-LYR] نتیجه‌ای نبود ← {phrase[:40]!r}")
         return None
-    logger.info(f"[APPLE-LYR] نتیجهٔ اول: {hit[1]} - {hit[0]} ← {phrase[:40]!r}")
-    # اپل اسم‌ها را لاتین می‌دهد؛ اگر بیت فارسی بوده، نسخهٔ فارسیِ اسم/خواننده هم کنارش می‌ماند (اجباری به لاتین نمی‌شود)
-    fa = bool(_SONG_FA_RE.search(phrase or ""))
-    if hl_ok:
-        sure = True                                     # lyricHighlightsِ خودِ اپل‌موزیک مچ شد ⇒ نیازی به اسکنِ Genius نیست
-        logger.info(f"[APPLE-LYR] lyricHighlights مچ شد ⇒ اطمینانِ بالا (بدونِ اسکنِ Genius): {hit[1]} - {hit[0]}")
-    else:
-        # تأییدِ سریع با متنِ واقعی (lrclib یا سایتِ موزیکِ فارسی) — بدونِ اسکنِ ۲۰ آهنگِ Genius
-        try:
-            _txt = _song_candidate_text(hit[1], hit[0], 3.0, phrase)
-        except Exception:
-            _txt = ""
-        sure = bool(_txt and _song_colloq_match(phrase, _txt))
-        if not sure and _song_title_in_phrase(hit[0], phrase):
-            sure = True                 # نامِ آهنگ خودش داخلِ مصرع است ⇒ نامِ درست است
-        if not sure:
-            logger.info(f"[APPLE-LYR] رد شد (متنِ واقعی مچ نشد): {hit[0]!r} / {hit[1]!r}")
+    cands = cands[:8]
+    # ① کاندیدایی که lyricHighlightsِ خودِ اپل‌موزیک مچ شده ⇒ فوری و با اطمینانِ بالا
+    for c in cands:
+        if c.get("hl"):
+            logger.info(f"[APPLE-LYR] lyricHighlights مچ شد ⇒ اطمینانِ بالا: {c['artist']} - {c['title']}")
+            return _song_head(c["title"], c["artist"], sure=True,
+                              fa_hint=bool(_SONG_FA_RE.search(phrase or "")))
+    # ② بقیهٔ کاندیداها ⇒ بررسیِ موازیِ متنِ واقعی (بدونِ Genius)
+    from concurrent.futures import ThreadPoolExecutor as _TPE
+    hits = []
+
+    def _check(c):
+        if cancel is not None and cancel.is_set():
             return None
-        logger.info(f"[APPLE-LYR] با متنِ واقعی تأیید شد: {hit[1]} - {hit[0]}")
-    if not sure and not _song_title_in_phrase(hit[0], phrase):
-        logger.info(f"[APPLE-LYR] رد شد (متن تأیید نشد و اسم آهنگ در مصرع نیست): {hit[0]!r}")
+        try:
+            txt = _song_candidate_text(c["artist"], c["title"], 2.5, phrase)
+        except Exception:
+            return None
+        if not txt:
+            return None
+        ok, cov, anchor_ok, missing, win = _song_verify_line(phrase, txt)
+        logger.info(f"[APPLE-LYR] q={phrase[:30]!r} cand='{c['artist']} - {c['title']}' cov={cov:.2f} "
+                    f"anchor_ok={anchor_ok} missing={missing}")
+        if ok:
+            return (c, cov, anchor_ok, missing, win)
         return None
-    return _song_head(hit[0], hit[1], sure=sure, fa_hint=fa)
+
+    try:
+        with _TPE(max_workers=min(6, len(cands))) as ex:
+            futs = [ex.submit(_check, c) for c in cands]
+            for f in futs:
+                try:
+                    r = f.result(timeout=3.0)
+                except Exception:
+                    r = None
+                if r:
+                    hits.append(r)
+                    break
+    except Exception as e:
+        logger.info(f"[APPLE-LYR] بررسیِ موازی خطا :: {_err_cause(e)}")
+    if not hits:
+        logger.info(f"[APPLE-LYR] هیچ‌کدام از {len(cands)} نتیجهٔ اپل روی کلِ بیت تأیید نشد ⇒ رد")
+        return None
+    c, cov, anchor_ok, missing, win = hits[0]
+    logger.info(f"[APPLE-LYR] با متنِ واقعی تأیید شد: {c['artist']} - {c['title']} (cov={cov:.2f})")
+    return _song_head(c["title"], c["artist"], sure=True, fa_hint=bool(_SONG_FA_RE.search(phrase or "")))
 
 
 def _song_apple_verified(title: str, artist: str, phrase: str) -> bool:
@@ -35647,28 +35716,77 @@ def _song_key_tokens(phrase: str) -> list:
     return keys if len(keys) >= 2 else toks
 
 
-def _song_colloq_match(phrase: str, text: str) -> str:
-    """تطابقِ محاوره‌فهم: پنجره‌ای از متنِ واقعی که کلیدواژه‌های بیت را (با معادل‌ها) در خود دارد.
+_SONG_GENERIC_STOP = frozenset("""
+از به با یه یک که رو هم این اون تا در و یا من ما تو توی آنجا انجا اینجا اینا اونا
+است هست بود شد شه میشه نمیشه میگه میگم دارد دارد داره همینطور همینه همینجا همین
+""".split())
+_SONG_VERIFY_COVER = 0.8      # حداقلِ پوششِ کلماتِ محتواییِ کلِ بیت
+_SONG_VERIFY_WINDOW = 16      # حداکثرِ فاصلهٔ کلمات (پنجرهٔ نزدیک، نه پراکنده در کلِ آهنگ)
+_SONG_FUZZY_MIN = 0.82        # شباهتِ لازم برای غلطِ تایپیِ ۱-۲ حرفی
 
-    «اونجا توی بازارچه پشت در های بسته» ≡ «آنجا تو بازارچه پشت درهای بسته» ✔"""
-    keys = _song_key_tokens(phrase)
-    toks = _song_colloq_tokens(text)[:3000]
-    if len(keys) < 2 or len(toks) < 2:
+
+def _song_fuzzy_word(a: str, b: str) -> bool:
+    """دو کلمه یکی‌اند (غلطِ تایپیِ ۱-۲ حرف: «بازاچه» ↔ «بازارچه»)؟"""
+    if a == b:
+        return True
+    if abs(len(a) - len(b)) > 2:
+        return False
+    return difflib.SequenceMatcher(None, a, b).ratio() >= _SONG_FUZZY_MIN
+
+
+def _song_content_keys(phrase: str) -> list:
+    """کلماتِ محتواییِ کلِ بیتِ کاربر (بدونِ ایست‌واژه‌های خیلی عمومی) — همین‌ها باید در متنِ واقعی باشند."""
+    toks = _song_colloq_tokens(phrase)
+    return [w for w in toks if w not in _SONG_GENERIC_STOP and len(w) >= 2]
+
+
+def _song_anchor_word(keys: list) -> str:
+    """«لنگرِ» بیت: نادرترین/بلندترین کلمهٔ محتوایی (مثل «بازارچه») — باید در متنِ واقعی باشد."""
+    if not keys:
         return ""
-    ks = set(keys)
-    need = max(2, len(keys) - 1)
-    span = len(keys) + 3
-    best = ""
+    cand = [w for w in keys if len(w) >= 5]
+    return max(cand or keys, key=len)
+
+
+def _song_verify_line(phrase: str, text: str, cover: float = _SONG_VERIFY_COVER):
+    """متنِ واقعیِ ترانه را با **کلِ بیتِ کاربر** می‌سنجد ⇒ (ok, cov, anchor_ok, missing, window).
+
+    قانونِ سخت (ضدِ تأییدِ اشتباه):
+      ۱) پوششِ ≥۸۰٪ کلماتِ محتواییِ کلِ بیت در یک پنجرهٔ نزدیک (≤۱۶ کلمه)
+      ۲) «کلمهٔ لنگر» (نادرترین/بلندترین کلمه، با تحملِ غلطِ تایپی) حتماً داخلِ همان پنجره باشد
+    ⇒ «پشت درهای بسته» بدونِ «بازارچه» ⇒ رد (anchor_ok=False)."""
+    keys = _song_content_keys(phrase)
+    toks = _song_colloq_tokens(text)[:4000]
+    if len(keys) < 2 or len(toks) < 2:
+        return False, 0.0, False, list(keys), ""
+    anchor = _song_anchor_word(keys)
+    best = (0.0, False, set(), "")
+    span = max(4, min(_SONG_VERIFY_WINDOW, len(keys) + 8))
     for i in range(0, max(1, len(toks) - 1)):
         win = toks[i:i + span]
-        hit = sum(1 for w in win if w in ks)
-        if hit >= need:
-            cand = " ".join(win)
-            if len(cand) < len(best) or not best:
-                best = cand
-            if hit >= len(keys):
-                return cand
-    return best
+        wset = set(win)
+        hit = set()
+        for k in keys:
+            if k in wset:
+                hit.add(k)
+                continue
+            if len(k) >= 5 and any(len(w) >= 5 and _song_fuzzy_word(k, w) for w in win):
+                hit.add(k)                        # تحملِ غلطِ تایپی
+        if not hit:
+            continue
+        cov = len(hit) / len(keys)
+        anchor_ok = bool(anchor and anchor in hit)
+        if cov > best[0] or (cov == best[0] and anchor_ok and not best[1]):
+            best = (cov, anchor_ok, hit, " ".join(win))
+    cov, anchor_ok, hit, win = best
+    missing = [k for k in keys if k not in hit]
+    return bool(cov >= cover and anchor_ok), cov, anchor_ok, missing, win
+
+
+def _song_colloq_match(phrase: str, text: str) -> str:
+    """پنجرهٔ متن که با قوانینِ سختِ تأیید می‌خواند (پوششِ ≥۸۰٪ + کلمهٔ لنگر)؛ "" = نخواند."""
+    ok, _cov, _anchor, _miss, win = _song_verify_line(phrase, text)
+    return win if ok else ""
 
 
 def _song_key_score(phrase: str, text: str):
@@ -35792,10 +35910,11 @@ def _song_hypothesize(phrase: str, max_c: int = 5) -> list:
         p = re.sub(r"\s+", " ", str(phrase or "")).strip()
         if len(p) < 4:
             return []
-        models = [m for m in ("gemini-3.6-flash", "gemini-3.8-flash", "gemini-3.5-flash-lite")
+        models = [m for m in ("gemini-3.1-flash-lite", "gemini-3.5-flash-lite")
                   if m in (GEMINI_MODELS or [])]
         if not models:
             models = list(GEMINI_MODELS or [])[:2]
+        # NOTE: gemini-3.6/3.8-flash عمداً اینجا نیستند (تایم‌اوت/503 دادند و کلِ ربات را معطل می‌کردند)
         prompt = _SONG_HYP_PROMPT.format(phrase=p[:160], n=max(2, int(max_c or 5)))
         for provider in ("gemini", "groq", "cloudflare"):
             if not _ai_keys_of(provider):
@@ -35878,12 +35997,14 @@ def _song_candidate_text(singer: str, song: str, budget: float = 5.0, phrase: st
     return ""
 
 
-def _identify_via_hypothesize_verify(phrase: str, budget: float = 14.0):
+def _identify_via_hypothesize_verify(phrase: str, budget: float = 14.0, cancel=None):
     """مسیرِ «حدسِ کاندیدا + تأییدِ قطعی روی متنِ واقعی» ⇒ {title, artist, matched} یا None.
 
     چرا؟ جستجوی سایت‌های موزیک با *نامِ خواننده و آهنگ* خیلی مطمئن‌تر از جستجو با *متنِ شعر* است.
     این مسیر هیچ توهمی نمی‌سازد: کاندیدا فقط وقتی قبول می‌شود که **متنِ واقعیِ ترانه** بیتِ کاربر را داشته باشد."""
     t0 = time.time()
+    if cancel is not None and cancel.is_set():
+        return None
     cands = _song_hypothesize(phrase, 5)
     if not cands:
         logger.info("[SONG-HYP] کاندیدایی ساخته نشد")
@@ -35897,6 +36018,8 @@ def _identify_via_hypothesize_verify(phrase: str, budget: float = 14.0):
         with _TPE(max_workers=min(5, len(cands))) as ex:
             futs = {ex.submit(_song_candidate_text, s, t, v_budget, phrase): (s, t) for s, t in cands}
             for f, (s, t) in futs.items():
+                if cancel is not None and cancel.is_set():
+                    break                     # آهنگ جای دیگری تأیید شد ⇒ این مسیر فوراً رها شود
                 try:
                     txt = f.result(timeout=max(0.5, v_budget))
                 except Exception:
@@ -36010,7 +36133,8 @@ def _song_fa_site_posts(dom: str, query: str, per_page: int = 5, deadline: float
     return _song_fa_html_posts(dom, query, deadline or (time.monotonic() + 8))
 
 
-def _identify_via_fa_sites(phrase: str, singer_hint: str = "", matched: str = "", budget: float = _SONG_FA_BUDGET):
+def _identify_via_fa_sites(phrase: str, singer_hint: str = "", matched: str = "", budget: float = _SONG_FA_BUDGET,
+                           cancel=None):
     """۳ کلمهٔ متمایز بیت در WP REST سایت‌ها (موازی) → {title, artist, matched, url} فقط اگر مصرع در متن همان پست باشد.
 
     دو دور: ① کلِ بیت (دو املا) ② اگر تأیید نشد ⇒ زیربخش‌ها/نیمهٔ دیگرِ بیت (تا غلطِ تایپیِ نیمهٔ اول کل را صفر نکند)."""
@@ -36031,7 +36155,7 @@ def _identify_via_fa_sites(phrase: str, singer_hint: str = "", matched: str = ""
     # دور ۱ = ۲ تا ۳ کلمهٔ نادر ؛ دور ۲ = تکِ کلمهٔ نادر (پست‌های بیشتری برمی‌گرداند)
     _rounds = [_qs[:2]] + ([_qs[2:]] if len(_qs) > 2 else [])
     for _ri, _round_q in enumerate(_rounds):
-        if found or not _round_q:
+        if found or not _round_q or (cancel is not None and cancel.is_set()):
             break
         _r_end = min(t_end, time.time() + (budget * 0.62 if _ri == 0 else budget))
         if _ri > 0:
@@ -36080,24 +36204,24 @@ def _identify_via_fa_sites(phrase: str, singer_hint: str = "", matched: str = ""
     return best
 
 
-def _song_fa_identify_answer(phrase: str):
-    hit = _identify_via_fa_sites(phrase)
+def _song_fa_identify_answer(phrase: str, cancel=None):
+    hit = _identify_via_fa_sites(phrase, cancel=cancel)
     if not hit or _song_is_rejected([hit["title"]], [hit["artist"]]):
         return None
     return _song_head(hit["title"], hit["artist"], sure=True, fa_hint=True)
 
 
-def _song_fast_identify(phrase: str, with_apple: bool = True):
+def _song_fast_identify(phrase: str, with_apple: bool = True, cancel=None):
     """سایت‌های فارسی + اپل‌موزیک + lyricsify موازی با سقف ~4s → (جواب قطعی|None, حدس ضعیف, futureها).
 
     with_apple=False ⇒ اپل‌موزیک جدا (اولویتِ اول) اجرا می‌شود و اینجا تکرار نمی‌شود."""
     rej = getattr(_SONG_TL, "rejected", None)
 
-    def _run(fn):
+    def _run(fn, *extra):
         prev = getattr(_SONG_TL, "rejected", None)
         _SONG_TL.rejected = rej
         try:
-            return _song_drop_rejected(fn(phrase), fn.__name__)
+            return _song_drop_rejected(fn(phrase, *extra), fn.__name__)
         except Exception as e:
             logger.warning(f"[SONG-FAST] {fn.__name__} failed: {_err_cause(e)}")
             return None
@@ -36106,7 +36230,8 @@ def _song_fast_identify(phrase: str, with_apple: bool = True):
 
     _fns = (_song_fa_identify_answer, _song_apple_identify, _lyricsify_identify) if with_apple \
         else (_song_fa_identify_answer, _lyricsify_identify)
-    futs = [_SONG_FAST_POOL.submit(_run, fn) for fn in _fns]
+    futs = [_SONG_FAST_POOL.submit(_run, fn, cancel) if fn is _song_fa_identify_answer
+            else _SONG_FAST_POOL.submit(_run, fn) for fn in _fns]
     ans, weak = _song_harvest(futs, _SONG_FAST_BUDGET)
     return ans, weak, futs
 
@@ -36145,8 +36270,9 @@ def _song_identify_phrase(user_text: str, phrase: str, from_voice: bool = False)
     # مسیرِ موازیِ «حدسِ کاندیدا + تأیید روی متنِ واقعی» — از همان ثانیهٔ اول و در استخرِ خودش
     # (اگر داخلِ _song_fast_identify صف می‌شد، دیر شروع می‌شد و بودجهٔ تأیید را می‌خورد).
     hyp_f = None
+    _cancel_ev = threading.Event()         # با تأییدِ قطعی ⇒ SONG-HYP و SONG-FA فوراً رها می‌شوند
     try:
-        hyp_f = _SONG_HYP_POOL.submit(_identify_via_hypothesize_verify, phrase)
+        hyp_f = _SONG_HYP_POOL.submit(_identify_via_hypothesize_verify, phrase, 14.0, _cancel_ev)
     except Exception as e:
         logger.info(f"[SONG-HYP] شروع نشد :: {_err_cause(e)}")
     # گامِ اول و اصلی: APPLE-LYR (هم‌زمان شروع می‌شود ولی اولویتِ تصمیم دارد ⇒ مسیرهای کند اجرا نشوند)
@@ -36155,14 +36281,16 @@ def _song_identify_phrase(user_text: str, phrase: str, from_voice: bool = False)
         apple_f = _SONG_FAST_POOL.submit(_song_apple_identify, phrase)
     except Exception as e:
         logger.info(f"[APPLE-LYR] شروع نشد :: {_err_cause(e)}")
-    ans, weak, fast = _song_fast_identify(phrase, with_apple=False)   # سایت‌های فارسی/lyricsify موازی
+    ans, weak, fast = _song_fast_identify(phrase, with_apple=False, cancel=_cancel_ev)   # سایت‌های فارسی/lyricsify موازی
     if ans:
+        _cancel_ev.set()
         _keep(ans)
         return ans
     try:
         if apple_f is not None:
             apple = apple_f.result(timeout=max(0.5, _APPLE_LYR_STEP_SEC))
             if apple:
+                _cancel_ev.set()          # تردهای زامبیِ SONG-HYP/SONG-FA متوقف شوند
                 logger.info(f"[APPLE-LYR] نتیجهٔ اپل‌موزیک ⇒ مستقیم به FULLSONG: {apple[:90]!r}")
                 _keep(apple)
                 return apple
@@ -55790,7 +55918,8 @@ def _webpic_query(question: str, web_q: str = "", reply_ctx: str = "", hist=None
         block += f"\nRecent conversation (oldest first): {hsn}"
     # تصمیمِ «عکس لازم است؟» ⇒ فقط مدلِ سبک/کم‌تأخیر (lite) و با سقفِ ~۳.۵ ثانیه:
     # light=True ⇒ تایم‌اوت/شلوغی فقط «کول‌داونِ سبک» می‌سازد و مدل‌های اصلیِ عامل (3.6/3.8) را سالم نگه می‌دارد.
-    d = _ai_light_json(_WEBPIC_QUERY_PROMPT, block, _WEBPIC_AI_TIMEOUT, max_tokens=80, per_min=1.2, per_frac=0.35,
+    # per_min/per_frac ⇒ هر تلاشِ مدل حداقل ۲ ثانیه (۱.۲ ثانیه ⇒ تایم‌اوتِ پیاپیِ 3.5/3.6/3.8-flash)
+    d = _ai_light_json(_WEBPIC_QUERY_PROMPT, block, _WEBPIC_AI_TIMEOUT, max_tokens=80, per_min=2.0, per_frac=0.6,
                        light=True)
     if isinstance(d, dict):
         q = str(d.get("query") or "")
@@ -56004,6 +56133,10 @@ def _webpic_send_with_answer(msg, wait_msg, reply: str, wp: dict):
         return None
     _webpic_mark_sent(msg.chat.id, wp)
     if wait_msg is not None:
+        try:
+            stop_and_finalize(msg.chat.id, wait_msg.message_id)   # کارت/نوار دیگر حقِ ادیتِ این پیام را ندارند
+        except Exception:
+            pass
         _delete_message_async(msg.chat.id, wait_msg.message_id)
     logger.info(f"[WEBPIC] ✅ عکس + جواب (کپشن) ارسال شد | q={wp.get('query')!r} | chat={msg.chat.id}")
     return sent
@@ -65635,11 +65768,18 @@ def _ai_light_json(system_prompt: str, user_block: str, timeout: float, max_toke
             _lim = len(models) if _agent_gem else 2
             if light and not quality:
                 # کارِ سبک: فقط اولین مدلی که کول‌داون ندارد؛ اگر کند بود یا همه در کول‌داون بودند ⇒ سرویسِ بعدی (Groq)
+                # ⇒ فقط مدلِ lite: مدلِ کامل (3.6/3.8-flash) برای یک کارِ اختیاری مثل webpic هرگز صدا زده نمی‌شود
                 _now_l = time.time()
                 _live = [m_ for m_ in models
                          if max(_AI_MODEL_COOLDOWN.get((provider, m_), 0), _AI_MODEL_COOLDOWN.get((provider, m_, key), 0),
                                 _LIGHT_CD.get((provider, m_), 0)) <= _now_l]
-                if not _live:
+                _lite_l = [m_ for m_ in _live if "lite" in str(m_).lower()]
+                if _lite_l:
+                    _live = _lite_l
+                elif _live:
+                    _why.append(f"{provider}: فقط مدلِ کامل در دسترس است (کارِ سبک ⇒ رد)")
+                    continue
+                else:
                     _why.append(f"{provider}: همهٔ مدل‌ها در کول‌داون (کارِ سبک ⇒ سرویسِ بعدی)")
                     continue
                 _live.sort(key=lambda m_: 0 if "lite" in str(m_).lower() else 1)      # کارِ سبک: lite سریع اول (sort پایدار؛ بدون lite تغییری نمی‌کند)
@@ -68137,10 +68277,10 @@ def _rich_send(msg, wait_msg, rich_html: str, image_url: str = ""):
     if not rich_html or time.time() < _RICH_OFF_UNTIL[0]:
         return None
     _t_rich = time.perf_counter()
-    # پیش از نوشتنِ جوابِ نهایی: نوارِ انتظار متوقف + finalized ⇒ بعد از این هیچ فریمِ ▰▱▱ ممکن نیست
+    # پیش از نوشتنِ جوابِ نهایی: نوارِ ▰▱▱ و کارتِ «◆ نخود» متوقف + finalized ⇒ بعد از این هیچ ادیتی ممکن نیست
     if wait_msg is not None:
         try:
-            _wait_finalize((msg.chat.id, wait_msg.message_id))
+            stop_and_finalize(msg.chat.id, wait_msg.message_id)
         except Exception:
             pass
     variants = ([f'<img src="{html.escape(image_url, quote=True)}"/>' + rich_html] if image_url else []) + [rich_html]
@@ -68292,9 +68432,9 @@ def _agent_t_finish(st: "_AgentState", args: dict) -> str:
         for _bi, _body in enumerate(_bodies):
             try:
                 if st.wait_msg is not None and not st.wait_gone:
-                    # نوارِ انتظار باید پیش از جوابِ نهایی متوقف شود (وگرنه فریمِ ▰▱▱ جواب را بازنویسی می‌کند)
+                    # نوارِ ▰▱▱ و کارتِ «◆ نخود» باید پیش از جوابِ نهایی متوقف شوند
                     try:
-                        _wait_finalize((st.msg.chat.id, st.wait_msg.message_id))
+                        stop_and_finalize(st.msg.chat.id, st.wait_msg.message_id)
                     except Exception:
                         pass
                     sent = bot.edit_message_text(_body, st.msg.chat.id, st.wait_msg.message_id, parse_mode="HTML")
@@ -69228,7 +69368,7 @@ def _board_start(st, force: bool = False) -> None:
         if st.trace is not None:
             st.trace.close()
         try:
-            _dots_stop((b.chat_id, wm.message_id))
+            stop_and_finalize(b.chat_id, wm.message_id)
         except Exception:
             pass
     ok = b.render(edit_mid=wm.message_id if wm is not None else None)
@@ -71747,7 +71887,10 @@ def _fullsong_web_full(titles, artists, tmpd, deadline, ref_dur: float = 0.0, ca
                 except BaseException as e:
                     logger.info(f"[FULLSONG-WEB] صفحه خطا :: {_err_cause(e)}")
         finally:
-            _pgx.shutdown(wait=False)
+            try:
+                _pgx.shutdown(wait=False, cancel_futures=True)
+            except TypeError:
+                _pgx.shutdown(wait=False)
         logger.info(f"[FULLSONG-WEB] صفحه‌ها موازی: {len(_pre_pages)}/{len(_need_pg)} در سقفِ {_FS_WEB_PAGES_SEC}s")
     _pg_dbg = []                      # «دامنه:status/حجم/لینکِ خام» برای هر صفحه؛ علتِ ۰ لینک (403/timeout/نامرتبط/پارسر) معلوم شود
     for u, txt in urls[:12]:
@@ -72230,7 +72373,7 @@ def _direct_fa_sites_fetch(artists, titles, clean_title, tmpd, deadline, ref_dur
         _tpl = _FS_DIRECT_SEARCH_TPL.get(dom, "https://{dom}/?s={q}")
         _site_dead = min(deadline - 8, time.monotonic() + _FS_DIRECT_SITE_SEC)
         for q in queries:
-            if time.monotonic() > _site_dead or _stop():
+            if time.monotonic() > _site_dead or _stop() or _found_ev.is_set():
                 return None
             rest = _fs_wp_rest_posts(dom, q, _site_dead)          # None ⇒ خطا/403/404/غیرJSON ⇒ /?s= قبلی
             if rest:
@@ -72298,7 +72441,7 @@ def _direct_fa_sites_fetch(artists, titles, clean_title, tmpd, deadline, ref_dur
                 return (-_fs_quality_score(mu), -(1 if any(p in n for p in phrases) else 0))
             urls.sort(key=lambda _u: (0 if _verd.get(_u) == "ok" else 1, _rank(_u)))   # فایل‌های دارای نامِ خواننده اول
             for mu in urls[:3]:
-                if time.monotonic() > deadline - 6 or _stop():
+                if time.monotonic() > deadline - 6 or _stop() or _found_ev.is_set():
                     return None
                 try:
                     dl = _fam_direct_mp3(mu, d, purl, min(_FULLSONG_DL_MAX_BYTES, _FULLSONG_MAX_BYTES), deadline,
@@ -72334,6 +72477,7 @@ def _direct_fa_sites_fetch(artists, titles, clean_title, tmpd, deadline, ref_dur
     if want_variant:                      # ریمیکس/کاور/لایو خواسته شده ⇒ گروهِ آرشیوی/ریمیکس هم (بدونِ تکرارِ سایتِ گروهِ اصلی)
         _sites += [d for d in _FS_DIRECT_ARCHIVE_SITES if d not in _sites]
     _ex = _TPE(max_workers=len(_sites))
+    _found_ev = threading.Event()         # به‌محضِ اولین فایلِ معتبر ⇒ بقیهٔ سایت‌ها فوراً رها می‌شوند
     _weak = None                          # نتیجهٔ «خواننده تأییدنشده»: فقط اگر هیچ سایتی نسخهٔ تأییدشده نداد
     try:
         futs = {_ex.submit(_site, dom): dom for dom in _sites}
@@ -72350,12 +72494,17 @@ def _direct_fa_sites_fetch(artists, titles, clean_title, tmpd, deadline, ref_dur
                         if _weak is None or _FS_CONF_RANK.get(res[4], 2) < _FS_CONF_RANK.get(_weak[4], 2):
                             _weak = res
                         continue          # برندهٔ فوری نیست؛ سایت‌های دیگر هنوز ممکن است فایلِ تأییدشده بدهند
+                    _found_ev.set()      # برنده پیدا شد ⇒ سایت‌های دیگر همین حالا رها شوند
                     return res
         except Exception as e:
             logger.info(f"[DIRECT-SITE] پایانِ بودجه: {_err_cause(e) or type(e).__name__}")
     finally:
         _stop_ev.set()
-        _ex.shutdown(wait=False)
+        _found_ev.set()
+        try:
+            _ex.shutdown(wait=False, cancel_futures=True)     # بدونِ انتظارِ تردهای کند
+        except TypeError:
+            _ex.shutdown(wait=False)
     return _weak
 
 
@@ -72435,7 +72584,8 @@ def _fullsong_browser_exact(titles, artists, tmpd, deadline):
     _cands_all = []
     _page_budget = max(8, min(25, int(deadline - time.monotonic() - 8)))
     try:
-        with _TPE(max_workers=min(5, len(urls[:8]))) as _pex:
+        _pex = _TPE(max_workers=min(5, len(urls[:8])))
+        try:
             _futs = {_pex.submit(_fam_fetch_page, u, "", min(deadline, time.monotonic() + _page_budget)): (u, txt)
                      for u, txt in urls[:8]}
             for _f in _futs:
@@ -72458,6 +72608,11 @@ def _fullsong_browser_exact(titles, artists, tmpd, deadline):
                     mu = m.get("url") if isinstance(m, dict) else m
                     if mu:
                         _cands_all.append((mu, u, hay, u))
+        finally:
+            try:
+                _pex.shutdown(wait=False, cancel_futures=True)     # بدونِ انتظارِ صفحه‌های کند
+            except TypeError:
+                _pex.shutdown(wait=False)
     except Exception as e:
         logger.info(f"[BROWSER] خطای موازی :: {_err_cause(e)}")
     # نتیجه‌هایی که متنشان به آهنگ اشاره دارد اول؛ بقیه بعد (تا فایلِ درست جلوتر بیفتد)
@@ -72905,7 +73060,10 @@ def _fullsong_fetch(names, persian_hint: bool = False, deadline: float = 0.0, ex
             _gate["stop"] = True               # fallbackِ مرورگر بعد از پایانِ شکار دیگر شروع نشود
             _gate_ev.set()
             _waves_done.set()
-            _hex.shutdown(wait=False)          # بقیهٔ آینده‌ها کشته نمی‌شوند ولی منتظرشان نمی‌مانیم
+            try:
+                _hex.shutdown(wait=False, cancel_futures=True)     # بقیهٔ آینده‌ها کشته نمی‌شوند ولی منتظرشان نمی‌مانیم
+            except TypeError:
+                _hex.shutdown(wait=False)
         logger.info(f"[FULLSONG] منبع پیدا نشد برای {artists[:1]}/{titles[:1]}")
         return None
     finally:
@@ -86785,9 +86943,9 @@ def handle_group_ai(msg: types.Message):
             _mk = _lb_kb if i == len(chunks) - 1 else None      # دکمه‌ها زیر آخرین تکه
             try:
                 if i == 0 and wait_msg:
-                    # نوارِ انتظار متوقف + finalized ⇒ بعد از این هیچ فریمِ ▰▱▱ روی همین پیام نوشته نمی‌شود
+                    # نوارِ ▰▱▱ و کارتِ «◆ نخود» متوقف + finalized ⇒ بعد از این هیچ ادیتِ کهنه‌ای ممکن نیست
                     try:
-                        _wait_finalize((msg.chat.id, wait_msg.message_id))
+                        stop_and_finalize(msg.chat.id, wait_msg.message_id)
                     except Exception:
                         pass
                     sent = bot.edit_message_text(chunk, msg.chat.id, wait_msg.message_id, reply_markup=_mk)
@@ -86836,7 +86994,7 @@ def handle_group_ai(msg: types.Message):
                 _fail_txt = ("❌ مشکلی در تحلیل عکس پیش اومد. دوباره امتحان کن." if has_img
                              else (render_text_or_default("ai_fail_msg") or "❌ مشکلی پیش اومد. دوباره امتحان کن."))
                 try:
-                    _wait_finalize((msg.chat.id, wait_msg.message_id))
+                    stop_and_finalize(msg.chat.id, wait_msg.message_id)
                 except Exception:
                     pass
                 bot.edit_message_text(_fail_txt, msg.chat.id, wait_msg.message_id)
