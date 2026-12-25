@@ -3411,12 +3411,27 @@ def _song_clean_query_phrase(phrase: str) -> str:
 
 _SONG_CHAR_MAP = str.maketrans({"ي": "ی", "ى": "ی", "ك": "ک"})
 _SONG_STOPWORDS = frozenset("تا از یه یک تو من که رو می به در این اون هم".split())
+# پسوندِ جمعِ جداافتاده («در های» = «درهای») ⇒ هرگز کلمهٔ مستقلِ کلیدی نشود
+_SONG_PLURAL_SUFFIX = frozenset(("های", "ها", "هاش", "هام", "هات", "هایش", "هایم", "هایتان", "هایون"))
+
+
+def _song_join_plurals(words: list) -> list:
+    """پسوندِ جمعِ جداافتاده را به کلمهٔ قبل می‌چسباند: «در های» ⇒ «درهای»."""
+    out = []
+    for w in words:
+        s = str(w or "").replace("\u200c", "")
+        if out and s in _SONG_PLURAL_SUFFIX:
+            out[-1] = out[-1] + w
+        else:
+            out.append(w)
+    return out
 
 
 def _song_line_parts(phrase: str):
     """بیت → (کلمه‌ها پس از حذف تکرار پشت‌سرهم و تکرارِ اول/آخر، کلمه‌های همان تکرارِ حذف‌شده)."""
     p = _song_clean_query_phrase(phrase)
     ws = (_song_dedup_phrase(p) or p).split()
+    ws = _song_join_plurals(ws)             # «در های» ⇒ «درهای» (پسوندِ جمعِ جداافتاده)
     key = [w.replace("\u200c", "") for w in ws]
     for n in (3, 2):
         if len(ws) >= 2 * n + 2 and key[:n] == key[-n:]:
@@ -3435,13 +3450,19 @@ def _song_keywords(phrase: str) -> list:
 
 
 def _song_short_queries(phrase: str) -> list:
-    """دو عبارت کوتاهِ بدون گیومه: ۳ کلمهٔ میانی، و تا ۵ کلمهٔ متمایز."""
+    """عبارت‌های کوتاهِ بدون گیومه: دنبالهٔ بیت (کلمهٔ پایانی مهم است) و میانه و پنج‌کلمه‌ای."""
     kw = _song_keywords(phrase)
     if len(kw) < 3:
         return []
+    out = []
+    if len(kw) >= 4:
+        out.append(" ".join(kw[-4:]))             # «بازارچه پشت درهای بسته» (کلمهٔ پایانی نگه داشته می‌شود)
+        out.append(" ".join(kw[-3:]))             # «پشت درهای بسته» (نیمهٔ دومِ بیت ⇒ فالبک)
     start = (len(kw) - 2) // 2
+    out.append(" ".join(kw[start:start + 3]))     # سه کلمهٔ میانی
     st2 = max(0, (len(kw) - 5) // 2)
-    return list(dict.fromkeys([" ".join(kw[start:start + 3]), " ".join(kw[st2:st2 + 5])]))
+    out.append(" ".join(kw[st2:st2 + 5]))         # پنج کلمهٔ متمایز
+    return list(dict.fromkeys(out))
 
 
 def _song_dedup_phrase(phrase: str) -> str:
@@ -5644,17 +5665,33 @@ def _fam_clean_url(u: str) -> str:
     return u.replace("&amp;", "&")
 
 
+_FAM_READER_TO = {"n": 0, "until": 0.0}      # خوانندهٔ r.jina.ai: پس از ۲ تایم‌اوتِ پیاپی ۱۵ دقیقه کنار می‌رود
+_FAM_READER_TO_MAX = 2
+_FAM_READER_TO_CD = 900
+
+
 def _fam_reader_get(url: str, timeout: float = 25) -> str:
     """خواندنِ صفحه از طریقِ خواننده (برای سایت‌های پشت Cloudflare)."""
     try:
+        if _FAM_READER_TO["until"] > time.time():
+            _fam_log("خواننده: در کول‌داون (تایم‌اوت‌های پیاپی) ⇒ رد شد")
+            return ""
         r = _fam__SESSION.get(_FAM__READER + url, timeout=timeout,
                               headers={"User-Agent": "Mozilla/5.0 (compatible; NokhodBot/1.5)",
                                        "Accept": "text/plain"})
         if r.status_code == 200 and r.text:
+            _FAM_READER_TO["n"] = 0
             return r.text
         _fam_log(f"خواننده: HTTP {r.status_code}")
     except Exception as e:
         _fam_log(f"خواننده خطا: {type(e).__name__}: {str(e)[:70]}")
+        if _fs_wp_is_timeout(e) or "timeout" in (type(e).__name__ + str(e)).lower():
+            _FAM_READER_TO["n"] = _FAM_READER_TO.get("n", 0) + 1
+            if _FAM_READER_TO["n"] >= _FAM_READER_TO_MAX:
+                _FAM_READER_TO["until"] = time.time() + _FAM_READER_TO_CD
+                _FAM_READER_TO["n"] = 0
+                logger.warning(f"[READER] r.jina.ai: {_FAM_READER_TO_MAX} تایم‌اوتِ پیاپی ⇒ "
+                               f"{_FAM_READER_TO_CD // 60} دقیقه کنار گذاشته شد")
     return ""
 
 
@@ -29200,7 +29237,11 @@ You MUST use web search. NEVER answer from memory, never guess.
 USER_MESSAGE: «{msg}»
 LINE_TO_IDENTIFY: «{phrase}»
 NOTE: the line may come from speech recognition of a voice message: some words can be misheard or misspelled
-(similar-sounding words). Match by sound and meaning too, and in "matched_text" copy the retrieved page's real wording.
+(similar-sounding words). Match by sound and meaning too, and in MATCHED copy the retrieved page's real wording.
+
+SPELLING: the Persian line may contain a small typing error (e.g. «بازاچه» instead of «بازارچه») or a separated
+plural suffix («در های» = «درهای» = «درای»). So besides the exact line, also search shorter fragments, the natural
+spelling of the doubtful word, and the second half of the line.
 
 Procedure:
 1. Search the exact line in quotes. If nothing relevant, search variants one by one: Arabic letters ي/ك instead of ی/ک;
@@ -29209,19 +29250,18 @@ Procedure:
    if the song cannot be found. Useful sources: ganjoor.net (poems), genius.com, radiojavan.com, musixmatch.com, Persian Wikipedia.
    A Persian line may contain 1 or 2 typos or misheard words (for example «تا میای» instead of «تو میای»). If the exact
    line finds nothing, search shorter fragments without quotes: 3 to 5 distinctive words from the MIDDLE of the line, also with similar-sounding spellings of a doubtful word. Fragments are only for finding
-   pages: found=true still requires a retrieved page with the song's real lyrics clearly matching most of the WHOLE line.
+   pages: FOUND: yes still requires a retrieved page with the song's real lyrics clearly matching most of the WHOLE line.
 2. A candidate is valid ONLY if a page you retrieved actually contains the line (at most 2 words different).
-   Copy that page's wording EXACTLY into "matched_text" (max 14 words). No page contains it → found=false.
+   Copy that page's wording EXACTLY into MATCHED (max 14 words). No page contains it → FOUND: no.
 3. A line can be a poem (poet) AND a song (singer) at the same time: report both. Distinguish poet/lyricist from singer.
-4. NEVER invent singer, lyricist, composer, album or year. If sources do not say it, use null.
-5. If the song's wording differs from the original poem's wording, say so in "line_differs_from_source"
-   (one short Persian sentence, e.g. which word differs) — else null.
-6. Other singers who performed/covered the same lyrics go to "others" (max 3). The best-known/original version first.
-7. When found=true for a song, you MUST extract BOTH "song_title" (the exact track name) and "singer" from the title or
-   text of the page your search tool retrieved. If you only have the singer so far, run one more search for
+4. NEVER invent singer, lyricist, composer, album or year. If sources do not say it, leave that line empty.
+5. Other singers who performed/covered the same lyrics are not reported here; the ORIGINAL famous version is what you
+   must return (see below).
+6. When FOUND: yes for a song, you MUST extract BOTH the exact track name (SONG) and the singer (SINGER) from the title
+   or text of the page your search tool retrieved. If you only have the singer so far, run one more search for
    "<singer>" "<matched line>" (or: <singer> دانلود آهنگ <distinctive words>) BEFORE answering, to get the exact track
-   title. Also give "source_url": the real URL of the retrieved page that contains the line. Only if no retrieved page shows the title,
-   leave "song_title" null; never invent it and never use the lyric line itself as the title.
+   name. Also give URL: the real URL of the retrieved page that contains the line. Only if no retrieved page shows the title,
+   leave SONG empty; never invent it and never use the lyric line itself as the title.
 
 ORIGINAL VERSION AND OFFICIAL TRACK NAME (absolute priority):
 - Many Iranian music sites (musicdel, upsong, sevilmusics and others) publish pages for covers, Instagram
@@ -29230,15 +29270,76 @@ ORIGINAL VERSION AND OFFICIAL TRACK NAME (absolute priority):
 - NEVER settle for the first download result. Before answering, check at least 2 or 3 results, or run a second search:
   <line keywords> متن کامل آهنگ   or   <line keywords> خواننده اصلی
   to find the ORIGINAL famous version and its official track name, not a cover, remix, AI version or SEO title.
-- If both an old/famous original and a newer cover exist, ALWAYS put the original in "song_title" and "singer".
+- If both an old/famous original and a newer cover exist, ALWAYS put the original in SONG and SINGER.
   Take the official track name from the lyrics page, album or discography, never from "دانلود آهنگ <whole line>".
-- "is_cover": true if the version you return is a cover, remix or AI version. "original_checked": true only if you
-  really searched for the original version.
+- IS_COVER: yes only if the version you return really is a cover, remix or AI version.
 
-Output ONE JSON object only (no markdown, no text before or after):
-{{"found":true|false,"is_cover":false,"original_checked":false,"song_title":null,"singer":null,"poem_title":null,"poet_or_lyricist":null,"composer":null,
-"matched_text":null,"source_url":null,"line_differs_from_source":null,"others":[{{"title":"","singer":""}}],"confidence":"high|medium|low"}}
+Answer ONLY with these plain text lines (one per line, no braces, no code block, nothing before or after):
+FOUND: yes or no
+SONG: the exact official track name (only when FOUND is yes; otherwise leave empty)
+SINGER: the original singer's name (not a cover artist; empty if unknown)
+MATCHED: the exact wording you saw in the retrieved page (max 14 words; empty when not found)
+CONF: high or low
+IS_COVER: yes or no
+URL: the exact URL of the retrieved page that contains the line
+POEM: the poem's name if this line comes from a published poem (empty otherwise)
+LYRICIST: the poet or lyricist if the sources say it (empty otherwise)
+COMPOSER: the composer if the sources say it (empty otherwise)
 Write names and titles in Persian script when the source does."""
+
+
+_GROQ_KV_RE = re.compile(r"^\s*([A-Z][A-Z_ ]{1,26})\s*:\s*(.*)$", re.M)
+
+
+def _groq_kv_parse(content: str) -> dict:
+    """متنِ «KEY: VALUE» مدل → دیکشنری (آخرین مقدارِ هر کلید)."""
+    out = {}
+    for m in _GROQ_KV_RE.finditer(str(content or "")):
+        k = m.group(1).strip().upper().replace(" ", "_")
+        v = str(m.group(2) or "").strip()
+        if k and v:
+            out[k] = v
+    return out
+
+
+def _groq_kv_blocks(content: str) -> list:
+    """بلوک‌های «RESULT» از متنِ «KEY: VALUE» ⇒ فهرستِ دیکشنری."""
+    txt = str(content or "")
+    parts = re.split(r"(?im)^\s*-{0,3}\s*RESULT\s*\d*\s*:?\s*$", txt)
+    out = []
+    for p in parts[1:]:
+        d = _groq_kv_parse(p)
+        if d.get("URL"):
+            out.append(d)
+    return out
+
+
+def _song_kv_to_dict(kv: dict) -> dict:
+    """«KEY: VALUE» ⇒ دیکشنریِ داخلی (هم‌شکلِ خروجیِ قبلیِ این موتور)."""
+
+    def _v(k):
+        return str(kv.get(k) or "").strip()
+
+    def _yes(k):
+        return _v(k).lower() in ("yes", "true", "1", "بله", "آری", "y")
+
+    d = {"found": _yes("FOUND"), "is_cover": _yes("IS_COVER"), "original_checked": False,
+         "song_title": _v("SONG") or None, "singer": _v("SINGER") or None,
+         "poem_title": _v("POEM") or None, "poet_or_lyricist": _v("LYRICIST") or None,
+         "composer": _v("COMPOSER") or None, "matched_text": _v("MATCHED") or None,
+         "source_url": _v("URL") or None, "line_differs_from_source": None, "others": [],
+         "confidence": (_v("CONF") or "low").lower()}
+    if d["confidence"] not in ("high", "medium", "low"):
+        d["confidence"] = "low"
+    return d
+
+
+def _song_kv_answer(content: str):
+    """پاسخِ مدل ← دیکشنری: اول «KEY: VALUE» و اگر نبود، پارسرِ قدیمی (ساختارِ {}) به‌عنوان فالبک."""
+    kv = _groq_kv_parse(content)
+    if kv.get("FOUND") or kv.get("SONG") or kv.get("MATCHED") or kv.get("URL"):
+        return _song_kv_to_dict(kv)
+    return _song_json(content)
 
 
 def _song_json(text: str):
@@ -30797,13 +30898,17 @@ Find up to {n} web pages that answer this query with REAL, current information (
 - Output ONLY URLs and facts you literally saw in the search results or in a page you opened. NEVER invent a URL, a price or a date from memory.
 - Prefer authoritative and up-to-date sources (official shops, price-comparison and reference sites, major news sites).
 - FRESHNESS: a page whose content is older than {max_age} days is NOT acceptable for a current price/news question — leave it out.
-- The "snippet" must be the EXACT factual line you saw, WITH the number you actually saw (price + unit + currency, or the exact
+- The SNIPPET must be the EXACT factual line you saw, WITH the number you actually saw (price + unit + currency, or the exact
   figure/date), for exactly the product/variant that was asked (e.g. the price of the iPhone 13 128GB, not the site's front page).
   A bare link with no figure is useless — do not return it.
-- If the page shows a date (publication or update date), put that exact date in "date" as YYYY-MM-DD. If you do not see a date, leave "date" empty.
-- Answer ONLY with a JSON array of objects, no prose, no markdown fence:
-  [{{"title": "<page title>", "url": "https://...", "snippet": "<one short factual line, with the exact number/date>", "date": "YYYY-MM-DD"}}]
-- If you found nothing usable, answer exactly: []"""
+- If the page shows a date (publication or update date), put that exact date in DATE as YYYY-MM-DD. If you do not see a date, leave DATE empty.
+- Answer ONLY with plain text blocks like this (repeat the block for each result, nothing else, no braces, no code block):
+--- RESULT
+TITLE: <page title>
+URL: <https://...>
+DATE: <YYYY-MM-DD or empty>
+SNIPPET: <one short factual line with the exact number/date>
+- If you found nothing usable, answer exactly: NOTHING USABLE"""
 
 # عددِ قیمت در متن (برای اینکه اسنیپتِ گروک با متنِ بی‌قیمتِ صفحهٔ JS-محور پاک نشود)
 _WEB_PRICE_RE = re.compile(
@@ -30848,8 +30953,21 @@ def _web_mark_stale(rows: list, fresh: bool, days: int = 0) -> list:
 
 
 def _web_groq_rows(content: str) -> list:
-    """متنِ مدل ← فهرستِ ردیف‌های نتیجه ({title, body, href, date})."""
+    """متنِ مدل ← فهرستِ ردیف‌های نتیجه ({title, body, href, date}). اول بلوک‌های «KEY: VALUE» و اگر نبود ⇒ قالبِ قدیمی."""
     txt = _ai_strip_think(str(content or ""))
+    out = []
+    for d in _groq_kv_blocks(txt):
+        u = str(d.get("URL") or "").strip()
+        if not u.startswith("http"):
+            continue
+        dt = str(d.get("DATE") or "").strip()[:10]
+        if not re.match(r"^\d{4}-\d{2}-\d{2}$", dt):
+            dt = ""
+        out.append({"title": str(d.get("TITLE") or u)[:200],
+                    "body": str(d.get("SNIPPET") or d.get("SUMMARY") or "")[:400],
+                    "href": u, "date": dt, "source": "groq"})
+    if out:
+        return out
     arr = None
     m = re.search(r"\[.*\]", txt, re.S)
     if m:
@@ -30859,7 +30977,6 @@ def _web_groq_rows(content: str) -> list:
             arr = None
     if not isinstance(arr, list):
         return []
-    out = []
     for it in arr:
         if isinstance(it, str):
             u = it.strip()
@@ -32439,13 +32556,18 @@ def _song_groq_find_title(singer: str, matched: str, phrase: str, info: dict = N
 
 _SONG_ORIG_PROMPT = """You MUST use web search. Find the ORIGINAL famous version of the Persian song containing this line:
 «{line}»
-A cover, remix or AI version may use the line itself as its post title. Do not rely on this page: {url}
+A cover, remix or AI version may use the line itself as their post title. Do not rely on this page: {url}
 Search: <line keywords> خواننده اصلی   and   <line keywords> متن کامل آهنگ
 The line is often only a chorus line, not the track name, and may contain a misheard word. Open a full-lyrics
 page, then search a few OTHER words of the line and check which older singer's song contains it.
 Give the official track name from a discography, album or catalog (Apple Music, Spotify), not an SEO page title.
-Output ONE JSON object only:
-{{"found":true|false,"song_title":null,"singer":null,"matched_text":null,"source_url":null,"is_cover":false,"confidence":"high|medium|low"}}"""
+Answer ONLY with these plain text lines (one per line, no braces, nothing before or after):
+FOUND: yes or no
+SONG: the official track name (only when FOUND is yes)
+SINGER: the original singer's name
+MATCHED: the exact wording you saw in the source
+CONF: high or low
+URL: the exact URL of the page you saw it on"""
 
 
 def _song_flag(v) -> bool:
@@ -32481,9 +32603,9 @@ def _song_groq_find_original(phrase: str, matched: str, url: str, model: str):
             logger.info(f"[SONG-ORIG] HTTP {r.status_code}")
             return None
         msg = ((r.json().get("choices") or [{}])[0].get("message") or {})
-        o = _song_json(msg.get("content") or "")
+        o = _song_kv_answer(msg.get("content") or "")     # «KEY: VALUE» اول، قالبِ قدیمی فالبک
         if not o:
-            logger.info("[SONG-ORIG] رد: JSON نامعتبر")
+            logger.info("[SONG-ORIG] رد: پاسخِ نامعتبر")
             return None
         title = _song_clean_title(_song_s(o.get("song_title")) or _song_s(o.get("song")), _song_s(o.get("singer")))
         singer = _song_s(o.get("singer"))
@@ -32669,6 +32791,24 @@ def _song_from_voice(msg=None) -> bool:
     return bool(getattr(msg, "_from_voice", False) or getattr(_SONG_TL, "from_voice", False))
 
 
+# وضعیتِ آخرین اجرای SONG-GROQ: چند ابزارِ جستجو واقعاً اجرا شد؟ (برای تصمیمِ «آبشارِ کُندِ وب»)
+_song_groq_state = {"tools": 0, "at": 0.0}
+
+
+def _song_web_free_dead(t_start: float = 0.0) -> bool:
+    """موتورهای سرچِ رایگان (ddg/bing/yahoo/mojeek) الان مرده‌اند؟ (کول‌داون یا بی‌نتیجه)"""
+    try:
+        if _DDGS_BACKENDS and all(_DDGS_BE_STATE.get(b, {}).get("until", 0.0) > time.time()
+                                  for b in _DDGS_BACKENDS):
+            return True
+    except Exception:
+        pass
+    try:
+        return bool(t_start) and _WEB_HEALTHY_AT[0] < t_start      # در این درخواست نتیجهٔ سالمی نداد
+    except Exception:
+        return False
+
+
 def _song_groq_search(user_text: str, phrase: str, from_voice: bool = False):
     """فالبک آخر: جستجوی وب گروک. فقط مدل‌هایی که واقعاً وب دارند (compound های .env + gpt-oss با browser_search)؛
     مدل بدون وب هرگز استفاده نمی‌شود چون از حافظه حدس می‌زند.
@@ -32690,12 +32830,17 @@ def _song_groq_search(user_text: str, phrase: str, from_voice: bool = False):
         prompt += "\nThe user already rejected these as WRONG, never return them: " + "; ".join(
             f"{r['titles'][0]} - {r['artists'][0]}" for r in _rej)
     messages = [{"role": "user", "content": prompt}]
-    models = list(GROQ_WEB_MODELS)
-    for m in ("openai/gpt-oss-120b", "openai/gpt-oss-20b"):
+    # ترتیبِ مدل‌ها: اول gpt-oss-120b (توانمندتر) ⇒ بعدِ مدل‌های compound ⇒ و gpt-oss-20b فقط به‌عنوان آخرین فالبک
+    models = ["openai/gpt-oss-120b"]
+    for m in list(GROQ_WEB_MODELS or []):
         if m not in models:
             models.append(m)
+    if "openai/gpt-oss-20b" not in models:
+        models.append("openai/gpt-oss-20b")
     deadline = time.time() + _SONG_GROQ_BUDGET
     _cdp = "groq-search"
+    _tool_state = {"tools": 0}
+    _retried = set()                     # مدل‌هایی که یک‌بارِ سریع دوباره امتحان شدند
     for _ in range(len(keys)):
         slot = _next_ai_slot("groq")
         if not slot:
@@ -32709,36 +32854,79 @@ def _song_groq_search(user_text: str, phrase: str, from_voice: bool = False):
                 return None
             if max(_AI_MODEL_COOLDOWN.get((_cdp, model), 0), _AI_MODEL_COOLDOWN.get((_cdp, model, key), 0)) > time.time():
                 continue
+            # تایم‌اوتِ هر تماس: 120b ≈ ۱۸ ثانیه، 20b ≤ ۱۲ ثانیه (یک تماسِ گیرکرده ربات را قفل نکند)
+            _tmo = (6, 10) if "120b" in str(model) else ((4, 6) if "20b" in str(model) else (5, 8))
             try:
-                r = _ai_http_post("groq", key, model, messages, 2000, 0.1, (10, 60), vision=False, search_web=True)
-                if r.status_code == 200:
-                    data = r.json() or {}
-                    msg = ((data.get("choices") or [{}])[0].get("message") or {})
-                    content = _ai_strip_think((msg.get("content") or "").strip())
-                    d = _song_json(content)
-                    if d is None:
-                        logger.warning(f"[SONG-GROQ] {model}: JSON نامعتبر (len={len(content)})")
-                        continue
-                    return _song_groq_finalize(d, phrase, len(msg.get("executed_tools") or []), model)
-                if r.status_code in (400, 401, 403) and _body_says_bad_key(r.text):
-                    _AI_DEAD_KEYS[key] = time.time() + _AI_DEADKEY_SEC
-                    logger.warning(f"[SONG-GROQ] key rejected ({_mask_key(key)}) — skipped for 1h")
-                    break
-                if r.status_code in (400, 404):
-                    _AI_MODEL_COOLDOWN[(_cdp, model)] = time.time() + _AI_MODELGONE_SEC
-                elif r.status_code == 429:
-                    _AI_MODEL_COOLDOWN[(_cdp, model, key)] = time.time() + _AI_RATELIMIT_SEC
-                else:
-                    _AI_MODEL_COOLDOWN[(_cdp, model)] = time.time() + _AI_BUSY_SEC
-                logger.warning(f"[SONG-GROQ] {model} {r.status_code} :: {_err_brief(r.text, 300)}")
+                r = _ai_http_post("groq", key, model, messages, 2000, 0.1, _tmo, vision=False, search_web=True)
             except requests.exceptions.ConnectionError as e:
                 logger.warning(f"[SONG-GROQ] خطای شبکه :: {_err_cause(e)}")
-                return None
+                continue                       # خطای شبکه ⇒ مدلِ بعدی (20b) امتحان شود
             except requests.exceptions.Timeout:
                 _AI_MODEL_COOLDOWN[(_cdp, model)] = time.time() + _AI_BUSY_SEC
                 logger.warning(f"[SONG-GROQ] {model} timeout")
+                continue
             except Exception as e:
                 logger.warning(f"[SONG-GROQ] خطا روی مدل {model}: {_err_cause(e)}")
+                continue
+            if r.status_code == 200:
+                data = r.json() or {}
+                msg = ((data.get("choices") or [{}])[0].get("message") or {})
+                content = _ai_strip_think((msg.get("content") or "").strip())
+                _tools = len(msg.get("executed_tools") or [])
+                _tool_state["tools"] = max(_tool_state["tools"], _tools)
+                d = _song_kv_answer(content)          # «KEY: VALUE» اول، قالبِ قدیمی فالبک
+                if d is None:
+                    logger.warning(f"[SONG-GROQ] {model}: پاسخِ نامعتبر (len={len(content)})")
+                    continue
+                _song_groq_state["tools"] = _tool_state["tools"]
+                _song_groq_state["at"] = time.time()
+                return _song_groq_finalize(d, phrase, _tools, model)
+            _txt = (r.text or "")[:400]
+            if r.status_code in (400, 401, 403) and _body_says_bad_key(r.text):
+                _AI_DEAD_KEYS[key] = time.time() + _AI_DEADKEY_SEC
+                logger.warning(f"[SONG-GROQ] key rejected ({_mask_key(key)}) — skipped for 1h")
+                break
+            if r.status_code == 400:
+                _txt_low = _txt.lower()
+                if "attempted to call tool" in _txt_low or "tool call validation" in _txt_low:
+                    # خطای «ابزارِ خیالی» ⇒ یک بارِ سریعِ خودِ 120b دوباره؛ بعدش مدلِ ضعیف اجرا نشود
+                    if model not in _retried and "120b" in str(model):
+                        _retried.add(model)
+                        logger.warning(f"[SONG-GROQ] {model}: تلاشِ ابزارِ نامعتبر ⇒ یک retryِ سریع روی همین مدل")
+                        try:
+                            r2 = _ai_http_post("groq", key, model, messages, 2000, 0.1, (4, 6),
+                                               vision=False, search_web=True)
+                        except Exception as e:
+                            logger.warning(f"[SONG-GROQ] retry خطا :: {_err_cause(e)}")
+                            r2 = None
+                        if r2 is not None and getattr(r2, "status_code", 0) == 200:
+                            msg2 = ((r2.json() or {}).get("choices") or [{}])[0].get("message") or {}
+                            c2 = _ai_strip_think((msg2.get("content") or "").strip())
+                            _t2 = len(msg2.get("executed_tools") or [])
+                            _tool_state["tools"] = max(_tool_state["tools"], _t2)
+                            d2 = _song_kv_answer(c2)
+                            if d2 is not None:
+                                _song_groq_state["tools"] = _tool_state["tools"]
+                                _song_groq_state["at"] = time.time()
+                                return _song_groq_finalize(d2, phrase, _t2, model)
+                    logger.warning(f"[SONG-GROQ] {model} 400 (تلاشِ ابزارِ نامعتبر) ⇒ مدلِ بعدی امتحان نشد")
+                    break
+                _AI_MODEL_COOLDOWN[(_cdp, model)] = time.time() + _AI_MODELGONE_SEC
+                logger.warning(f"[SONG-GROQ] {model} 400 :: {_err_brief(r.text, 200)}")
+                break            # ۴۰۰ ⇒ مدلِ بعدی (۲۰b) اجرا نشود
+            if r.status_code == 404:
+                _AI_MODEL_COOLDOWN[(_cdp, model)] = time.time() + _AI_MODELGONE_SEC
+            elif r.status_code == 429:
+                _AI_MODEL_COOLDOWN[(_cdp, model, key)] = time.time() + _AI_RATELIMIT_SEC
+                continue           # ۴۲۹ ⇒ مدلِ بعدی
+            elif r.status_code >= 500:
+                _AI_MODEL_COOLDOWN[(_cdp, model)] = time.time() + _AI_BUSY_SEC
+                continue           # ۵xx ⇒ مدلِ بعدی
+            else:
+                _AI_MODEL_COOLDOWN[(_cdp, model)] = time.time() + _AI_BUSY_SEC
+            logger.warning(f"[SONG-GROQ] {model} {r.status_code} :: {_err_brief(r.text, 300)}")
+    _song_groq_state["tools"] = _tool_state["tools"]
+    _song_groq_state["at"] = time.time()
     return None
 
 
@@ -35288,49 +35476,79 @@ def _song_post_names(raw_title: str, phrase: str, singer_hint: str = ""):
     return song, singer
 
 
+def _song_post_text_full(link: str, content: str) -> str:
+    """متنِ پست: اول content.rendered؛ اگر خالی/کوتاه بود ⇒ HTML صفحهٔ پست خوانده و متنِ ترانه از آن استخراج می‌شود.
+
+    (وگرنه «words=0» می‌شد و پستِ درست هرگز امتیاز نمی‌گرفت.)"""
+    t = _song_post_text(content)
+    if len(t.split()) >= 12 or not link:
+        return t
+    try:
+        st, page = _fam_get(link, timeout=6, referer="", deadline=time.monotonic() + 7, tls=True)
+    except Exception:
+        return t
+    if st == 200 and page:
+        t2 = _song_post_text(page)
+        if len(t2.split()) > len(t.split()):
+            return t2
+    return t
+
+
 def _identify_via_fa_sites(phrase: str, singer_hint: str = "", matched: str = "", budget: float = _SONG_FA_BUDGET):
-    """۳ کلمهٔ متمایز بیت در WP REST سایت‌ها (موازی) → {title, artist, matched, url} فقط اگر مصرع در متن همان پست باشد."""
+    """۳ کلمهٔ متمایز بیت در WP REST سایت‌ها (موازی) → {title, artist, matched, url} فقط اگر مصرع در متن همان پست باشد.
+
+    دو دور: ① کوئریِ اصلی (دنبالهٔ بیت) ② اگر تأیید نشد ⇒ کوئریِ نیمهٔ دیگرِ بیت (تا غلطِ تایپیِ نیمهٔ اول کل را صفر نکند)."""
     if not (_SONG_FA_IDENT_ON and _FS_WP_REST_ON and re.search(r"[\u0600-\u06FF]", phrase or "")):
         return None
     line = matched or phrase
-    queries = _song_short_queries(line)[:2]
+    _qs = _song_short_queries(line)
     if singer_hint:
-        queries = [f"{singer_hint} {' '.join(_song_keywords(line)[:2])}", singer_hint + " " + " ".join(_song_keywords(line)[-2:])]
-    if not queries:
+        _kw = _song_keywords(line)
+        _qs = [f"{singer_hint} {' '.join(_kw[:2])}", f"{singer_hint} {' '.join(_kw[-2:])}"] + _qs
+    _qs = [q for q in dict.fromkeys(_qs) if q]
+    if not _qs:
         return None
-    jobs = [_SONG_FA_POOL.submit(_fs_wp_rest_posts, dom, q, 0.0, 3)
-            for q in dict.fromkeys(queries) for dom in _SONG_FA_SITES]
-    found, seen, t_end = [], set(), time.time() + budget
+    found, seen = [], set()
     best_miss = (-1.0, "", 0, False)                # (امتیاز, عنوان, کلمه‌های متن, مصرع جور شد) برای لاگ
-    pending = set(jobs)
     from concurrent.futures import wait as _fwait, FIRST_COMPLETED as _FIRST
-    while pending and time.time() < t_end:
-        done, pending = _fwait(pending, timeout=max(0.05, t_end - time.time()), return_when=_FIRST)
-        for f in done:
-            try:
-                posts = f.result() or []
-            except Exception as e:
-                logger.info(f"[SONG-FA] خطا: {type(e).__name__}")
-                continue
-            for p in posts:
-                if p["link"] in seen:
+    t_end = time.time() + budget
+    _rounds = [[_qs[0]]] + ([[q for q in _qs[1:]]] if len(_qs) > 1 else [])
+    for _ri, _round_q in enumerate(_rounds):
+        if found or not _round_q:
+            break
+        _r_end = min(t_end, time.time() + (budget * 0.62 if _ri == 0 else budget))
+        jobs = [_SONG_FA_POOL.submit(_fs_wp_rest_posts, dom, q, 0.0, 3)
+                for q in dict.fromkeys(_round_q) for dom in _SONG_FA_SITES]
+        pending = set(jobs)
+        while pending and time.time() < _r_end:
+            done, pending = _fwait(pending, timeout=max(0.05, _r_end - time.time()), return_when=_FIRST)
+            for f in done:
+                try:
+                    posts = f.result() or []
+                except Exception as e:
+                    logger.info(f"[SONG-FA] خطا: {type(e).__name__}")
                     continue
-                seen.add(p["link"])
-                text = _song_post_text(p["content"])
-                win = _song_post_match(line, text)
-                names = _song_post_names(p["title"], phrase, singer_hint) if win else None
-                if not names:
-                    score = _song_key_score(line, text)[0]
-                    if score > best_miss[0]:
-                        best_miss = (score, _song_post_text(p["title"]).strip(), len(text.split()), bool(win))
-                if names:
-                    found.append({"title": names[0], "artist": names[1], "matched": win, "url": p["link"]})
+                for p in posts:
+                    if p["link"] in seen:
+                        continue
+                    seen.add(p["link"])
+                    text = _song_post_text_full(p.get("link") or "", p.get("content") or "")
+                    win = _song_post_match(line, text)
+                    names = _song_post_names(p["title"], phrase, singer_hint) if win else None
+                    if not names:
+                        score = _song_key_score(line, text)[0]
+                        if score > best_miss[0]:
+                            best_miss = (score, _song_post_text(p["title"]).strip(), len(text.split()), bool(win))
+                    if names:
+                        found.append({"title": names[0], "artist": names[1], "matched": win, "url": p["link"]})
+            if found:
+                _r_end = min(_r_end, time.time() + 0.6)       # کمی صبر برای رأی سایت دوم
+        for f in pending:
+            f.cancel()
         if found:
-            t_end = min(t_end, time.time() + 0.6)       # کمی صبر برای رأی سایت دوم
-    for f in pending:
-        f.cancel()
+            break
     if not found:
-        logger.info(f"[SONG-FA] مصرع در {len(seen)} پست تأیید نشد q={queries[0]!r} best={best_miss[1][:60]!r} "
+        logger.info(f"[SONG-FA] مصرع در {len(seen)} پست تأیید نشد q={_qs[0]!r} best={best_miss[1][:60]!r} "
                     f"score={max(best_miss[0], 0):.2f} words={best_miss[2]}"
                     + (" reason=title_unparsed (مصرع جور شد)" if best_miss[3] else ""))
         return None
@@ -35415,18 +35633,25 @@ def _song_identify_phrase(user_text: str, phrase: str, from_voice: bool = False)
             _keep(late)
             return late
     if g is None or g == _SONG_NOT_FOUND:                   # گروک جواب نداد ← مسیرهای کندتر به‌عنوان آخرین فرصت
-        try:
-            ans = _song_drop_rejected(_song_lyrics_identify(phrase), "lyrics")
-        except Exception as _le:
-            logger.warning(f"[SONG-LYR] identify failed: {_err_cause(_le)}")
-            ans = None
-        if not ans:
-            ans, partial = _song_ddg_gemini(phrase)
-            ans = _song_drop_rejected(ans, "web") or _song_drop_rejected(_song_gemini_search(phrase), "gemini")
-            ans = ans or _song_drop_rejected(_song_backup_identify(phrase), "backup")
-        if ans:
-            _keep(ans)
-            return ans
+        # اگر گروک واقعاً با ابزارِ جستجو اجرا شد، یا موتورهای رایگان مرده‌اند ⇒ آبشارِ کُندِ
+        # lyrics-web + song-multi + r.jina.ai (۹ ثانیه) اجرا نشود.
+        _skip_slow = (_song_groq_state.get("tools", 0) >= 1) or _song_web_free_dead(_t_start)
+        if _skip_slow:
+            logger.info("[SONG] گروک با ابزارِ جستجو اجرا شد/موتورهای رایگان مرده‌اند ⇒ "
+                        "آبشارِ کُندِ lyrics-web/song-multi/r.jina.ai رد شد")
+        else:
+            try:
+                ans = _song_drop_rejected(_song_lyrics_identify(phrase), "lyrics")
+            except Exception as _le:
+                logger.warning(f"[SONG-LYR] identify failed: {_err_cause(_le)}")
+                ans = None
+            if not ans:
+                ans, partial = _song_ddg_gemini(phrase)
+                ans = _song_drop_rejected(ans, "web") or _song_drop_rejected(_song_gemini_search(phrase), "gemini")
+                ans = ans or _song_drop_rejected(_song_backup_identify(phrase), "backup")
+            if ans:
+                _keep(ans)
+                return ans
     if g is None and not partial and not weak:
         return _SONG_BUSY       # هر دو سرویس در دسترس نبودند؛ به مسیر عادی نرو (آنجا از حافظه حدس می‌زند)
     if g is None or g == _SONG_NOT_FOUND:
@@ -70577,8 +70802,11 @@ Hard rules:
   youtube.com, youtu.be, soundcloud.com, jiosaavn.com, deezer, tidal, bandcamp, dailymotion, last.fm.
 - EXCLUDE pages of other singers, EXCLUDE cover/remix/live/karaoke/instrumental versions, EXCLUDE lyrics-only
   or video pages, EXCLUDE home pages and tag/category/search listing pages.
-- Answer ONLY with a JSON array of URL strings — no explanation, no markdown fence.
-- If nothing suitable exists, answer exactly: []"""
+- Answer ONLY with plain text blocks like this (repeat the block for each page, nothing else, no braces, no code block):
+  --- PAGE
+  TITLE: <page title>
+  URL: <https://...>
+- If nothing suitable exists, answer exactly: NOTHING USABLE"""
 
 
 def _fs_groq_url_ok(u: str) -> bool:
@@ -70617,25 +70845,30 @@ def _fs_groq_url_ok(u: str) -> bool:
 
 
 def _fs_parse_url_list(content: str) -> list:
-    """متنِ مدل ← فهرستِ URL (JSON آرایه، وگرنه اسکنِ متن)."""
+    """متنِ مدل ← فهرستِ URL (بلوک‌های «KEY: VALUE» و اگر نبود ⇒ قالبِ قدیمی/متنِ آزاد)."""
     txt = _ai_strip_think(str(content or ""))
     out = []
-    m = re.search(r"\[.*?\]", txt, re.S)
-    if m:
-        try:
-            arr = _json_loads(m.group(0))
-        except Exception:
-            arr = None
-        if isinstance(arr, list):
-            for it in arr:
-                if isinstance(it, str):
-                    u = it.strip().strip("\"'")
-                    if u.startswith("http"):
-                        out.append(u)
-                elif isinstance(it, dict):
-                    u = str(it.get("url") or it.get("href") or "").strip()
-                    if u.startswith("http"):
-                        out.append(u)
+    for d in _groq_kv_blocks(txt):
+        u = str(d.get("URL") or "").strip()
+        if u.startswith("http"):
+            out.append(u)
+    if not out:
+        m = re.search(r"\[.*?\]", txt, re.S)
+        if m:
+            try:
+                arr = _json_loads(m.group(0))
+            except Exception:
+                arr = None
+            if isinstance(arr, list):
+                for it in arr:
+                    if isinstance(it, str):
+                        u = it.strip().strip("\"'")
+                        if u.startswith("http"):
+                            out.append(u)
+                    elif isinstance(it, dict):
+                        u = str(it.get("url") or it.get("href") or "").strip()
+                        if u.startswith("http"):
+                            out.append(u)
     if not out:
         for mm in re.finditer(r"https?://[^\s\"'<>\]\)]+", txt):
             u = mm.group(0).rstrip(".,;")
@@ -72179,9 +72412,13 @@ store, or the artist's own verified page).
   lyric pages, "top songs" lists and other artists' songs with a similar name.
 - The title must be the EXACT official title in its original language. Give the release date you actually see as
   YYYY-MM-DD, and the page URL you saw it on.
-- Answer ONLY one JSON object, no prose:
-  {{"found": true|false, "title": "...", "artist": "...", "date": "YYYY-MM-DD", "source_url": "https://..."}}
-- If you cannot find a certain newest official release, answer exactly: {{"found": false}}"""
+- Answer ONLY with these plain text lines (one per line, no braces, nothing before or after):
+  FOUND: yes or no
+  TITLE: the exact official title (only when FOUND is yes)
+  ARTIST: the singer's official name
+  DATE: <YYYY-MM-DD of the release, or empty>
+  URL: <the page URL you saw it on>
+- If you cannot find a certain newest official release, answer exactly: FOUND: no"""
 
 
 def _song_log10(x) -> float:
@@ -72264,13 +72501,13 @@ def _song_latest_groq(artist_fa: str, artist: str = ""):
         if not len(msg.get("executed_tools") or []):
             logger.info("[SONG-LATEST-GROQ] ابزارِ جستجو اجرا نشد ⇒ نتیجه‌ای پذیرفته نشد")
             return None
-        d = _song_json(msg.get("content") or "") or {}
+        d = _song_kv_answer(msg.get("content") or "") or {}
         if not _song_flag(d.get("found")):
             logger.info(f"[SONG-LATEST-GROQ] {model}: آهنگِ رسمیِ جدیدی پیدا نشد")
             return None
-        t = _song_s(d.get("title"))
-        a = _song_s(d.get("artist")) or artist_fa or artist
-        dt = str(d.get("date") or "").strip()[:10]
+        t = _song_s(d.get("song_title") or d.get("title"))
+        a = _song_s(d.get("singer") or d.get("artist")) or artist_fa or artist
+        dt = str(d.get("date") or d.get("release_date") or "").strip()[:10]
         if not re.match(r"^\d{4}-\d{2}-\d{2}$", dt):
             dt = ""
         if not t:
