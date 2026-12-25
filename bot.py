@@ -29258,9 +29258,12 @@ Search a DISTINCTIVE FRAGMENT of the line (3 to 5 words, WITHOUT quotes) with "�
 and also the fragment alone — the exact full line is often NOT indexed, but the lyric page usually is.
 
 SEARCH QUERIES: build 2 to 4 targeted queries out of the line itself, e.g. «درهای بسته متن آهنگ»,
-«آنجا بازارچه متن ترانه», «بازارچه دانلود آهنگ», plus the singer's name if you know it. Search the DISTINCTIVE
+«آنجا بازارچه متن ترانه», «بازارچه دانلود آهنگ», plus the singer's name if you know it. For a Persian line ALWAYS
+use short PERSIAN queries with «متن آهنگ» / «متن ترانه» / «دانلود آهنگ». Search the DISTINCTIVE
 FRAGMENT (3 to 5 words), not the whole line. Also try the colloquial spellings of the doubtful words
 («آنجا»/«اونجا»، «توی»/«تو»، «درهای»/«درای»/«در های») — the site may write it differently.
+URL: put the URL of the LYRIC/DOWNLOAD PAGE you saw — NEVER a search-engine result page
+(no exa.ai/search?…, no google.com/search?…, no bing.com/…, no duckduckgo.com).
 
 Procedure:
 1. Search the exact line in quotes. If nothing relevant, search variants one by one: Arabic letters ي/ك instead of ی/ک;
@@ -32176,6 +32179,7 @@ def _song_apple_identify(phrase: str):
         if hit and not getattr(_SONG_TL, "rejected", None):
             _APPLE_LYR_CACHE[ck] = hit
     if not hit:
+        logger.info(f"[APPLE-LYR] نتیجه‌ای نبود ← {phrase[:40]!r}")
         return None
     logger.info(f"[APPLE-LYR] نتیجهٔ اول: {hit[1]} - {hit[0]} ← {phrase[:40]!r}")
     # اپل اسم‌ها را لاتین می‌دهد؛ اگر بیت فارسی بوده، نسخهٔ فارسیِ اسم/خواننده هم کنارش می‌ماند (اجباری به لاتین نمی‌شود)
@@ -32644,6 +32648,9 @@ def _song_groq_find_original(phrase: str, matched: str, url: str, model: str):
         title = _song_clean_title(_song_s(o.get("song_title")) or _song_s(o.get("song")), _song_s(o.get("singer")))
         singer = _song_s(o.get("singer"))
         src = _song_s(o.get("source_url"))
+        if src and not _song_src_url_ok(src):
+            src = ""            # صفحهٔ جستجو (exa.ai/search?…) منبعِ آهنگ نیست
+            o["source_url"] = None
         why = ("no_tools" if not msg.get("executed_tools") else
                "not_found" if not _song_flag(o.get("found")) else
                "is_cover" if _song_flag(o.get("is_cover")) else
@@ -32795,6 +32802,23 @@ def _song_names_from_page_title(ptitle: str, phrase: str = "", singer_hint: str 
     return None
 
 
+_SONG_SEARCH_HOSTS = ("exa.ai", "google.", "bing.com", "duckduckgo.com", "yahoo.com", "search.brave.com",
+                      "yandex.", "mojeek.com", "startpage.com", "ecosia.org", "qwant.com", "baidu.com",
+                      "sogou.com", "r.jina.ai", "perplexity.ai", "you.com", "search.yahoo.")
+
+
+def _song_src_url_ok(u: str) -> bool:
+    """لینکِ صفحهٔ *جستجو* (exa.ai/search?…) صفحهٔ منبعِ آهنگ نیست ⇒ رد می‌شود."""
+    h = (_fam_host(u or "") or "").lower()
+    if not h:
+        return False
+    for d in _SONG_SEARCH_HOSTS:
+        d = d.lower()
+        if h == d or h.endswith("." + d.rstrip(".")) or d in h:
+            return False
+    return True
+
+
 def _song_line_in_page(url: str, phrase: str):
     """صفحهٔ لینکِ مدل را می‌خوانیم و بیت را **خودمان** چک می‌کنیم ⇒ (عنوانِ صفحه, پنجرهٔ متن) یا ("", "").
 
@@ -32840,6 +32864,10 @@ def _song_groq_finalize(d: dict, phrase: str, tools_used: int, model: str) -> st
     singer, matched = _song_s(d.get("singer")), _song_s(d.get("matched_text"))
     strong = found and conf == "high" and tools_used >= 1 and bool(singer) and _song_phrase_hit(phrase, matched)
     url = _song_s(d.get("source_url"))
+    if url and not _song_src_url_ok(url):
+        logger.info(f"[SONG-GROQ] لینکِ صفحهٔ جستجو بود (منبع نیست) ⇒ حذف شد: {url[:90]}")
+        url = ""
+        d["source_url"] = None
     if (found and conf in ("high", "medium") and tools_used >= 1 and singer and url and not d.get("song_title")):
         title = _song_title_from_url(url, singer, matched, phrase)      # قبل از هر جستجوی دوباره
         if title and not _song_is_rejected([title], [singer]):
@@ -35489,7 +35517,8 @@ _SONG_FA_IDENT_ON = os.environ.get("SONG_FA_IDENTIFY", "1").strip().lower() not 
 _SONG_FA_SITES = tuple(x.strip().lower() for x in (os.environ.get("SONG_FA_SITES") or
                        "musicdel.ir,sevilmusics.com,rozmusic.com,roz-music.ir,upmusics.com,musics-fa.com,mokhtalefmusic.com,shabamusic.com,musicset.ir"
                        ).split(",") if x.strip())
-_SONG_FA_BUDGET = 3.5
+_SONG_FA_BUDGET = 6.5      # دو دور (کلماتِ نادر) + فالبکِ /?s= ⇒ فرصتِ کافی
+_SONG_FA_REST_TIMEOUT = 2.0   # REST کند ⇒ سریع به /?s= می‌افتیم
 _SONG_FAST_BUDGET = 4.0
 _SONG_TITLE_BUDGET = 3.5
 _SONG_FAST_POOL = ThreadPoolExecutor(max_workers=12, thread_name_prefix="song-fast")
@@ -35682,31 +35711,43 @@ Think of up to {n} REAL Persian songs whose lyrics could contain this line (old 
 For each one write the singer's name and the song's title in Persian script, exactly as they are usually written.
 - Keep the singer's FULL official name (e.g. «محسن چاوشانی», «امیر تتلو»).
 - The line may be a paraphrase, a colloquial version, or slightly misheard; match by meaning and by the distinctive words.
+- STRICT RULE: it is FORBIDDEN to take a single word of the line (e.g. «بازارچه») and stick it to five famous
+  singers. Only name songs that REALLY exist and that you seriously believe contain this line (or its literary /
+  colloquial variant). If you are not sure, give a SHORTER list — or NONE.
 - Answer ONLY with plain text lines (no braces, no code block, no numbering), one song per line:
 SINGER | SONG
 - If you have no idea at all, answer exactly: NONE"""
 
+_SONG_HYP_POOL = ThreadPoolExecutor(max_workers=2, thread_name_prefix="song-hyp")
+
 
 def _song_hypothesize(phrase: str, max_c: int = 5) -> list:
-    """کاندیداهای آهنگ از یک مدلِ سریع (بدونِ ابزارِ وب) ⇒ [(singer, song), ...]."""
+    """کاندیداهای آهنگ از یک مدلِ *قوی* (ولی سریع، بدونِ ابزارِ وب) ⇒ [(singer, song), ...]."""
     try:
         p = re.sub(r"\s+", " ", str(phrase or "")).strip()
         if len(p) < 4:
             return []
-        models = [m for m in ("gemini-3.1-flash-lite", "gemini-3.5-flash-lite") if m in (GEMINI_MODELS or [])]
+        models = [m for m in ("gemini-3.6-flash", "gemini-3.8-flash", "gemini-3.5-flash-lite")
+                  if m in (GEMINI_MODELS or [])]
         if not models:
-            models = list(GEMINI_MODELS or [])[:1]
+            models = list(GEMINI_MODELS or [])[:2]
         prompt = _SONG_HYP_PROMPT.format(phrase=p[:160], n=max(2, int(max_c or 5)))
-        for provider in ("gemini", "groq"):
+        for provider in ("gemini", "groq", "cloudflare"):
             if not _ai_keys_of(provider):
                 continue
-            for model in (models if provider == "gemini" else ["openai/gpt-oss-20b"]):
+            if provider == "gemini":
+                _ms = models
+            elif provider == "groq":
+                _ms = ["openai/gpt-oss-120b"]
+            else:
+                _ms = ["@cf/meta/llama-3.3-70b-instruct-fp8-fast"]
+            for model in _ms:
                 slot = _next_ai_slot(provider)
                 if not slot:
                     break
                 try:
                     r = _ai_http_post(provider, slot[1], model, [{"role": "user", "content": prompt}], 500, 0.3,
-                                      (4, 8), think="minimal")
+                                      (4, 6), think=("low" if provider == "gemini" else "minimal"))
                 except Exception as e:
                     logger.info(f"[SONG-HYP] {provider}/{model} خطا :: {_err_cause(e)}")
                     continue
@@ -35730,37 +35771,49 @@ def _song_hypothesize(phrase: str, max_c: int = 5) -> list:
                     if len(out) >= max_c:
                         break
                 if out:
+                    logger.info(f"[SONG-HYP] مدلِ {provider}/{model} ⇒ {len(out)} کاندیدا")
                     return out
     except Exception as e:
         logger.info(f"[SONG-HYP] خطا :: {_err_cause(e)}")
     return []
 
 
-def _song_candidate_text(singer: str, song: str, budget: float = 5.0) -> str:
+def _song_candidate_text(singer: str, song: str, budget: float = 5.0, phrase: str = "") -> str:
     """متنِ واقعیِ ترانه برای یک کاندیدا: اول LRCLIB (رایگان، بدونِ کلید) و بعد سایتِ موزیکِ فارسی."""
     t_left = max(0.5, float(budget or 5.0))
     try:
         ctx = _lsv_Ctx(t_left)
-        for r in _lsv_p_lrclib(ctx, f"{singer} {song}") or []:
+        _rows = _lsv_p_lrclib(ctx, f"{singer} {song}") or []
+        _best = 0.0
+        for r in _rows:
             t = r.get("lyrics") or ""
-            if t:
-                return t
-    except Exception:
-        pass
+            if not t:
+                continue
+            _win = _song_colloq_match(phrase, t) if phrase else ""
+            _best = max(_best, 1.0 if _win else 0.0)
+            logger.info(f"[SONG-LRCLIB] q='{singer} {song}' rows={len(_rows)} best={_best:.2f} "
+                        f"⇒ متن={len(t)} کاراکتر")
+            return t
+        logger.info(f"[SONG-LRCLIB] q='{singer} {song}' rows={len(_rows)} best={_best:.2f} (متنی نبود)")
+    except Exception as e:
+        logger.info(f"[SONG-LRCLIB] q='{singer} {song}' خطا :: {_err_cause(e)}")
     try:
         q = f"{singer} {song}".strip()
         if len(q) >= 3:
-            posts = _fs_wp_rest_posts(_SONG_FA_SITES[0], q, time.monotonic() + max(1.0, t_left), 5) or []
+            posts = _song_fa_site_posts(_SONG_FA_SITES[0], q, 5, time.monotonic() + max(1.0, t_left)) or []
             for p in posts[:3]:
                 t = _song_post_text_full(p.get("link") or "", p.get("content") or "")
                 if len(t.split()) >= 10:
+                    _b = 1.0 if (phrase and _song_colloq_match(phrase, t)) else 0.0
+                    logger.info(f"[SONG-LRCLIB] q='{q}' rows=0 best={_b:.2f} ⇒ سایتِ فارسی: {len(t.split())} کلمه")
                     return t
-    except Exception:
-        pass
+            logger.info(f"[SONG-LRCLIB] q='{q}' rows=0 best=0.0 (سایتِ فارسی هم چیزی نداد)")
+    except Exception as e:
+        logger.info(f"[SONG-LRCLIB] q='{q}' خطای سایت :: {_err_cause(e)}")
     return ""
 
 
-def _identify_via_hypothesize_verify(phrase: str, budget: float = 12.0):
+def _identify_via_hypothesize_verify(phrase: str, budget: float = 14.0):
     """مسیرِ «حدسِ کاندیدا + تأییدِ قطعی روی متنِ واقعی» ⇒ {title, artist, matched} یا None.
 
     چرا؟ جستجوی سایت‌های موزیک با *نامِ خواننده و آهنگ* خیلی مطمئن‌تر از جستجو با *متنِ شعر* است.
@@ -35771,15 +35824,16 @@ def _identify_via_hypothesize_verify(phrase: str, budget: float = 12.0):
         logger.info("[SONG-HYP] کاندیدایی ساخته نشد")
         return None
     logger.info(f"[SONG-HYP] کاندیداها={[f'{s} | {t}' for s, t in cands]}")
+    # بودجهٔ مستقلِ فازِ تأیید (پولِ مدل از بودجهٔ تأیید کم نشود) ⇒ ~۴ ثانیه
+    v_budget = max(4.0, float(budget or 14.0) - (time.time() - t0))
     from concurrent.futures import ThreadPoolExecutor as _TPE
     hits = []
     try:
         with _TPE(max_workers=min(5, len(cands))) as ex:
-            futs = {ex.submit(_song_candidate_text, s, t, budget - (time.time() - t0)): (s, t)
-                    for s, t in cands}
+            futs = {ex.submit(_song_candidate_text, s, t, v_budget, phrase): (s, t) for s, t in cands}
             for f, (s, t) in futs.items():
                 try:
-                    txt = f.result(timeout=max(0.5, budget - (time.time() - t0)))
+                    txt = f.result(timeout=max(0.5, v_budget))
                 except Exception:
                     continue
                 if not txt:
@@ -35851,6 +35905,46 @@ def _song_fa_queries(line: str) -> list:
     return out
 
 
+def _song_fa_html_posts(dom: str, query: str, deadline: float = 0.0) -> list:
+    """فالبکِ SONG-FA وقتی WP REST در دسترس نیست (کند/403) ⇒ GET /?s=<q> و استخراجِ پست‌ها.
+
+    متنِ پست خالی است ⇒ `_song_post_text_full` خودش صفحهٔ پست را می‌خواند و متنِ ترانه را درمی‌آورد."""
+    try:
+        st, page = _fam_get(f"https://{dom}/?s={_fam_up.quote_plus(query)}", timeout=6, referer=f"https://{dom}/",
+                            deadline=min(deadline, time.monotonic() + 6), tls=True)
+    except Exception:
+        return []
+    if st != 200 or not page:
+        return []
+    out = []
+    for m in re.finditer(r"""<a\b[^>]*?href\s*=\s*["']([^"']+)["'][^>]*>(.*?)</a>""", page, re.I | re.S):
+        u = _fam_abs(f"https://{dom}/", html.unescape(m.group(1)))
+        h = _fam_host(u)
+        if not (h == dom or h.endswith("." + dom)):
+            continue
+        pth = _fam_up.urlparse(u).path.strip("/")
+        if not pth or _FS_DIRECT_SKIP_RE.search(u):
+            continue
+        title = re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", m.group(2)))).strip()
+        if not title:
+            continue
+        out.append({"link": u, "title": title, "content": ""})
+        if len(out) >= 5:
+            break
+    return out
+
+
+def _song_fa_site_posts(dom: str, query: str, per_page: int = 5, deadline: float = 0.0) -> list:
+    """پست‌های یک سایت برای کوئری: اول WP REST (۲ ثانیه) و اگر در دسترس نبود ⇒ /?s= (HTML)."""
+    try:
+        posts = _fs_wp_rest_posts(dom, query, 0.0, per_page, timeout=_SONG_FA_REST_TIMEOUT)
+    except Exception:
+        posts = None
+    if posts:
+        return posts
+    return _song_fa_html_posts(dom, query, deadline or (time.monotonic() + 8))
+
+
 def _identify_via_fa_sites(phrase: str, singer_hint: str = "", matched: str = "", budget: float = _SONG_FA_BUDGET):
     """۳ کلمهٔ متمایز بیت در WP REST سایت‌ها (موازی) → {title, artist, matched, url} فقط اگر مصرع در متن همان پست باشد.
 
@@ -35880,7 +35974,7 @@ def _identify_via_fa_sites(phrase: str, singer_hint: str = "", matched: str = ""
         else:
             logger.info(f"[SONG-FA] دور ۱ (کلماتِ نادر): q={_round_q[0]!r}")
         _pp = 5 if _ri == 0 else 8
-        jobs = [_SONG_FA_POOL.submit(_fs_wp_rest_posts, dom, q, 0.0, _pp)
+        jobs = [_SONG_FA_POOL.submit(_song_fa_site_posts, dom, q, _pp, _r_end)
                 for q in dict.fromkeys(_round_q) for dom in _SONG_FA_SITES]
         pending = set(jobs)
         while pending and time.time() < _r_end:
@@ -35979,17 +36073,18 @@ def _song_identify_phrase(user_text: str, phrase: str, from_voice: bool = False)
 
     _t_start = time.time()
     _status_web_search()
+    # مسیرِ موازیِ «حدسِ کاندیدا + تأیید روی متنِ واقعی» — از همان ثانیهٔ اول و در استخرِ خودش
+    # (اگر داخلِ _song_fast_identify صف می‌شد، دیر شروع می‌شد و بودجهٔ تأیید را می‌خورد).
+    hyp_f = None
+    try:
+        hyp_f = _SONG_HYP_POOL.submit(_identify_via_hypothesize_verify, phrase)
+    except Exception as e:
+        logger.info(f"[SONG-HYP] شروع نشد :: {_err_cause(e)}")
     ans, weak, fast = _song_fast_identify(phrase)          # مسیرهای سریع موازی (سایت‌های فارسی/اپل/lyricsify)
     if ans:
         _keep(ans)
         return ans
     partial = None
-    # مسیرِ موازیِ «حدسِ کاندیدا + تأیید روی متنِ واقعی» (هم‌زمان با جستجوی گروک)
-    hyp_f = None
-    try:
-        hyp_f = _SONG_FAST_POOL.submit(_identify_via_hypothesize_verify, phrase)
-    except Exception as e:
-        logger.info(f"[SONG-HYP] شروع نشد :: {_err_cause(e)}")
     g = _song_groq_search(user_text, phrase, from_voice)    # بلافاصله جستجوی وب گروک
     if g and _song_ans_rejected(g):
         logger.info("[SONG-GROQ] found=true -> not-found reason=user_rejected")
@@ -36004,7 +36099,7 @@ def _song_identify_phrase(user_text: str, phrase: str, from_voice: bool = False)
         # مسیرِ «حدس + تأییدِ واقعی» ⇒ اگر کاندیدایی روی متنِ واقعی تأیید شد، همان را بردار
         if hyp_f is not None and (g is None or g == _SONG_NOT_FOUND):
             try:
-                _h = hyp_f.result(timeout=max(0.5, _SONG_FAST_BUDGET))
+                _h = hyp_f.result(timeout=max(2.0, 6.0))
             except Exception:
                 _h = None
             if _h:
@@ -71826,6 +71921,22 @@ _FS_WP_REST_TIMEOUT = 3.5
 _FS_WP_NOT_WP = frozenset({"aparatmusic.com"})
 _FS_WP_DEAD: dict = {}                    # دامنه ← زمانِ پایانِ «REST در دسترس نیست» (تایم‌اوت/403/404/غیرJSON ⇒ کول‌داون)
 _FS_WP_DEAD_LOCK = threading.Lock()
+_FS_WP_HOST_LOCKS: dict = {}             # دامنه ← قفلِ probeِ REST (فقط یک REST هم‌زمان برای هر دامنه)
+_FS_WP_HOST_LOCKS_GUARD = threading.Lock()
+
+
+def _fs_wp_host_lock(dom: str) -> threading.Lock:
+    """قفلِ per-host برای REST (تا ۴ درخواستِ هم‌زمان به یک سایتِ کند، سراغِ /?s= بروند)."""
+    lk = _FS_WP_HOST_LOCKS.get(dom)
+    if lk is None:
+        with _FS_WP_HOST_LOCKS_GUARD:
+            lk = _FS_WP_HOST_LOCKS.get(dom)
+            if lk is None:
+                lk = threading.Lock()
+                _FS_WP_HOST_LOCKS[dom] = lk
+                if len(_FS_WP_HOST_LOCKS) > 500:
+                    _FS_WP_HOST_LOCKS.pop(next(iter(_FS_WP_HOST_LOCKS)), None)
+    return lk
 try:
     _FS_WP_COOLDOWN_SEC = max(60, min(14400, int(float(os.environ.get("FULL_SONG_WP_REST_COOLDOWN_MIN", "45") or 45) * 60)))
 except (TypeError, ValueError):
@@ -71843,7 +71954,7 @@ def _fs_wp_is_timeout(e) -> bool:
     return "timeout" in _s or "timed out" in _s
 
 
-def _fs_wp_rest_posts(dom: str, query: str, deadline: float = 0.0, per_page: int = 5):
+def _fs_wp_rest_posts(dom: str, query: str, deadline: float = 0.0, per_page: int = 5, timeout: float = 0.0):
     """WP REST: GET https://<dom>/wp-json/wp/v2/posts?search=<q>&per_page=5&_fields=link,title,content (timeout ≈ 3.5s).
 
     → list[{"link","title","content"}] (می‌تواند خالی باشد)  |  None = REST کار نکرد (خطا/403/404/غیرJSON/تایم‌اوت) ⇒ فراخوان به /?s= برمی‌گردد.
@@ -71859,14 +71970,19 @@ def _fs_wp_rest_posts(dom: str, query: str, deadline: float = 0.0, per_page: int
         with _FS_WP_DEAD_LOCK:
             _FS_WP_DEAD[dom] = time.time() + _FS_WP_COOLDOWN_SEC
         logger.info(f"[DIRECT-SITE] {dom}: WP REST در دسترس نیست ({why}) ⇒ /?s= ({_FS_WP_COOLDOWN_SEC // 60} دقیقه REST امتحان نمی‌شود)")
-    tmo = max(1.0, min(_FS_WP_REST_TIMEOUT, (deadline - time.monotonic() - 8) if deadline else _FS_WP_REST_TIMEOUT))
+    _cap = float(timeout or _FS_WP_REST_TIMEOUT)
+    tmo = max(1.0, min(_cap, (deadline - time.monotonic() - 8) if deadline else _cap))
     url = (f"https://{dom}/wp-json/wp/v2/posts?search={_fam_up.quote(query)}&per_page={per_page}&_fields=link,title,content")
     t_end = time.monotonic() + tmo + 1.0
     try:
-        with _fam_host_sem(dom):
-            _fam_host_wait(dom)
-            r = _http_get(url, session=_fam__SESSION, tls=True, timeout=(3, tmo), stream=True, allow_redirects=True,
-                          headers={"Accept": "application/json", "Referer": f"https://{dom}/"})
+        with _fs_wp_host_lock(dom):          # فقط یک probeِ REST هم‌زمان برای هر دامنه
+            with _FS_WP_DEAD_LOCK:
+                if _FS_WP_DEAD.get(dom, 0.0) > time.time():
+                    return None             # REST مرده شد ⇒ مستقیم /?s=
+            with _fam_host_sem(dom):
+                _fam_host_wait(dom)
+                r = _http_get(url, session=_fam__SESSION, tls=True, timeout=(3, tmo), stream=True, allow_redirects=True,
+                              headers={"Accept": "application/json", "Referer": f"https://{dom}/"})
         try:
             if r.status_code != 200:
                 if r.status_code in (401, 403, 404, 410):
