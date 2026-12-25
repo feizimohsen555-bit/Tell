@@ -29147,8 +29147,20 @@ Procedure:
    title. Also give "source_url": the real URL of the retrieved page that contains the line. Only if no retrieved page shows the title,
    leave "song_title" null; never invent it and never use the lyric line itself as the title.
 
+ORIGINAL VERSION AND OFFICIAL TRACK NAME (absolute priority):
+- Many Iranian music sites (musicdel, upsong, sevilmusics and others) publish pages for covers, Instagram
+  performances, remixes or AI versions, use the famous lyric line itself as the post title instead of the song name,
+  and credit the cover singer.
+- NEVER settle for the first download result. Before answering, check at least 2 or 3 results, or run a second search:
+  <line keywords> متن کامل آهنگ   or   <line keywords> خواننده اصلی
+  to find the ORIGINAL famous version and its official track name, not a cover, remix, AI version or SEO title.
+- If both an old/famous original and a newer cover exist, ALWAYS put the original in "song_title" and "singer".
+  Take the official track name from the lyrics page, album or discography, never from "دانلود آهنگ <whole line>".
+- "is_cover": true if the version you return is a cover, remix or AI version. "original_checked": true only if you
+  really searched for the original version.
+
 Output ONE JSON object only (no markdown, no text before or after):
-{{"found":true|false,"song_title":null,"singer":null,"poem_title":null,"poet_or_lyricist":null,"composer":null,
+{{"found":true|false,"is_cover":false,"original_checked":false,"song_title":null,"singer":null,"poem_title":null,"poet_or_lyricist":null,"composer":null,
 "matched_text":null,"source_url":null,"line_differs_from_source":null,"others":[{{"title":"","singer":""}}],"confidence":"high|medium|low"}}
 Write names and titles in Persian script when the source does."""
 
@@ -32150,6 +32162,105 @@ def _song_groq_find_title(singer: str, matched: str, phrase: str, info: dict = N
     return ""
 
 
+_SONG_ORIG_PROMPT = """You MUST use web search. Find the ORIGINAL famous version of the Persian song containing this line:
+«{line}»
+A cover, remix or AI version may use the line itself as its post title. Do not rely on this page: {url}
+Search: <line keywords> خواننده اصلی   and   <line keywords> متن کامل آهنگ
+Give the official track name from a discography, album or catalog (Apple Music, Spotify), not an SEO page title.
+Output ONE JSON object only:
+{{"found":true|false,"song_title":null,"singer":null,"matched_text":null,"source_url":null,"is_cover":false,"confidence":"high|medium|low"}}"""
+
+
+def _song_flag(v) -> bool:
+    """بولی JSON مدل؛ نبودِ کلید یا رشتهٔ "false" ← False."""
+    return v is True or (isinstance(v, str) and v.strip().lower() in ("true", "yes", "1"))
+
+
+def _song_seo_title(title: str, *lines: str) -> bool:
+    """عنوانِ ≥۵ کلمه که تقریباً همان مصرع است (مصرعِ کاربر یا matched_text)."""
+    tw = _song_norm(title).split()
+    if len(tw) < 5:
+        return False
+    for line in lines:
+        lw = _song_norm(line).split()
+        if not lw:
+            continue
+        hit = sum(b.size for b in difflib.SequenceMatcher(None, lw, tw, autojunk=False).get_matching_blocks())
+        if hit / len(tw) >= 0.8 or difflib.SequenceMatcher(None, " ".join(lw), " ".join(tw)).ratio() >= 0.8:
+            return True
+    return False
+
+
+def _song_groq_find_original(phrase: str, matched: str, url: str, model: str):
+    """یک فراخوانی کوتاهِ وب‌دار برای نسخهٔ اورجینال؛ None = تأیید نشد."""
+    line = (matched or phrase).replace("«", "").replace("»", "")
+    try:
+        slot = _next_ai_slot("groq")
+        if not slot:
+            return None
+        msgs = [{"role": "user", "content": _SONG_ORIG_PROMPT.format(line=line, url=url or "-")}]
+        r = _ai_http_post("groq", slot[1], model, msgs, 1200, 0.1, (5, 20), vision=False, search_web=True)
+        if r.status_code != 200:
+            logger.info(f"[SONG-ORIG] HTTP {r.status_code}")
+            return None
+        msg = ((r.json().get("choices") or [{}])[0].get("message") or {})
+        o = _song_json(msg.get("content") or "")
+        if not o or not msg.get("executed_tools") or not _song_flag(o.get("found")) or _song_flag(o.get("is_cover")):
+            return None
+        title = _song_clean_title(_song_s(o.get("song_title")) or _song_s(o.get("song")), _song_s(o.get("singer")))
+        singer = _song_s(o.get("singer"))
+        src = _song_s(o.get("source_url"))
+        if (not title or not singer or _song_s(o.get("confidence")).lower() not in ("high", "medium")
+                or not _song_phrase_hit(phrase, _song_s(o.get("matched_text")))
+                or (url and src == url) or _song_seo_title(title, phrase, matched)
+                or _song_is_rejected([title], [singer])):
+            return None
+        o["song_title"], o["singer"] = title, singer
+        return o
+    except Exception as e:
+        logger.info(f"[SONG-ORIG] خطا: {type(e).__name__}")
+        return None
+
+
+def _song_catalog_name(title: str, singer: str, matched: str) -> str:
+    """نام رسمیِ کاتالوگ اپل برای همان خواننده؛ "" = پیدا نشد."""
+    if not _APPLE_LYR_ON:
+        return ""
+    try:
+        artist = _song_latinize(title, singer)[1] or singer
+        hit = _apple_lyric_search_term(f"{artist} {matched}")
+        if (hit and _song_norm(hit[1]) == _song_norm(artist) and not _song_seo_title(hit[0], matched)
+                and _song_apple_verified(hit[0], hit[1], matched)):
+            return hit[0]
+    except Exception as e:
+        logger.info(f"[SONG-ORIG] کاتالوگ خطا: {type(e).__name__}")
+    return ""
+
+
+def _song_groq_check_original(d: dict, phrase: str, was_lyric: bool, model: str) -> dict:
+    """عنوان سئویی/کاور بدون تأییدِ نسخهٔ اصلی «مطمئن» اعلام نمی‌شود. خودگزارشیِ original_checked کافی نیست."""
+    title, matched = _song_s(d.get("song_title")), _song_s(d.get("matched_text"))
+    seo = _song_seo_title(title, phrase, matched)
+    if not (seo or was_lyric or _song_flag(d.get("is_cover"))):
+        return d
+    d = dict(d)
+    o = _song_groq_find_original(phrase, matched, _song_s(d.get("source_url")), model)
+    if o:
+        logger.info(f"[SONG-ORIG] جایگزین شد: {title!r} → {o['song_title']!r} از {o['singer']!r}")
+        for k in ("song_title", "singer", "source_url", "matched_text", "confidence"):
+            d[k] = o.get(k)
+        for k in ("composer", "others", "_verified", "_unverified", "line_differs_from_source"):
+            d.pop(k, None)
+        d["is_cover"] = False
+        return d
+    name = _song_catalog_name(title, _song_s(d.get("singer")), matched or phrase) if seo else ""
+    if name:
+        d["song_title"] = name
+    d.pop("_verified", None)
+    d["_unverified"] = True
+    return d
+
+
 def _song_groq_finalize(d: dict, phrase: str, tools_used: int, model: str) -> str:
     """JSON مدلِ وب‌گردِ گروک → متن نهایی؛ علتِ هر رد شدنِ found=true در لاگ نوشته می‌شود."""
     raw = {k: d.get(k) for k in _SONG_TITLE_KEYS if d.get(k)}
@@ -32172,6 +32283,9 @@ def _song_groq_finalize(d: dict, phrase: str, tools_used: int, model: str) -> st
             d["song_title"] = title
             if not info.get("lyric_verified") and not _song_catalog_check(title, singer):
                 d["_unverified"] = True              # اسم فقط از عنوان یک نتیجه ← مطمئن اعلام نشود
+    if found and tools_used >= 1:
+        d = _song_groq_check_original(d, phrase, was_lyric, model)
+        singer, matched = _song_s(d.get("singer")), _song_s(d.get("matched_text"))
     d = _song_loose_accept(d, phrase, searched=tools_used >= 1)
     ans, partial = _song_format(d, phrase), False
     reason = ""
