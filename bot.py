@@ -29257,6 +29257,11 @@ razmusic.ir, mokhtalefmusic.com, golsarmusic.ir, music-fa.com.
 Search a DISTINCTIVE FRAGMENT of the line (3 to 5 words, WITHOUT quotes) with "متن آهنگ" or the singer's name,
 and also the fragment alone — the exact full line is often NOT indexed, but the lyric page usually is.
 
+SEARCH QUERIES: build 2 to 4 targeted queries out of the line itself, e.g. «درهای بسته متن آهنگ»,
+«آنجا بازارچه متن ترانه», «بازارچه دانلود آهنگ», plus the singer's name if you know it. Search the DISTINCTIVE
+FRAGMENT (3 to 5 words), not the whole line. Also try the colloquial spellings of the doubtful words
+(«آنجا»/«اونجا»، «توی»/«تو»، «درهای»/«درای»/«در های») — the site may write it differently.
+
 Procedure:
 1. Search the exact line in quotes. If nothing relevant, search variants one by one: Arabic letters ي/ك instead of ی/ک;
    with and without half-spaces (ZWNJ); the first half and the second half of the line separately; the line + "آهنگ",
@@ -35510,6 +35515,68 @@ def _song_match_tokens(text: str) -> list:
     return out
 
 
+# ── یکدست‌سازیِ محاوره‌ای/املایی: «اونجا↔آنجا»، «توی↔تو»، «درهای↔درای↔در های» و… ──
+# فقط برای *تطابقِ متنِ ترانه* به کار می‌رود (کوئری را خراب نمی‌کند).
+_SONG_COLLOQ = {
+    "اونجا": "انجا", "اوجا": "انجا", "اونجاست": "انجا", "اینجا": "انجا", "اینجاست": "انجا",
+    "آنجا": "انجا", "انجا": "انجا", "انجاست": "انجا",
+    "توی": "تو", "تو": "تو",
+    "درای": "درهای", "درهای": "درهای",
+    "خونه": "خانه", "خونه": "خانه",
+    "واسه": "برای", "برای": "برای",
+    "دیگه": "دیگر", "دیگر": "دیگر",
+    "همه": "هم", "هم": "هم",
+    "شه": "شد", "شد": "شد", "شده": "شد",
+    "میگه": "میگوید", "میگم": "میگویم",
+}
+# ایست‌واژه‌ها/محاوره‌های پرنوسان ⇒ از کوئری و از کلیدِ تأیید حذف می‌شوند
+_SONG_FILLER = frozenset("""
+اونجا اوجا اینجا انجا آنجا توی تو این اون یه یک من ما همه هم که تا از به با رو در و یا است هست
+داره دارم میگه میگم بود شد شه نمیشه میشه همینطور دیگه دیگر اینا اونا اینجوری اینطور هم
+""".split())
+
+
+def _song_colloq_tokens(text: str) -> list:
+    """توکن‌ها با یکدست‌سازیِ محاوره‌ای/املایی (آ→ا، معادل‌های بالا)."""
+    out = []
+    for w in _song_match_tokens(text):
+        w = _SONG_COLLOQ.get(w, w)
+        w = w.replace("آ", "ا")
+        out.append(w)
+    return out
+
+
+def _song_key_tokens(phrase: str) -> list:
+    """کلیدواژه‌های *متمایز*ِ بیت (بدونِ ایست‌واژه/محاوره) — همان‌هایی که باید در متنِ واقعی باشند."""
+    toks = _song_colloq_tokens(phrase)
+    keys = [w for w in toks if w not in _SONG_FILLER and len(w) >= 2]
+    return keys if len(keys) >= 2 else toks
+
+
+def _song_colloq_match(phrase: str, text: str) -> str:
+    """تطابقِ محاوره‌فهم: پنجره‌ای از متنِ واقعی که کلیدواژه‌های بیت را (با معادل‌ها) در خود دارد.
+
+    «اونجا توی بازارچه پشت در های بسته» ≡ «آنجا تو بازارچه پشت درهای بسته» ✔"""
+    keys = _song_key_tokens(phrase)
+    toks = _song_colloq_tokens(text)[:3000]
+    if len(keys) < 2 or len(toks) < 2:
+        return ""
+    ks = set(keys)
+    need = max(2, len(keys) - 1)
+    span = len(keys) + 3
+    best = ""
+    for i in range(0, max(1, len(toks) - 1)):
+        win = toks[i:i + span]
+        hit = sum(1 for w in win if w in ks)
+        if hit >= need:
+            cand = " ".join(win)
+            if len(cand) < len(best) or not best:
+                best = cand
+            if hit >= len(keys):
+                return cand
+    return best
+
+
 def _song_key_score(phrase: str, text: str):
     """(سهم کلمه‌های متمایز بیت که به‌ترتیب و نزدیک هم در متن آمده‌اند, همان پنجره)."""
     keys = list(dict.fromkeys(_song_match_tokens(" ".join(_song_keywords(phrase)))))
@@ -35534,7 +35601,9 @@ def _song_post_match(phrase: str, text: str) -> str:
     if hit:
         return hit
     score, win = _song_key_score(phrase, text)
-    return win if score >= 0.75 else ""
+    if score >= 0.75:
+        return win
+    return _song_colloq_match(phrase, text) or ""      # محاوره‌فهم («اونجا»≡«آنجا»، «در های»≡«درهای»)
 
 
 def _song_strict_match(phrase: str, text: str) -> str:
@@ -35605,6 +35674,129 @@ def _song_post_names(raw_title: str, phrase: str, singer_hint: str = ""):
     return song, singer
 
 
+_SONG_HYP_PROMPT = """You know Persian songs very well. A listener heard one line and wants to know which song it is.
+
+Line (may contain typos, a colloquial spelling, or a different vowel): «{phrase}»
+
+Think of up to {n} REAL Persian songs whose lyrics could contain this line (old songs, pop, rap, folk, rock, classical).
+For each one write the singer's name and the song's title in Persian script, exactly as they are usually written.
+- Keep the singer's FULL official name (e.g. «محسن چاوشانی», «امیر تتلو»).
+- The line may be a paraphrase, a colloquial version, or slightly misheard; match by meaning and by the distinctive words.
+- Answer ONLY with plain text lines (no braces, no code block, no numbering), one song per line:
+SINGER | SONG
+- If you have no idea at all, answer exactly: NONE"""
+
+
+def _song_hypothesize(phrase: str, max_c: int = 5) -> list:
+    """کاندیداهای آهنگ از یک مدلِ سریع (بدونِ ابزارِ وب) ⇒ [(singer, song), ...]."""
+    try:
+        p = re.sub(r"\s+", " ", str(phrase or "")).strip()
+        if len(p) < 4:
+            return []
+        models = [m for m in ("gemini-3.1-flash-lite", "gemini-3.5-flash-lite") if m in (GEMINI_MODELS or [])]
+        if not models:
+            models = list(GEMINI_MODELS or [])[:1]
+        prompt = _SONG_HYP_PROMPT.format(phrase=p[:160], n=max(2, int(max_c or 5)))
+        for provider in ("gemini", "groq"):
+            if not _ai_keys_of(provider):
+                continue
+            for model in (models if provider == "gemini" else ["openai/gpt-oss-20b"]):
+                slot = _next_ai_slot(provider)
+                if not slot:
+                    break
+                try:
+                    r = _ai_http_post(provider, slot[1], model, [{"role": "user", "content": prompt}], 500, 0.3,
+                                      (4, 8), think="minimal")
+                except Exception as e:
+                    logger.info(f"[SONG-HYP] {provider}/{model} خطا :: {_err_cause(e)}")
+                    continue
+                if getattr(r, "status_code", 0) != 200:
+                    continue
+                try:
+                    msg = ((r.json() or {}).get("choices") or [{}])[0].get("message") or {}
+                except Exception:
+                    continue
+                content = _ai_strip_think(str(msg.get("content") or ""))
+                out = []
+                for line in content.splitlines():
+                    line = line.strip(" -–—•*`")
+                    if "|" not in line:
+                        continue
+                    s, t = (x.strip() for x in line.split("|", 1))
+                    if not s or not t or len(s) > 40 or len(t) > 60:
+                        continue
+                    if (s, t) not in out:
+                        out.append((s, t))
+                    if len(out) >= max_c:
+                        break
+                if out:
+                    return out
+    except Exception as e:
+        logger.info(f"[SONG-HYP] خطا :: {_err_cause(e)}")
+    return []
+
+
+def _song_candidate_text(singer: str, song: str, budget: float = 5.0) -> str:
+    """متنِ واقعیِ ترانه برای یک کاندیدا: اول LRCLIB (رایگان، بدونِ کلید) و بعد سایتِ موزیکِ فارسی."""
+    t_left = max(0.5, float(budget or 5.0))
+    try:
+        ctx = _lsv_Ctx(t_left)
+        for r in _lsv_p_lrclib(ctx, f"{singer} {song}") or []:
+            t = r.get("lyrics") or ""
+            if t:
+                return t
+    except Exception:
+        pass
+    try:
+        q = f"{singer} {song}".strip()
+        if len(q) >= 3:
+            posts = _fs_wp_rest_posts(_SONG_FA_SITES[0], q, time.monotonic() + max(1.0, t_left), 5) or []
+            for p in posts[:3]:
+                t = _song_post_text_full(p.get("link") or "", p.get("content") or "")
+                if len(t.split()) >= 10:
+                    return t
+    except Exception:
+        pass
+    return ""
+
+
+def _identify_via_hypothesize_verify(phrase: str, budget: float = 12.0):
+    """مسیرِ «حدسِ کاندیدا + تأییدِ قطعی روی متنِ واقعی» ⇒ {title, artist, matched} یا None.
+
+    چرا؟ جستجوی سایت‌های موزیک با *نامِ خواننده و آهنگ* خیلی مطمئن‌تر از جستجو با *متنِ شعر* است.
+    این مسیر هیچ توهمی نمی‌سازد: کاندیدا فقط وقتی قبول می‌شود که **متنِ واقعیِ ترانه** بیتِ کاربر را داشته باشد."""
+    t0 = time.time()
+    cands = _song_hypothesize(phrase, 5)
+    if not cands:
+        logger.info("[SONG-HYP] کاندیدایی ساخته نشد")
+        return None
+    logger.info(f"[SONG-HYP] کاندیداها={[f'{s} | {t}' for s, t in cands]}")
+    from concurrent.futures import ThreadPoolExecutor as _TPE
+    hits = []
+    try:
+        with _TPE(max_workers=min(5, len(cands))) as ex:
+            futs = {ex.submit(_song_candidate_text, s, t, budget - (time.time() - t0)): (s, t)
+                    for s, t in cands}
+            for f, (s, t) in futs.items():
+                try:
+                    txt = f.result(timeout=max(0.5, budget - (time.time() - t0)))
+                except Exception:
+                    continue
+                if not txt:
+                    continue
+                win = _song_colloq_match(phrase, txt)
+                if win:
+                    hits.append((s, t, win))
+                    logger.info(f"[SONG-HYP] تأیید شد روی متنِ واقعی: {s} | {t} ⇒ «{win[:60]}»")
+    except Exception as e:
+        logger.info(f"[SONG-HYP] خطای تأیید :: {_err_cause(e)}")
+    if not hits:
+        logger.info(f"[SONG-HYP] تأیید=هیچ (کاندیداها روی متنِ واقعی نخوردند) ⇒ رد کامل")
+        return None
+    s, t, win = hits[0]
+    return {"title": t, "artist": s, "matched": win, "url": ""}
+
+
 def _song_post_text_full(link: str, content: str) -> str:
     """متنِ پست: اول content.rendered؛ اگر خالی/کوتاه بود ⇒ HTML صفحهٔ پست خوانده و متنِ ترانه از آن استخراج می‌شود.
 
@@ -35624,21 +35816,38 @@ def _song_post_text_full(link: str, content: str) -> str:
 
 
 def _song_fa_queries(line: str) -> list:
-    """کوئری‌های SONG-FA: کلِ بیت (با املای طبیعی و با پسوندِ جمعِ چسبیده) و بعد زیربخش‌ها.
+    """کوئری‌های SONG-FA بر پایهٔ **کلماتِ نادر**ِ بیت.
 
-    «بازارچه پشت در های بسته» باید با هر دو شکل جست‌وجو شود: متنِ سایت ممکن است «در های» (با فاصله) یا
-    «درهای» (چسبیده) داشته باشد و جست‌وجوی یکی، پست را پیدا نمی‌کند."""
+    قانونِ طلاییِ جستجوی وردپرس (?search=): آن AND است ⇒ بیتِ خامِ ۷کلمه‌ای با محاوره‌ها
+    («اونجا توی …») هیچ پستی برنمی‌گرداند. پس:
+      • دور ۱: ۲ تا ۳ کلمهٔ متمایز و نادر («بازارچه درهای بسته» / «بازارچه درهای»)
+      • دور ۲: تکِ کلمهٔ نادرِ ≥۵ حرف («بازارچه») و همان با کلمهٔ همسایه («بازارچه پشت»)"""
     base = _song_clean_query_phrase(line)
     ws = base.split()
+    joined = _song_join_plurals(ws)                     # «در های» ⇒ «درهای»
+    cand = [w for w in joined if w not in _SONG_FILLER and len(w) >= 3]
+    cand.sort(key=lambda w: (-len(w), w))               # بلندتر ⇒ نادرتر
     out = []
-    for q in (base,                                  # املای طبیعیِ بیت (همان که کاربر نوشته)
-              " ".join(_song_join_plurals(ws)),       # با پسوندِ جمعِ چسبیده
-              " ".join(ws[-4:]),                      # دنبالهٔ ۴ کلمه‌ای
-              " ".join(ws[-3:]),                      # دنبالهٔ ۳ کلمه‌ای (نیمهٔ دومِ بیت)
-              " ".join(ws[-5:-2]) if len(ws) >= 5 else ""):
+
+    def _add(q):
         q = re.sub(r"\s+", " ", str(q or "")).strip()
         if q and q not in out:
             out.append(q)
+
+    if cand:
+        _add(" ".join(cand[:3]))                       # دور ۱
+        if len(cand) >= 2:
+            _add(" ".join(cand[:2]))
+    for i, w in enumerate(joined):                    # دور ۲: کلمهٔ نادر + همسایه‌اش
+        if len(w) >= 5 and w not in _SONG_FILLER:
+            _add(w)
+            _nb = [x for x in joined[max(0, i - 1):i + 2] if x != w and x not in _SONG_FILLER and len(x) >= 3]
+            if _nb:
+                _add(w + " " + _nb[0])
+            break
+    if not out:                                        # بیتِ خیلی کوتاه/پرکلمهٔ ایست‌واژه ⇒ دنبالهٔ بیت
+        _add(" ".join(joined[-3:]))
+        _add(" ".join(joined[-2:]))
     return out
 
 
@@ -35660,17 +35869,18 @@ def _identify_via_fa_sites(phrase: str, singer_hint: str = "", matched: str = ""
     best_miss = (-1.0, "", 0, False)                # (امتیاز, عنوان, کلمه‌های متن, مصرع جور شد) برای لاگ
     from concurrent.futures import wait as _fwait, FIRST_COMPLETED as _FIRST
     t_end = time.time() + budget
-    # دور ۱ = دو املایِ کلِ بیت ؛ دور ۲ = زیربخش‌ها
+    # دور ۱ = ۲ تا ۳ کلمهٔ نادر ؛ دور ۲ = تکِ کلمهٔ نادر (پست‌های بیشتری برمی‌گرداند)
     _rounds = [_qs[:2]] + ([_qs[2:]] if len(_qs) > 2 else [])
     for _ri, _round_q in enumerate(_rounds):
         if found or not _round_q:
             break
         _r_end = min(t_end, time.time() + (budget * 0.62 if _ri == 0 else budget))
         if _ri > 0:
-            logger.info(f"[SONG-FA] دور ۲ (زیربخش/نیمهٔ دیگرِ بیت): q={_round_q[0]!r} ⇒ ادامه")
+            logger.info(f"[SONG-FA] دور ۲ (کلمهٔ نادر): q={_round_q[0]!r} ⇒ ادامه")
         else:
-            logger.info(f"[SONG-FA] دور ۱ (کلِ بیت): q={_round_q[0]!r}")
-        jobs = [_SONG_FA_POOL.submit(_fs_wp_rest_posts, dom, q, 0.0, 3)
+            logger.info(f"[SONG-FA] دور ۱ (کلماتِ نادر): q={_round_q[0]!r}")
+        _pp = 5 if _ri == 0 else 8
+        jobs = [_SONG_FA_POOL.submit(_fs_wp_rest_posts, dom, q, 0.0, _pp)
                 for q in dict.fromkeys(_round_q) for dom in _SONG_FA_SITES]
         pending = set(jobs)
         while pending and time.time() < _r_end:
@@ -35774,6 +35984,12 @@ def _song_identify_phrase(user_text: str, phrase: str, from_voice: bool = False)
         _keep(ans)
         return ans
     partial = None
+    # مسیرِ موازیِ «حدسِ کاندیدا + تأیید روی متنِ واقعی» (هم‌زمان با جستجوی گروک)
+    hyp_f = None
+    try:
+        hyp_f = _SONG_FAST_POOL.submit(_identify_via_hypothesize_verify, phrase)
+    except Exception as e:
+        logger.info(f"[SONG-HYP] شروع نشد :: {_err_cause(e)}")
     g = _song_groq_search(user_text, phrase, from_voice)    # بلافاصله جستجوی وب گروک
     if g and _song_ans_rejected(g):
         logger.info("[SONG-GROQ] found=true -> not-found reason=user_rejected")
@@ -35785,6 +36001,17 @@ def _song_identify_phrase(user_text: str, phrase: str, from_voice: bool = False)
         if late:
             _keep(late)
             return late
+        # مسیرِ «حدس + تأییدِ واقعی» ⇒ اگر کاندیدایی روی متنِ واقعی تأیید شد، همان را بردار
+        if hyp_f is not None and (g is None or g == _SONG_NOT_FOUND):
+            try:
+                _h = hyp_f.result(timeout=max(0.5, _SONG_FAST_BUDGET))
+            except Exception:
+                _h = None
+            if _h:
+                _ans2 = _song_head(_h["title"], _h["artist"], sure=True, fa_hint=True)
+                logger.info(f"[SONG-HYP] جوابِ تأییدشده: {_ans2[:80]!r}")
+                _keep(_ans2)
+                return _ans2
     if g is None or g == _SONG_NOT_FOUND:                   # گروک جواب نداد ← مسیرهای کندتر به‌عنوان آخرین فرصت
         # اگر گروک واقعاً با ابزارِ جستجو اجرا شد، یا گروک تایم‌اوت خورد، یا موتورهای رایگان مرده‌اند
         # ⇒ آبشارِ کُندِ lyrics-web + song-multi + r.jina.ai (۹ ثانیه) اجرا نشود.
@@ -35814,7 +36041,11 @@ def _song_identify_phrase(user_text: str, phrase: str, from_voice: bool = False)
             if ans:
                 _keep(ans)
                 return ans
+    _searched = _song_groq_state.get("tools", 0) >= 1        # جستجوی وب واقعاً انجام شد؟
     if g is None and not partial and not weak:
+        if _searched:
+            logger.info("[SONG] جستجوی وب انجام شد ولی آهنگی پیدا نشد ⇒ «پیدا نشد»، نه «سرویس‌ها شلوغن»")
+            return _SONG_NOT_FOUND
         if _song_groq_state.get("failed") and _song_web_free_dead(_t_start):
             # پیامِ شفاف: جست‌وجوی وب موقتاً در دسترس نیست (نه «سرویس‌ها شلوغن» و نه «پیدا نشد»)
             logger.warning("[SONG] گروک تایم‌اوت شد و موتورهای رایگان هم در دسترس نبودند ⇒ پیامِ «وب در دسترس نیست»")
@@ -35822,7 +36053,7 @@ def _song_identify_phrase(user_text: str, phrase: str, from_voice: bool = False)
         return _SONG_BUSY       # هر دو سرویس در دسترس نبودند؛ به مسیر عادی نرو (آنجا از حافظه حدس می‌زند)
     if g is None or g == _SONG_NOT_FOUND:
         g = partial or weak or _SONG_NOT_FOUND              # حداقل چیزی که قطعی بود (خواننده) را بگو
-    if g == _SONG_NOT_FOUND and _SONG_WEB_ON and _WEB_HEALTHY_AT[0] < _t_start:
+    if g == _SONG_NOT_FOUND and not _searched and _SONG_WEB_ON and _WEB_HEALTHY_AT[0] < _t_start:
         logger.warning("[SONG] هیچ جستجوی وبی نتیجهٔ کافی نداد ⇒ «جستجو در دسترس نیست»، نه «پیدا نشد»")
         return _SONG_BUSY
     if g != _SONG_NOT_FOUND:                                # «پیدا نشد» کش نمی‌شود (قبلاً 6 ساعت: ریت‌لیمیت لحظه‌ای = جواب منفیِ 6 ساعته)
