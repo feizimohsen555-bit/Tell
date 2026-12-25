@@ -31992,13 +31992,28 @@ _SONG_BUSY = "الان نتونستم جستجو کنم (سرویس‌ها شل�
 _SONG_TITLE_KEYS = ("song_title", "song", "song_name", "track", "track_name", "title")
 
 
+def _song_title_copies_line(phrase: str, title: str) -> bool:
+    """True فقط وقتی «عنوان» در عمل رونوشت مصرع است. عنوان ۱ تا ۴ کلمه‌ای هرگز رد نمی‌شود
+    (اسم ترک فارسی معمولاً چند کلمه از خودِ بیت است: «تا میای»، «معبد عشق»)."""
+    tw = _song_norm(title).split()
+    if len(tw) <= 4:
+        return False
+    if len(tw) > 10:
+        return True
+    pw = _song_norm(phrase).split()
+    if difflib.SequenceMatcher(None, " ".join(pw), " ".join(tw)).ratio() >= 0.8:
+        return True
+    hit = sum(b.size for b in difflib.SequenceMatcher(None, pw, tw, autojunk=False).get_matching_blocks())
+    return len(pw) >= 6 and hit / len(tw) > 0.75
+
+
 def _song_groq_fields(d: dict, phrase: str):
     """کلیدهای جایگزینِ مدل → song_title / singer. برمی‌گرداند (d تازه, آیا اسمی چون خودِ بیت بود کنار رفت)."""
     d = dict(d)
     title, was_lyric = "", False
     for k in _SONG_TITLE_KEYS:
         v = _song_s(d.get(k))
-        if v and _song_title_is_lyric(phrase, v):
+        if v and _song_title_copies_line(phrase, v):
             was_lyric = True
         elif v:
             title = v
@@ -32009,12 +32024,94 @@ def _song_groq_fields(d: dict, phrase: str):
     return d, was_lyric
 
 
+_SONG_URL_TIMEOUT = 3.0
+_SONG_SITE_NAME_RE = re.compile(r"(?i)موزیک|میوزیک|ملودی|رسانه|music|\.(?:ir|com|net)\b")
+
+
+def _song_page_fetch(url: str, timeout: float = _SONG_URL_TIMEOUT) -> str:
+    """HTML صفحهٔ منبع (url را مدل داده ⇒ فقط میزبان عمومی، ریدایرکت دستی)؛ "" = باز نشد."""
+    end, cur = time.monotonic() + timeout, (url or "").strip()
+    try:
+        for _ in range(4):
+            p = _lr_urlparse(cur)
+            left = end - time.monotonic()
+            if (left <= 0.2 or p.scheme not in ("http", "https") or p.username or p.port not in (None, 80, 443)
+                    or not _lr_host_ok_cached(p.hostname)):
+                return ""
+            r = _http_get(cur, tls=True, timeout=left, allow_redirects=False, stream=True,
+                          headers={"Accept": "text/html,*/*;q=0.8", "Accept-Language": "fa,en;q=0.8"})
+            try:
+                if r.status_code in (301, 302, 303, 307, 308) and r.headers.get("Location"):
+                    cur = _lr_urljoin(cur, r.headers["Location"])
+                    continue
+                if r.status_code != 200:
+                    logger.info(f"[SONG-URL] HTTP {r.status_code} {cur[:100]}")
+                    return ""
+                data = bytearray()
+                for chunk in r.iter_content(65536):
+                    data.extend(chunk or b"")
+                    if len(data) > 1_500_000 or time.monotonic() > end:
+                        break
+                return bytes(data).decode("utf-8", "replace")
+            finally:
+                r.close()
+    except Exception as e:
+        logger.info(f"[SONG-URL] باز نشد ({type(e).__name__}) {cur[:100]}")
+    return ""
+
+
+def _song_heading_title(raw: str, singer: str) -> str:
+    """«دانلود آهنگ <خواننده> <اسم> با کیفیت 320 | سایت» → «اسم»؛ "" = الگوی قابل‌اعتماد نبود."""
+    t = re.sub(r"\s+", " ", _song_post_text(raw)).translate(_SONG_CHAR_MAP).strip()
+    head = re.split(r"\s*[|•»«]\s*", t.strip(" «»"))[0]
+    sg = _song_norm(singer).split()
+    if not sg or not set(sg) <= set(_song_norm(head).split()) or _SONG_COMPILATION_RE.search(head.replace("ریمیکس", "")):
+        return ""
+    parts = [x for x in re.split(r"\s+[-–—]\s+", head) if x and not _SONG_SITE_NAME_RE.search(x)]
+    head = " ".join(x for x in parts if _song_norm(x).split() != sg)
+    head = re.sub(r"^\s*(?:(?:دانلود|پخش|متن|تکست|و)\s+)*(?:(?:آهنگ|اهنگ|موزیک|ترانه|ریمیکس)\s+)?(?:(?:جدید|ریمیکس)\s+)*", "", head)
+    head = re.split(r"(?:^|\s+)(?:با\s+(?:متن|کیفیت|لینک|دو\s+کیفیت)|و\s+متن|متن\s+(?:کامل|آهنگ)|کیفیت|(?:320|۳۲۰|128|۱۲۸)|(?i:mp3))(?=\s|$)", head)[0]
+    words = head.split()
+    for i in range(len(words) - len(sg) + 1):
+        if _song_norm(" ".join(words[i:i + len(sg)])).split() == sg:
+            del words[i:i + len(sg)]
+            break
+    head = " ".join(words)
+    head = re.sub(r"^\s*(?:از|به\s*نام|بنام|با\s*صدای)\s+|\s+(?:از|به\s*نام|بنام|با\s*صدای)\s*$", "", head)
+    head = re.sub(r"^\s*(?:به\s*نام|بنام)\s+", "", head).strip(" «»\"'-–—:")
+    return head if 1 <= len(_song_norm(head).split()) <= 10 else ""
+
+
+def _song_title_from_url(url: str, singer: str, matched: str, phrase: str) -> str:
+    """اسم آهنگ از h1 / og:title / title خودِ صفحهٔ منبع، فقط اگر کلمه‌های متمایز مصرع هم در همان صفحه باشند."""
+    page = _song_page_fetch(url)
+    if not page:
+        return ""
+    if not _song_post_match(matched or phrase, _song_post_text(page)):
+        logger.info(f"[SONG-URL] صفحه باز شد ولی مصرع در متنش نبود {url[:100]}")
+        return ""
+    heads = re.findall(r"(?is)<h1\b[^>]*>(.*?)</h1>", page)[:2]
+    for tag in re.findall(r"(?is)<meta\b[^>]*>", page):
+        if re.search(r"""(?i)property\s*=\s*["']og:title["']""", tag):
+            m = re.search(r"""(?is)content\s*=\s*(["'])(.*?)\1""", tag)
+            if m:
+                heads.append(m.group(2))
+    heads += re.findall(r"(?is)<title\b[^>]*>(.*?)</title>", page)[:1]
+    for h in heads:
+        title = _song_heading_title(h, singer)
+        if title:
+            logger.info(f"[SONG-URL] عنوان از صفحهٔ منبع: {title!r} ← {url[:100]}")
+            return title
+    logger.info(f"[SONG-URL] عنوان قابل‌استخراج نبود {url[:100]}")
+    return ""
+
+
 def _song_groq_find_title(singer: str, matched: str, phrase: str, info: dict = None) -> str:
     """یک جستجوی کوتاه «خواننده + مصرع»: اسم فقط از عنوانِ نتیجه‌ای که هم مصرع و هم خواننده را دارد؛ "" = پیدا نشد."""
     sg = set(_song_norm(singer).split())
     end = time.time() + _SONG_TITLE_BUDGET
     q = f"{singer} {' '.join(_song_keywords(matched)[:3])}"
-    fa_f = _SONG_FAST_POOL.submit(_identify_via_fa_sites, phrase, singer, matched, _SONG_TITLE_BUDGET)
+    fa_f = _SONG_FAST_POOL.submit(_identify_via_fa_sites, phrase, singer, matched, _SONG_TITLE_BUDGET - 0.6)
     web_f = _WEB_OUTER_POOL.submit(_search_web, q, 6, allow_fallback=False)
     try:
         hit = fa_f.result(timeout=max(0.1, end - time.time()))
@@ -32048,19 +32145,25 @@ def _song_groq_find_title(singer: str, matched: str, phrase: str, info: dict = N
         for c in cands:
             c = c.strip(" «»\"'-–—")
             words = _song_norm(c).split()
-            if (words and len(words) <= 6 and not (set(words) & sg) and not _song_title_is_lyric(phrase, c)
-                    and not _lwb_title_is_lyric(phrase, c)):
+            if words and len(words) <= 6 and not (set(words) & sg) and not _song_title_copies_line(phrase, c):
                 return c
     return ""
 
 
 def _song_groq_finalize(d: dict, phrase: str, tools_used: int, model: str) -> str:
     """JSON مدلِ وب‌گردِ گروک → متن نهایی؛ علتِ هر رد شدنِ found=true در لاگ نوشته می‌شود."""
+    raw = {k: d.get(k) for k in _SONG_TITLE_KEYS if d.get(k)}
+    logger.info(f"[SONG-GROQ] raw_song={raw} url={_song_s(d.get('source_url'))[:120]!r}")
     d, was_lyric = _song_groq_fields(d, phrase)
     found = bool(d.get("found"))
     conf = _song_s(d.get("confidence")).lower()
     singer, matched = _song_s(d.get("singer")), _song_s(d.get("matched_text"))
     strong = found and conf == "high" and tools_used >= 1 and bool(singer) and _song_phrase_hit(phrase, matched)
+    url = _song_s(d.get("source_url"))
+    if (found and conf in ("high", "medium") and tools_used >= 1 and singer and url and not d.get("song_title")):
+        title = _song_title_from_url(url, singer, matched, phrase)      # قبل از هر جستجوی دوباره
+        if title and not _song_is_rejected([title], [singer]):
+            d["song_title"], d["_verified"] = title, True
     if strong and not d.get("song_title"):
         info = {}
         title = _song_groq_find_title(singer, matched, phrase, info)
@@ -32891,7 +32994,7 @@ def _song_remember(ans: str, phrase: str = "", user_id=None):
     """جواب آهنگ‌یاب را (با بیتی که دنبالش بودیم) نگه می‌دارد تا «متنشو بده» بعدی هم اسم، هم بیت را داشته باشد."""
     try:
         title, artist = _lys_parse_answer(ans or "")
-        if title and phrase and len(title.split()) >= 4 and _song_phrase_hit(phrase, title, 0.7):
+        if title and phrase and len(title.split()) >= 5 and _song_phrase_hit(phrase, title, 0.7):
             title = ""                  # «اسم» در واقع خودِ مصرع است (عنوان صفحه‌های فارسی) ← اسم آهنگ حساب نکن
         if not (title and artist) and not (phrase and (artist or title)):
             return
@@ -34622,13 +34725,45 @@ def _song_post_text(content: str) -> str:
     return html.unescape(re.sub(r"<[^>]+>", " ", t))
 
 
+def _song_match_tokens(text: str) -> list:
+    t = re.sub(r"(?<!\S)(ن?می) (?=\S)", r"\1", _song_norm(text))          # «می‌خونه» ≡ «میخونه»
+    return ["یه" if w == "یک" else w for w in t.split()]
+
+
+def _song_key_score(phrase: str, text: str):
+    """(سهم کلمه‌های متمایز بیت که به‌ترتیب و نزدیک هم در متن آمده‌اند, همان پنجره)."""
+    keys = list(dict.fromkeys(_song_match_tokens(" ".join(_song_keywords(phrase)))))
+    toks = _song_match_tokens(text)[:3000]
+    if len(keys) < 3:
+        return 0.0, ""
+    size, best, win_best, ks = len(keys) * 2 + 4, 0, "", set(keys)
+    for i, w in enumerate(toks):
+        if w not in ks:
+            continue
+        win = toks[i:i + size]
+        blocks = difflib.SequenceMatcher(None, keys, [x for x in win if x in ks], autojunk=False).get_matching_blocks()
+        n = sum(x.size for x in blocks)
+        if n > best:
+            best, win_best = n, " ".join(win)
+    return best / len(keys), win_best
+
+
 def _song_post_match(phrase: str, text: str) -> str:
+    """مصرع در متن هست؟ تطبیق کامل (۱-۲ کلمه اختلاف) یا دست‌کم ۳ کلمهٔ متمایز و ۷۵٪ آن‌ها نزدیک هم."""
+    hit = _song_strict_match(phrase, text)
+    if hit:
+        return hit
+    score, win = _song_key_score(phrase, text)
+    return win if score >= 0.75 else ""
+
+
+def _song_strict_match(phrase: str, text: str) -> str:
     """پنجره‌ای از متن پست که با بیت (با ۱-۲ کلمه اختلاف) جور است؛ "" = مصرع در متن نیست."""
     ws, edge = _song_line_parts(phrase)
-    variants = [_song_norm(" ".join(ws)).split()]
+    variants = [_song_match_tokens(" ".join(ws))]
     if edge:
-        variants.insert(0, _song_norm(" ".join(w for w in ws if w.replace("\u200c", "") not in edge)).split())
-    toks = _song_norm(text).split()[:3000]
+        variants.insert(0, _song_match_tokens(" ".join(w for w in ws if w.replace("\u200c", "") not in edge)))
+    toks = _song_match_tokens(text)[:3000]
     for v in variants:
         L = len(v)
         if L < 4:
@@ -34685,7 +34820,7 @@ def _song_post_names(raw_title: str, phrase: str, singer_hint: str = ""):
             return None
     song, singer = song.strip(" «»\"'-–—"), singer.strip(" «»\"'-–—")
     if (not song or not singer or len(song.split()) > 7 or len(singer.split()) > 7
-            or _song_title_is_lyric(phrase, song) or _lwb_title_is_lyric(phrase, song)):
+            or _song_title_copies_line(phrase, song)):
         return None
     return song, singer
 
@@ -34703,6 +34838,7 @@ def _identify_via_fa_sites(phrase: str, singer_hint: str = "", matched: str = ""
     jobs = [_SONG_FA_POOL.submit(_fs_wp_rest_posts, dom, q, 0.0, 3)
             for q in dict.fromkeys(queries) for dom in _SONG_FA_SITES]
     found, seen, t_end = [], set(), time.time() + budget
+    best_miss = (-1.0, "", 0, False)                # (امتیاز, عنوان, کلمه‌های متن, مصرع جور شد) برای لاگ
     pending = set(jobs)
     from concurrent.futures import wait as _fwait, FIRST_COMPLETED as _FIRST
     while pending and time.time() < t_end:
@@ -34717,10 +34853,13 @@ def _identify_via_fa_sites(phrase: str, singer_hint: str = "", matched: str = ""
                 if p["link"] in seen:
                     continue
                 seen.add(p["link"])
-                win = _song_post_match(line, _song_post_text(p["content"]))
-                if not win:
-                    continue
-                names = _song_post_names(p["title"], phrase, singer_hint)
+                text = _song_post_text(p["content"])
+                win = _song_post_match(line, text)
+                names = _song_post_names(p["title"], phrase, singer_hint) if win else None
+                if not names:
+                    score = _song_key_score(line, text)[0]
+                    if score > best_miss[0]:
+                        best_miss = (score, _song_post_text(p["title"]).strip(), len(text.split()), bool(win))
                 if names:
                     found.append({"title": names[0], "artist": names[1], "matched": win, "url": p["link"]})
         if found:
@@ -34728,7 +34867,9 @@ def _identify_via_fa_sites(phrase: str, singer_hint: str = "", matched: str = ""
     for f in pending:
         f.cancel()
     if not found:
-        logger.info(f"[SONG-FA] مصرع در {len(seen)} پست تأیید نشد q={queries[0]!r}")
+        logger.info(f"[SONG-FA] مصرع در {len(seen)} پست تأیید نشد q={queries[0]!r} best={best_miss[1][:60]!r} "
+                    f"score={max(best_miss[0], 0):.2f} words={best_miss[2]}"
+                    + (" reason=title_unparsed (مصرع جور شد)" if best_miss[3] else ""))
         return None
     keys = [(_song_norm(x["title"]), _song_norm(x["artist"])) for x in found]
     best = max(found, key=lambda x: keys.count((_song_norm(x["title"]), _song_norm(x["artist"]))))
