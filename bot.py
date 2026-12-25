@@ -32166,6 +32166,8 @@ _SONG_ORIG_PROMPT = """You MUST use web search. Find the ORIGINAL famous version
 «{line}»
 A cover, remix or AI version may use the line itself as its post title. Do not rely on this page: {url}
 Search: <line keywords> خواننده اصلی   and   <line keywords> متن کامل آهنگ
+The line is often only a chorus line, not the track name, and may contain a misheard word. Open a full-lyrics
+page, then search a few OTHER words of the line and check which older singer's song contains it.
 Give the official track name from a discography, album or catalog (Apple Music, Spotify), not an SEO page title.
 Output ONE JSON object only:
 {{"found":true|false,"song_title":null,"singer":null,"matched_text":null,"source_url":null,"is_cover":false,"confidence":"high|medium|low"}}"""
@@ -32205,15 +32207,23 @@ def _song_groq_find_original(phrase: str, matched: str, url: str, model: str):
             return None
         msg = ((r.json().get("choices") or [{}])[0].get("message") or {})
         o = _song_json(msg.get("content") or "")
-        if not o or not msg.get("executed_tools") or not _song_flag(o.get("found")) or _song_flag(o.get("is_cover")):
+        if not o:
+            logger.info("[SONG-ORIG] رد: JSON نامعتبر")
             return None
         title = _song_clean_title(_song_s(o.get("song_title")) or _song_s(o.get("song")), _song_s(o.get("singer")))
         singer = _song_s(o.get("singer"))
         src = _song_s(o.get("source_url"))
-        if (not title or not singer or _song_s(o.get("confidence")).lower() not in ("high", "medium")
-                or not _song_phrase_hit(phrase, _song_s(o.get("matched_text")))
-                or (url and src == url) or _song_seo_title(title, phrase, matched)
-                or _song_is_rejected([title], [singer])):
+        why = ("no_tools" if not msg.get("executed_tools") else
+               "not_found" if not _song_flag(o.get("found")) else
+               "is_cover" if _song_flag(o.get("is_cover")) else
+               "empty" if not (title and singer) else
+               "low_conf" if _song_s(o.get("confidence")).lower() not in ("high", "medium") else
+               "mismatch" if not _song_phrase_hit(phrase, _song_s(o.get("matched_text"))) else
+               "same_url" if url and src == url else
+               "title_is_lyric" if _song_seo_title(title, phrase, matched) else
+               "user_rejected" if _song_is_rejected([title], [singer]) else "")
+        if why:
+            logger.info(f"[SONG-ORIG] رد: {why} song={title[:40]!r} singer={singer[:30]!r} url={src[:100]!r}")
             return None
         o["song_title"], o["singer"] = title, singer
         return o
@@ -32237,6 +32247,66 @@ def _song_catalog_name(title: str, singer: str, matched: str) -> str:
     return ""
 
 
+_SONG_POST_CUT_RE = re.compile(
+    r"\s*(?:[|•»«(\[+]|(?<!\S)(?:با\s+(?:متن|کیفیت|لینک|دو\s+کیفیت)|و\s+متن|کیفیت|320|۳۲۰)(?!\S)).*$")
+
+
+def _song_post_pair(raw: str):
+    """عنوان پست موزیک → (اسم, خواننده) فقط از الگوی روشن («X از Y»، «Y به نام X»)؛ وگرنه None."""
+    t = re.sub(r"\s+", " ", html.unescape(raw or "")).translate(_SONG_CHAR_MAP).strip()
+    t = _SONG_POST_CUT_RE.sub("", t).strip(" -–—:")
+    head = _SONG_TITLE_PREFIX_RE.sub("", t).strip()
+    if head == t:
+        return None                                   # پیشوند «دانلود/متن آهنگ» ندارد
+    m = re.match(r"^(.+?)\s+(?:به\s*نام|بنام)\s+(.+)$", head)
+    if m:
+        return m.group(2).strip(), m.group(1).strip()
+    m = re.match(r"^(.+)\s+(?:از|با\s*صدای)\s+(.+)$", head)
+    return (m.group(1).strip(), m.group(2).strip()) if m else None
+
+
+def _song_consensus_original(phrase: str, matched: str, budget: float = 12.0):
+    """بدون مدل: اسم و خواننده‌ای که دست‌کم دو سایتِ دارای همین مصرع روی آن توافق دارند؛ None = توافقی نبود."""
+    line = matched or phrase
+    kw = " ".join(_song_keywords(line)[:4])
+    end = time.time() + budget
+    futs = [_WEB_OUTER_POOL.submit(_search_web, f"{kw} {tail}", 10, allow_fallback=False)
+            for tail in ("متن آهنگ", "دانلود آهنگ", "خواننده اصلی")]
+    rows, seen = [], set()
+    for f in futs:
+        try:
+            for r in f.result(timeout=max(0.1, end - time.time() - 4)) or []:
+                u = str(r.get("href") or "")
+                if u and u not in seen:
+                    seen.add(u)
+                    rows.append(r)
+        except Exception as e:
+            logger.info(f"[SONG-ORIG] جستجوی توافقی خطا/کند: {type(e).__name__}")
+    votes, names, fetched = {}, {}, 0
+    for r in rows:
+        pair = _song_post_pair(str(r.get("title") or ""))
+        if not pair or _song_seo_title(pair[0], phrase, matched) or _song_is_rejected([pair[0]], [pair[1]]):
+            continue
+        u = str(r.get("href") or "")
+        if not _song_post_match(line, f"{r.get('title') or ''} {r.get('body') or ''}"):
+            if fetched >= 6 or time.time() > end - 3:
+                continue
+            fetched += 1
+            if not _song_post_match(line, _song_post_text(_song_page_fetch(u))):
+                continue
+        key = tuple("".join(_song_norm(x).split()) for x in pair)
+        votes.setdefault(key, set()).add(re.sub(r"^https?://(?:www\.)?", "", u).split("/")[0])
+        names.setdefault(key, pair)
+    top = sorted(votes, key=lambda k: len(votes[k]), reverse=True)
+    if not top or len(votes[top[0]]) < 2 or (len(top) > 1 and len(votes[top[1]]) == len(votes[top[0]])):
+        logger.info(f"[SONG-ORIG] توافقی نبود: نتایج={len(rows)} نامزدها={[(names[k], len(votes[k])) for k in top[:3]]}")
+        return None
+    title, singer = names[top[0]]
+    logger.info(f"[SONG-ORIG] توافق {len(votes[top[0]])} سایت: {title!r} از {singer!r}")
+    return {"song_title": title, "singer": singer, "matched_text": matched or phrase,
+            "source_url": "", "confidence": "high"}
+
+
 def _song_groq_check_original(d: dict, phrase: str, was_lyric: bool, model: str) -> dict:
     """عنوان سئویی/کاور بدون تأییدِ نسخهٔ اصلی «مطمئن» اعلام نمی‌شود. خودگزارشیِ original_checked کافی نیست."""
     title, matched = _song_s(d.get("song_title")), _song_s(d.get("matched_text"))
@@ -32244,7 +32314,8 @@ def _song_groq_check_original(d: dict, phrase: str, was_lyric: bool, model: str)
     if not (seo or was_lyric or _song_flag(d.get("is_cover"))):
         return d
     d = dict(d)
-    o = _song_groq_find_original(phrase, matched, _song_s(d.get("source_url")), model)
+    o = (_song_consensus_original(phrase, matched)
+         or _song_groq_find_original(phrase, matched, _song_s(d.get("source_url")), model))
     if o:
         logger.info(f"[SONG-ORIG] جایگزین شد: {title!r} → {o['song_title']!r} از {o['singer']!r}")
         for k in ("song_title", "singer", "source_url", "matched_text", "confidence"):
@@ -32258,6 +32329,7 @@ def _song_groq_check_original(d: dict, phrase: str, was_lyric: bool, model: str)
         d["song_title"] = name
     d.pop("_verified", None)
     d["_unverified"] = True
+    d["_orig_failed"] = True
     return d
 
 
@@ -32304,7 +32376,9 @@ def _song_groq_finalize(d: dict, phrase: str, tools_used: int, model: str) -> st
             reason += "+no_tools"
     if not ans and strong:                           # خواننده و مصرع معتبرند ← دور ریخته نشود
         line = re.sub(r"[«»\n]+", " ", matched).strip()
-        ans = (f"خواننده‌ش فکر کنم {singer} باشه، ولی عنوان دقیق ترک رو تو منبع پیدا نکردم.\n"
+        ans = (f"فقط یه اجرا از {singer} پیدا کردم که ممکنه کاور باشه؛ "
+               f"خواننده و اسم آهنگِ اصلی رو نتونستم تأیید کنم، پس مطمئن نیستم." if d.get("_orig_failed") else
+               f"خواننده‌ش فکر کنم {singer} باشه، ولی عنوان دقیق ترک رو تو منبع پیدا نکردم.\n"
                f"مصرعی که جور شد: {line}")
         partial = True
     logger.info(f"[SONG-GROQ] {model} phrase={phrase[:40]!r} found={found} conf={d.get('confidence')} "
@@ -35058,7 +35132,7 @@ def _song_identify_phrase(user_text: str, phrase: str, from_voice: bool = False)
     if g and _song_ans_rejected(g):
         logger.info("[SONG-GROQ] found=true -> not-found reason=user_rejected")
         g = _SONG_NOT_FOUND
-    groq_partial = bool(g) and "عنوان دقیق ترک" in g
+    groq_partial = bool(g) and ("عنوان دقیق ترک" in g or "ممکنه کاور باشه" in g)
     if g is None or g == _SONG_NOT_FOUND or groq_partial:
         late, late_weak = _song_harvest(fast, 0.0)          # نتیجه‌ای که دیرتر از سقف رسید
         weak = late_weak or weak
@@ -68565,6 +68639,16 @@ def _agent_t_hear_song(st: "_AgentState", args: dict) -> str:
     return "done"
 
 
+def _song_full_user_line(question: str, lyric: str) -> str:
+    """اگر عامل فقط تکه‌ای (شاید با یک کلمهٔ عوض‌شده) از بیتِ کاربر را داده، بیت کامل خودِ کاربر برمی‌گردد."""
+    full = _song_extract_phrase(question)
+    fw, lw = _song_norm(full).split(), _song_norm(lyric).split()
+    if len(lw) < 3 or not len(lw) < len(fw) <= len(lw) + 6:
+        return lyric
+    hit = sum(b.size for b in difflib.SequenceMatcher(None, fw, lw, autojunk=False).get_matching_blocks())
+    return full if hit / len(lw) >= 0.8 else lyric
+
+
 def _agent_t_identify_song(st: "_AgentState", args: dict) -> str:
     """«این آهنگ/شعر از کیه؟» — همان خط‌لولهٔ تأییدشدهٔ آهنگ‌یاب (اپل‌موزیک ← متن آهنگ ← وب+جمینی ← گروک) روی بیتِ مشخص.
     قبلاً این خط‌لوله فقط وقتی کار می‌کرد که کلمهٔ «کیه/آهنگ» در همان پیامِ حاویِ بیت بود؛ اگر کاربر اول پرسید «این آهنگ کیه»
@@ -68574,6 +68658,7 @@ def _agent_t_identify_song(st: "_AgentState", args: dict) -> str:
     if not _SONG_LOOKUP_ON:
         return "ERROR: song lookup is disabled. Use web_search instead."
     phrase = re.sub(r"\s+", " ", str(args.get("lyric") or args.get("line") or args.get("query") or "")).strip(" \t\n،,:؛;؟?!.-«»\"'")[:300]
+    phrase = _song_full_user_line(st.question or "", phrase)
     if len(phrase.split()) < 2:
         return "ERROR: pass the exact lyric line (at least 2 words) in `lyric`, copied from the user's text or from a transcript."
     _wait_set(st.msg.chat.id, st.wait_msg, _wt("wait_web"))
