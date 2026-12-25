@@ -9747,12 +9747,16 @@ def _text_hedge_race(fut, provider, model, hedges, cap: float, call_args: tuple)
 
 
 def _ai_http_post(provider, key, model, messages, max_tokens, temperature, timeout, vision: bool = False,
-                  search_web: bool = False, think=None, img_think=None, hedge=None):
+                  search_web: bool = False, think=None, img_think=None, hedge=None, cap=None):
     """پوشش با سقف زمانیِ واقعی (wall-clock). timeout در requests فقط «بین دو دریافت بایت» است؛
     اگر سرور/پروکسی کند و قطره‌قطره جواب بدهد یا اتصال گیر کند، یک تلاش می‌تواند ده‌ها ثانیه طول بکشد.
-    اینجا بعد از connect+read (+2 ثانیه) صبر را رها می‌کنیم و Timeout می‌دهیم تا مدل بعدی امتحان شود."""
+    اینجا بعد از connect+read (+2 ثانیه) صبر را رها می‌کنیم و Timeout می‌دهیم تا مدل بعدی امتحان شود.
+    cap: سقفِ دیواریِ مستقل (مثلاً ۲۴ ثانیه) — برای Groq+browser_search لازم است چون سرور قبل از
+    اولین بایت چند سرچ انجام می‌دهد و read timeout نباید کوتاه‌تر از سقف باشد."""
     try:
-        if isinstance(timeout, (tuple, list)):
+        if cap is not None:
+            cap = float(cap)
+        elif isinstance(timeout, (tuple, list)):
             cap = float(timeout[0]) + float(timeout[1]) + 2.0
         else:
             cap = float(timeout) + 2.0
@@ -29243,6 +29247,9 @@ SPELLING: the Persian line may contain a small typing error (e.g. «بازاچه
 plural suffix («در های» = «درهای» = «درای»). So besides the exact line, also search shorter fragments, the natural
 spelling of the doubtful word, and the second half of the line.
 
+SPEED: run at most 2 or 3 quick searches, then write the answer lines immediately. Do not explore more pages,
+do not search more than 3 variants, and do not keep verifying — a fast, well-sourced answer is better than a slow one.
+
 Procedure:
 1. Search the exact line in quotes. If nothing relevant, search variants one by one: Arabic letters ي/ك instead of ی/ک;
    with and without half-spaces (ZWNJ); the first half and the second half of the line separately; the line + "آهنگ",
@@ -30883,7 +30890,7 @@ def _web_enrich(query: str, res: list) -> list:
 # با URL و تاریخِ واقعی برگردد. شرطِ ضدتوهم: بدونِ executed_tools ⇒ هیچ نتیجه‌ای پذیرفته نمی‌شود.
 # ──────────────────────────────────────────────────────────────────────────────
 _WEB_GROQ_ON = (os.environ.get("WEB_GROQ_FALLBACK", "1") or "1").strip().lower() not in ("0", "false", "off", "no")
-_WEB_GROQ_TIMEOUT = _env_float("WEB_GROQ_TIMEOUT_SEC", 8.0)
+_WEB_GROQ_TIMEOUT = _env_float("WEB_GROQ_TIMEOUT_SEC", 24.0)   # Groq قبل از اولین بایت چند سرچ می‌کند ⇒ read ≥ cap
 _WEB_GROQ_MAX_AGE_DAYS = _env_int_simple("WEB_GROQ_MAX_AGE_DAYS", 60, 7, 3650)
 _WEB_GROQ_NEWS_AGE_DAYS = _env_int_simple("WEB_GROQ_NEWS_AGE_DAYS", 2, 1, 30)
 _WEB_GROQ_MODEL = (os.environ.get("WEB_GROQ_MODEL", "") or "openai/gpt-oss-120b").strip()
@@ -31014,8 +31021,10 @@ def _search_web_groq(query: str, max_results: int = 6, fresh: bool = False) -> l
             break
         _, key = slot
         try:
+            # Groq+browser_search ⇒ read timeout باید ≥ سقفِ دیواری باشد (سرور قبل از اولین بایت چند سرچ می‌کند)
+            _rt = max(16.0, float(_WEB_GROQ_TIMEOUT or 24.0))
             r = _ai_http_post("groq", key, model, [{"role": "user", "content": prompt}], 1200, 0.1,
-                              (4, max(4.0, _WEB_GROQ_TIMEOUT - 4.0)), vision=False, search_web=True)
+                              (6, _rt), vision=False, search_web=True, cap=_rt)
         except BaseException as e:
             logger.info(f"[WEB-GROQ] {model} خطا :: {_err_cause(e)}")
             continue
@@ -32391,6 +32400,8 @@ def _song_gemini_search(phrase: str):
 
 _SONG_GROQ_BUDGET = 45.0
 _SONG_BUSY = "الان نتونستم جستجو کنم (سرویس‌ها شلوغن). چند دقیقه دیگه دوباره بپرس."
+_SONG_WEB_DOWN = ("الان سرویس‌های جست‌وجو در دسترس نیستند (موقتاً کند یا قطع شده‌اند) و نتونستم این بیت را پیدا کنم. "
+                  "چند دقیقه دیگه دوباره بفرست.")
 
 
 _SONG_TITLE_KEYS = ("song_title", "song", "song_name", "track", "track_name", "title")
@@ -32598,7 +32609,7 @@ def _song_groq_find_original(phrase: str, matched: str, url: str, model: str):
         if not slot:
             return None
         msgs = [{"role": "user", "content": _SONG_ORIG_PROMPT.format(line=line, url=url or "-")}]
-        r = _ai_http_post("groq", slot[1], model, msgs, 1200, 0.1, (5, 20), vision=False, search_web=True)
+        r = _ai_http_post("groq", slot[1], model, msgs, 1200, 0.1, (5, 20), vision=False, search_web=True, cap=20.0)
         if r.status_code != 200:
             logger.info(f"[SONG-ORIG] HTTP {r.status_code}")
             return None
@@ -32792,7 +32803,7 @@ def _song_from_voice(msg=None) -> bool:
 
 
 # وضعیتِ آخرین اجرای SONG-GROQ: چند ابزارِ جستجو واقعاً اجرا شد؟ (برای تصمیمِ «آبشارِ کُندِ وب»)
-_song_groq_state = {"tools": 0, "at": 0.0}
+_song_groq_state = {"tools": 0, "at": 0.0, "failed": False}
 
 
 def _song_web_free_dead(t_start: float = 0.0) -> bool:
@@ -32830,11 +32841,9 @@ def _song_groq_search(user_text: str, phrase: str, from_voice: bool = False):
         prompt += "\nThe user already rejected these as WRONG, never return them: " + "; ".join(
             f"{r['titles'][0]} - {r['artists'][0]}" for r in _rej)
     messages = [{"role": "user", "content": prompt}]
-    # ترتیبِ مدل‌ها: اول gpt-oss-120b (توانمندتر) ⇒ بعدِ مدل‌های compound ⇒ و gpt-oss-20b فقط به‌عنوان آخرین فالبک
+    # ترتیبِ مدل‌ها: فقط gpt-oss-120b (توانمندتر) و در صورت خطا/تایم‌اوت gpt-oss-20b.
+    # مدل‌های compound در این مسیر اجرا نمی‌شوند (پارامترِ tools با آن‌ها سازگار نیست/کندند).
     models = ["openai/gpt-oss-120b"]
-    for m in list(GROQ_WEB_MODELS or []):
-        if m not in models:
-            models.append(m)
     if "openai/gpt-oss-20b" not in models:
         models.append("openai/gpt-oss-20b")
     deadline = time.time() + _SONG_GROQ_BUDGET
@@ -32851,19 +32860,25 @@ def _song_groq_search(user_text: str, phrase: str, from_voice: bool = False):
         for model in models:
             if time.time() > deadline:
                 logger.warning("[SONG-GROQ] بودجهٔ زمانی تمام شد")
+                _song_groq_state["failed"] = True
                 return None
             if max(_AI_MODEL_COOLDOWN.get((_cdp, model), 0), _AI_MODEL_COOLDOWN.get((_cdp, model, key), 0)) > time.time():
                 continue
-            # تایم‌اوتِ هر تماس: 120b ≈ ۱۸ ثانیه، 20b ≤ ۱۲ ثانیه (یک تماسِ گیرکرده ربات را قفل نکند)
-            _tmo = (6, 10) if "120b" in str(model) else ((4, 6) if "20b" in str(model) else (5, 8))
+            # تماسِ Groq با browser_search: سرور قبل از اولین بایت چند سرچ سمتِ خودش انجام می‌دهد
+            # ⇒ read timeout باید ≥ سقفِ دیواری باشد (120b: ۲۴s، فالبک: ۱۶s)
+            if "120b" in str(model):
+                _tmo, _cap = (6, 24), 24.0
+            else:
+                _tmo, _cap = (5, 16), 16.0
             try:
-                r = _ai_http_post("groq", key, model, messages, 2000, 0.1, _tmo, vision=False, search_web=True)
+                r = _ai_http_post("groq", key, model, messages, 2000, 0.1, _tmo, vision=False,
+                                  search_web=True, cap=_cap)
             except requests.exceptions.ConnectionError as e:
                 logger.warning(f"[SONG-GROQ] خطای شبکه :: {_err_cause(e)}")
                 continue                       # خطای شبکه ⇒ مدلِ بعدی (20b) امتحان شود
             except requests.exceptions.Timeout:
                 _AI_MODEL_COOLDOWN[(_cdp, model)] = time.time() + _AI_BUSY_SEC
-                logger.warning(f"[SONG-GROQ] {model} timeout")
+                logger.warning(f"[SONG-GROQ] {model} timeout (سقفِ {_cap:.0f}s)")
                 continue
             except Exception as e:
                 logger.warning(f"[SONG-GROQ] خطا روی مدل {model}: {_err_cause(e)}")
@@ -32894,8 +32909,8 @@ def _song_groq_search(user_text: str, phrase: str, from_voice: bool = False):
                         _retried.add(model)
                         logger.warning(f"[SONG-GROQ] {model}: تلاشِ ابزارِ نامعتبر ⇒ یک retryِ سریع روی همین مدل")
                         try:
-                            r2 = _ai_http_post("groq", key, model, messages, 2000, 0.1, (4, 6),
-                                               vision=False, search_web=True)
+                            r2 = _ai_http_post("groq", key, model, messages, 2000, 0.1, (5, 16),
+                                               vision=False, search_web=True, cap=16.0)
                         except Exception as e:
                             logger.warning(f"[SONG-GROQ] retry خطا :: {_err_cause(e)}")
                             r2 = None
@@ -32927,6 +32942,9 @@ def _song_groq_search(user_text: str, phrase: str, from_voice: bool = False):
             logger.warning(f"[SONG-GROQ] {model} {r.status_code} :: {_err_brief(r.text, 300)}")
     _song_groq_state["tools"] = _tool_state["tools"]
     _song_groq_state["at"] = time.time()
+    _song_groq_state["failed"] = True            # هیچ مدلی جوابِ سالم نداد (تایم‌اوت/خطا)
+    logger.warning(f"[SONG-GROQ] هیچ مدلی جوابِ سالم نداد (tools={_tool_state['tools']}) ⇒ "
+                   "موتورهای رایگان هم که در دسترس نبودند، جست‌وجو نیست")
     return None
 
 
@@ -35517,6 +35535,10 @@ def _identify_via_fa_sites(phrase: str, singer_hint: str = "", matched: str = ""
         if found or not _round_q:
             break
         _r_end = min(t_end, time.time() + (budget * 0.62 if _ri == 0 else budget))
+        if _ri > 0:
+            logger.info(f"[SONG-FA] دور ۲ (نیمهٔ دیگرِ بیت): q={_round_q[0]!r} ⇒ ادامه")
+        else:
+            logger.info(f"[SONG-FA] دور ۱: q={_round_q[0]!r}")
         jobs = [_SONG_FA_POOL.submit(_fs_wp_rest_posts, dom, q, 0.0, 3)
                 for q in dict.fromkeys(_round_q) for dom in _SONG_FA_SITES]
         pending = set(jobs)
@@ -35633,12 +35655,21 @@ def _song_identify_phrase(user_text: str, phrase: str, from_voice: bool = False)
             _keep(late)
             return late
     if g is None or g == _SONG_NOT_FOUND:                   # گروک جواب نداد ← مسیرهای کندتر به‌عنوان آخرین فرصت
-        # اگر گروک واقعاً با ابزارِ جستجو اجرا شد، یا موتورهای رایگان مرده‌اند ⇒ آبشارِ کُندِ
-        # lyrics-web + song-multi + r.jina.ai (۹ ثانیه) اجرا نشود.
-        _skip_slow = (_song_groq_state.get("tools", 0) >= 1) or _song_web_free_dead(_t_start)
+        # اگر گروک واقعاً با ابزارِ جستجو اجرا شد، یا گروک تایم‌اوت خورد، یا موتورهای رایگان مرده‌اند
+        # ⇒ آبشارِ کُندِ lyrics-web + song-multi + r.jina.ai (۹ ثانیه) اجرا نشود.
+        _g_tools = _song_groq_state.get("tools", 0)
+        _g_failed = bool(_song_groq_state.get("failed"))
+        _free_dead = _song_web_free_dead(_t_start)
+        _skip_slow = (_g_tools >= 1) or _g_failed or _free_dead
         if _skip_slow:
-            logger.info("[SONG] گروک با ابزارِ جستجو اجرا شد/موتورهای رایگان مرده‌اند ⇒ "
-                        "آبشارِ کُندِ lyrics-web/song-multi/r.jina.ai رد شد")
+            if _g_tools >= 1:
+                logger.info("[SONG] گروک با ابزارِ جستجو اجرا شد ⇒ آبشارِ کُندِ lyrics-web/song-multi/r.jina.ai رد شد")
+            elif _g_failed and _free_dead:
+                logger.info("[SONG] گروک تایم‌اوت شد و موتورهای رایگان هم در دسترس نبودند ⇒ "
+                            "آبشارِ کُندِ lyrics-web/song-multi/r.jina.ai رد شد")
+            else:
+                logger.info("[SONG] موتورهای سرچِ رایگان در دسترس نبودند ⇒ "
+                            "آبشارِ کُندِ lyrics-web/song-multi/r.jina.ai رد شد")
         else:
             try:
                 ans = _song_drop_rejected(_song_lyrics_identify(phrase), "lyrics")
@@ -35653,6 +35684,10 @@ def _song_identify_phrase(user_text: str, phrase: str, from_voice: bool = False)
                 _keep(ans)
                 return ans
     if g is None and not partial and not weak:
+        if _song_groq_state.get("failed") and _song_web_free_dead(_t_start):
+            # پیامِ شفاف: جست‌وجوی وب موقتاً در دسترس نیست (نه «سرویس‌ها شلوغن» و نه «پیدا نشد»)
+            logger.warning("[SONG] گروک تایم‌اوت شد و موتورهای رایگان هم در دسترس نبودند ⇒ پیامِ «وب در دسترس نیست»")
+            return _SONG_WEB_DOWN
         return _SONG_BUSY       # هر دو سرویس در دسترس نبودند؛ به مسیر عادی نرو (آنجا از حافظه حدس می‌زند)
     if g is None or g == _SONG_NOT_FOUND:
         g = partial or weak or _SONG_NOT_FOUND              # حداقل چیزی که قطعی بود (خواننده) را بگو
@@ -70923,8 +70958,9 @@ def _groq_find_song_pages(title_fa, artist_fa, title, artist, max_urls: int = 8)
             break
         _, key = slot
         try:
+            # Groq+browser_search ⇒ read timeout ≥ سقف (۲۴s)؛ کلمپِ ۷ ثانیه‌ای باعثِ تایم‌اوتِ همیشگی می‌شد
             r = _ai_http_post("groq", key, model, [{"role": "user", "content": prompt}], 1200, 0.1,
-                              (4, 7), vision=False, search_web=True)
+                              (6, 24), vision=False, search_web=True, cap=24.0)
         except BaseException as e:
             logger.info(f"[FULLSONG-GROQ] {model} خطا :: {_err_cause(e)}")
             continue
@@ -72486,8 +72522,8 @@ def _song_latest_groq(artist_fa: str, artist: str = ""):
         if not slot:
             break
         try:
-            r = _ai_http_post("groq", slot[1], model, [{"role": "user", "content": prompt}], 900, 0.1, (4, 8),
-                              vision=False, search_web=True)
+            r = _ai_http_post("groq", slot[1], model, [{"role": "user", "content": prompt}], 900, 0.1, (6, 24),
+                              vision=False, search_web=True, cap=24.0)
         except BaseException as e:
             logger.info(f"[SONG-LATEST-GROQ] {model} خطا :: {_err_cause(e)}")
             continue
