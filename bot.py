@@ -32054,10 +32054,13 @@ def _song_head(title: str, artist: str = "", sure: bool = True, fa_hint: bool = 
 #   .env (اختیاری): APPLE_LYRIC_SEARCH=0 خاموش | APPLE_LYRIC_STOREFRONTS=us,ae | APPLE_LYRIC_DEBUG=1
 # ---------------------------------------------------------------------------
 _APPLE_LYR_ON = os.environ.get("APPLE_LYRIC_SEARCH", "1").strip().lower() not in ("0", "false", "off", "no")
-_APPLE_LYR_STOREFRONTS = tuple(c.strip().lower() for c in os.environ.get("APPLE_LYRIC_STOREFRONTS", "us").split(",")
-                               if c.strip()) or ("us",)
+# «ae» و «de» استورهای قوی برای آهنگ‌های فارسی‌اند (کاتالوگِ ایرانی در us ضعیف است)
+_APPLE_LYR_STOREFRONTS = tuple(c.strip().lower() for c in os.environ.get("APPLE_LYRIC_STOREFRONTS", "us,ae,de").split(",")
+                               if c.strip()) or ("us", "ae", "de")
 _APPLE_LYR_DEBUG = os.environ.get("APPLE_LYRIC_DEBUG", "").strip().lower() in ("1", "true", "on", "yes")
 _APPLE_LYR_MIN_WORDS = 2
+_APPLE_LYR_DEADLINE = _env_float("APPLE_LYRIC_DEADLINE_SEC", 2.5)    # کلِ نردبانِ واریانتها
+_APPLE_LYR_STEP_SEC = _env_float("APPLE_LYRIC_STEP_SEC", 3.0)       # سقفِ انتظارِ نتیجهٔ اپل در گامِ اول
 _APPLE_LYR_CACHE = TTLCache(maxsize=400, ttl=6 * 3600)     # norm(بیت) -> (title, artist)؛ «پیدا نشد» کش نمی‌شود
 _APPLE_TOK = {"tok": "", "ts": 0.0, "retry_at": 0.0}
 _APPLE_TOK_LOCK = threading.Lock()
@@ -32108,85 +32111,147 @@ def _apple_web_token(force: bool = False) -> str:
         return _APPLE_TOK["tok"]
 
 
+def _apple_lyric_variants(phrase: str) -> list:
+    """نردبانِ کوئری‌های اپل‌موزیک (≤۵ کوئری، کلِ زمان < ~۲.۵ ثانیه).
+
+    ۱) بیتِ تمیز و متصل («در های» ⇒ «درهای») ۲) ۴-۵ کلمهٔ بدونِ محاوره‌های اول/آخر
+    ۳) نیمهٔ اول و نیمهٔ دومِ بیت ۴) واریانتِ محاوره‌ای/ادبی («آنجا»/«اونجا»، «درای»/«درهای»)"""
+    base = _song_clean_query_phrase(phrase or "")
+    joined = " ".join(_song_join_plurals(base.split()))
+    out = []
+
+    def _add(q):
+        q = re.sub(r"[^\w\s\u200c]+", " ", str(q or ""))
+        q = re.sub(r"\s+", " ", q).strip()
+        if q and q not in out:
+            out.append(q)
+
+    _add(joined)                                   # ۱
+    ws = joined.split()
+    if len(ws) >= 4:
+        _add(" ".join(ws[-4:]))                     # ۲
+    if len(ws) >= 5:
+        _add(" ".join(ws[:3]))                      # ۳-الف
+        _add(" ".join(ws[-3:]))                     # ۳-ب
+    _add(joined.replace("اونجا", "آنجا").replace("درهای", "درای"))               # ۴: واریانتِ محاوره‌ای/ادبی
+    return out[:5]
+
+
 def _apple_lyric_search(phrase: str):
-    """اول خودِ بیت (تمیزشده)؛ نتیجه‌ای نبود و بیت تکرار داشت ← واریانتِ بدون تکرار."""
-    hit = _apple_lyric_search_term(_song_clean_query_phrase(phrase))
-    d = _song_dedup_phrase(phrase)
-    return hit or (_apple_lyric_search_term(d) if d else None)
+    """نردبانِ واریانتها روی اپل‌موزیک ⇒ (title, artist, lyric_hl) یا None."""
+    dl = time.monotonic() + _APPLE_LYR_DEADLINE
+    for q in _apple_lyric_variants(phrase):
+        r = _apple_lyric_search_term(q, phrase, deadline=dl)
+        if r:
+            return r[0], r[1], r[2]
+    return None
 
 
-def _apple_lyric_search_term(term: str):
-    """یک عبارت را در اپل‌موزیک جستجو می‌کند ← (title, artist) اولین نتیجه؛ نبود/خطا ← None."""
+def _apple_lyric_search_term(term: str, phrase: str = "", deadline: float = 0.0):
+    """یک عبارت در اپل‌موزیک (با lyricHighlights) ⇒ (title, artist, lyric_hl, hits) یا None."""
     q = re.sub(r"\s+", " ", term or "").strip()[:120]
     if not q:
         return None
     for sf in _APPLE_LYR_STOREFRONTS:
-        for attempt in (0, 1):
-            tok = _apple_web_token(force=bool(attempt))
-            if not tok:
-                return None
+        if deadline and time.monotonic() > deadline:
+            return None
+        tok = _apple_web_token()
+        if not tok:
+            return None
+        try:
             r = _ai_session.get(
                 f"https://amp-api.music.apple.com/v1/catalog/{sf}/search",
-                params={"term": q, "types": "songs", "limit": 5, "l": "en-US"},
+                params={"term": q, "types": "songs", "with": "topResults,lyricHighlights",
+                        "limit": 10, "platform": "web", "l": "en-US"},
                 headers={"Authorization": f"Bearer {tok}", "Origin": "https://music.apple.com",
                          "Referer": "https://music.apple.com/", "User-Agent": _APPLE_UA, "Accept": "application/json"},
-                timeout=8)
-            if r.status_code in (401, 403) and attempt == 0:
-                logger.info(f"[APPLE-LYR] {r.status_code} ← توکن منقضی؛ دریافت مجدد")
+                timeout=6)
+        except Exception as e:
+            logger.info(f"[APPLE-LYR] {sf} خطا :: {_err_cause(e)}")
+            return None
+        if r.status_code != 200:
+            logger.info(f"[APPLE-LYR] {sf}: HTTP {r.status_code} (q={q[:30]!r})")
+            continue
+        try:
+            data = r.json() or {}
+        except Exception:
+            return None
+        res = (data.get("results") or {})
+        songs = ((res.get("songs") or {}).get("data")) or []
+        top = ((res.get("topResults") or {}).get("data")) or []
+        cands = []
+        for d in list(songs) + list(top):
+            a = d.get("attributes") or {}
+            nm, ar = str(a.get("name") or "").strip(), str(a.get("artistName") or "").strip()
+            if not (nm and ar):
                 continue
-            if r.status_code != 200:
-                logger.info(f"[APPLE-LYR] {sf}: HTTP {r.status_code}")
-                break
-            data = (((r.json().get("results") or {}).get("songs") or {}).get("data")) or []
-            if _APPLE_LYR_DEBUG:
-                logger.info("[APPLE-LYR] %s %r ← %s" % (sf, q[:40], [
-                    f"{(d.get('attributes') or {}).get('artistName')} - {(d.get('attributes') or {}).get('name')}"
-                    for d in data[:3]]))
-            _wv = _fs_want_variant(q)                         # کاربر/بیت خودش live/acoustic/remix خواسته؟
-            _first = None
-            for d in data:                                    # اولین نتیجهٔ معتبر (نامزدِ غیرِ-Live همان خواننده در اولویت)
-                a = d.get("attributes") or {}
-                if a.get("name") and a.get("artistName"):
-                    _nm, _ar = str(a["name"]).strip(), str(a["artistName"]).strip()
-                    if _song_is_rejected([_nm], [_ar]):
-                        continue
-                    if _first is None:
-                        _first = (_nm, _ar)
-                        if _wv or not _fs_title_variant_kind(_nm):
-                            return _first
-                    elif _ar.lower() == _first[1].lower() and not _fs_title_variant_kind(_nm):
-                        logger.info(f"[APPLE-LYR] نتیجهٔ اول نسخهٔ فرعی بود ({_first[0]!r}) ⇒ نسخهٔ استودیویی: {_nm!r}")
-                        return _nm, _ar
-            if _first is not None:                            # همه نسخهٔ فرعی‌اند ⇒ پسوندِ (Live)/(Acoustic)/… برای جستجو پاک می‌شود
-                _st = _fs_strip_title_variant(_first[0])
-                if _st != _first[0]:
-                    logger.info(f"[APPLE-LYR] پسوندِ نسخهٔ فرعی پاک شد: {_first[0]!r} → {_st!r}")
-                return _st, _first[1]
-            break                                             # این استورفرنت نتیجه‌ای نداشت ← بعدی
+            hls = a.get("lyricHighlights") or a.get("lyricsHighlights") or []
+            if isinstance(hls, str):
+                hls = [hls]
+            txt = " ".join(str(x) for x in hls)
+            hl = bool(phrase and txt and _song_colloq_match(phrase, txt))
+            if any(c["title"] == nm and c["artist"] == ar for c in cands):
+                continue
+            cands.append({"title": nm, "artist": ar, "hl": hl})
+        if not cands:
+            logger.info(f"[APPLE-LYR] q={q[:40]!r} store={sf} hits=0 lyric_hl=False")
+            continue
+        # کاندیدایی که lyricHighlightsِ خودِ اپل‌موزیک مچ شده ⇒ با اطمینانِ بالا
+        pick = next((c for c in cands if c["hl"]), None)
+        if pick is None:
+            _wv = _fs_want_variant(q)                   # کاربر/بیت خودش live/acoustic/remix خواسته؟
+            pick = next((c for c in cands if _wv or not _fs_title_variant_kind(c["title"])), None) or cands[0]
+        if _song_is_rejected([pick["title"]], [pick["artist"]]):
+            continue
+        logger.info(f"[APPLE-LYR] q={q[:40]!r} store={sf} hits={len(cands)} lyric_hl={bool(pick['hl'])} "
+                    f"picked={pick['artist']} - {pick['title']!r}")
+        return pick["title"], pick["artist"], bool(pick["hl"]), len(cands)
     return None
 
 
 def _song_apple_identify(phrase: str):
-    """اپل‌موزیک: بیت ← «Title» از Artist (اولین نتیجه). None = نتیجه‌ای نبود؛ مسیرهای بعدی ادامه می‌دهند."""
+    """اپل‌موزیک: بیت ← «Title» از Artist. None = نتیجه‌ای نبود؛ مسیرهای بعدی ادامه می‌دهند.
+
+    تأیید بدونِ Genius (که 403 می‌خورد):
+      • اگر خودِ اپل‌موزیک `lyricHighlights` داده و با کلماتِ متمایزِ بیت مچ شده ⇒ اطمینانِ بالا (بدونِ اسکنِ ۲۰ آهنگ).
+      • وگرنه ⇒ کاندیدای برتر سریع با متنِ واقعی (lrclib / سایتِ موزیکِ فارسی) چک می‌شود؛ فقط در صورتِ تطابق پذیرفته می‌شود."""
     if not (_APPLE_LYR_ON and phrase and len(phrase.split()) >= _APPLE_LYR_MIN_WORDS):
         return None
     ck = _song_norm(phrase)
     hit = _APPLE_LYR_CACHE.get(ck)
     if hit and _song_is_rejected([hit[0]], [hit[1]]):
         hit = None
+    hl_ok = False
     if not hit:
-        hit = _apple_lyric_search(phrase)
-        if hit and not getattr(_SONG_TL, "rejected", None):
-            _APPLE_LYR_CACHE[ck] = hit
+        _r = _apple_lyric_search(phrase)
+        if _r:
+            hit = (_r[0], _r[1])
+            hl_ok = bool(_r[2])
+            if not getattr(_SONG_TL, "rejected", None):
+                _APPLE_LYR_CACHE[ck] = hit
     if not hit:
         logger.info(f"[APPLE-LYR] نتیجه‌ای نبود ← {phrase[:40]!r}")
         return None
     logger.info(f"[APPLE-LYR] نتیجهٔ اول: {hit[1]} - {hit[0]} ← {phrase[:40]!r}")
     # اپل اسم‌ها را لاتین می‌دهد؛ اگر بیت فارسی بوده، نسخهٔ فارسیِ اسم/خواننده هم کنارش می‌ماند (اجباری به لاتین نمی‌شود)
     fa = bool(_SONG_FA_RE.search(phrase or ""))
-    sure = _song_apple_verified(hit[0], hit[1], phrase) if fa else True
+    if hl_ok:
+        sure = True                                     # lyricHighlightsِ خودِ اپل‌موزیک مچ شد ⇒ نیازی به اسکنِ Genius نیست
+        logger.info(f"[APPLE-LYR] lyricHighlights مچ شد ⇒ اطمینانِ بالا (بدونِ اسکنِ Genius): {hit[1]} - {hit[0]}")
+    else:
+        # تأییدِ سریع با متنِ واقعی (lrclib یا سایتِ موزیکِ فارسی) — بدونِ اسکنِ ۲۰ آهنگِ Genius
+        try:
+            _txt = _song_candidate_text(hit[1], hit[0], 3.0, phrase)
+        except Exception:
+            _txt = ""
+        sure = bool(_txt and _song_colloq_match(phrase, _txt))
+        if not sure and _song_title_in_phrase(hit[0], phrase):
+            sure = True                 # نامِ آهنگ خودش داخلِ مصرع است ⇒ نامِ درست است
+        if not sure:
+            logger.info(f"[APPLE-LYR] رد شد (متنِ واقعی مچ نشد): {hit[0]!r} / {hit[1]!r}")
+            return None
+        logger.info(f"[APPLE-LYR] با متنِ واقعی تأیید شد: {hit[1]} - {hit[0]}")
     if not sure and not _song_title_in_phrase(hit[0], phrase):
-        # «دوستت دارم خدا» برای «دوستت دارم ... عشق منی»: فقط شروعِ اسم شبیه است ⇒ حدس هم حساب نمی‌شود
         logger.info(f"[APPLE-LYR] رد شد (متن تأیید نشد و اسم آهنگ در مصرع نیست): {hit[0]!r}")
         return None
     return _song_head(hit[0], hit[1], sure=sure, fa_hint=fa)
@@ -35522,10 +35587,7 @@ _SONG_FA_REST_TIMEOUT = 2.0   # REST کند ⇒ سریع به /?s= می‌افت
 _SONG_FAST_BUDGET = 4.0
 _SONG_TITLE_BUDGET = 3.5
 _SONG_FAST_POOL = ThreadPoolExecutor(max_workers=12, thread_name_prefix="song-fast")
-_SONG_FA_POOL = ThreadPoolExecutor(max_workers=27, thread_name_prefix="song-fa")     # جدا، تا deadlock نشود
-_SONG_PAGE_POOL = ThreadPoolExecutor(max_workers=12, thread_name_prefix="song-page")
-_SONG_BK_POOL = ThreadPoolExecutor(max_workers=4, thread_name_prefix="song-bk")
-_SONG_BK_WAIT = 10.0       # بعد از «پیدا نشد»ِ گروک، حداکثر این‌قدر برای موتورِ دوم صبر می‌شود
+_SONG_FA_POOL = ThreadPoolExecutor(max_workers=14, thread_name_prefix="song-fa")     # جدا، تا deadlock نشود
 _SONG_COMPILATION_RE = re.compile(r"گلچین|ریمیکس|میکس|فول ?آلبوم|پلی ?لیست")
 
 
@@ -35753,8 +35815,6 @@ def _song_hypothesize(phrase: str, max_c: int = 5) -> list:
                                       (4, 6), think=("low" if provider == "gemini" else "minimal"))
                 except Exception as e:
                     logger.info(f"[SONG-HYP] {provider}/{model} خطا :: {_err_cause(e)}")
-                    if isinstance(e, requests.exceptions.Timeout):
-                        break                     # مستقیم سراغِ سرویسِ بعدی
                     continue
                 if getattr(r, "status_code", 0) != 200:
                     continue
@@ -35895,10 +35955,6 @@ def _song_fa_queries(line: str) -> list:
 
     if cand:
         _add(" ".join(cand[:3]))                       # دور ۱
-        if len(joined) >= 5:                           # دنبالهٔ پیوستهٔ بیت + املای محاوره‌ایِ آن
-            _tail = " ".join(joined[-3:])
-            _add(_tail)
-            _add(re.sub(r"(\S{2,}?)\u200c?های(?=\s|$)", r"\1ای", _tail))
         if len(cand) >= 2:
             _add(" ".join(cand[:2]))
     for i, w in enumerate(joined):                    # دور ۲: کلمهٔ نادر + همسایه‌اش
@@ -35912,9 +35968,6 @@ def _song_fa_queries(line: str) -> list:
         _add(" ".join(joined[-3:]))
         _add(" ".join(joined[-2:]))
     return out
-
-
-_SONG_FA_JUNK_RE = re.compile(r"تبلیغ|تماس با|درباره ما|صفحه (?:اصلی|نخست)|قوانین|حریم خصوصی|ادامه مطلب")
 
 
 def _song_fa_html_posts(dom: str, query: str, deadline: float = 0.0) -> list:
@@ -35938,9 +35991,7 @@ def _song_fa_html_posts(dom: str, query: str, deadline: float = 0.0) -> list:
         if not pth or _FS_DIRECT_SKIP_RE.search(u):
             continue
         title = re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", m.group(2)))).strip()
-        if len(title.split()) < 3 or _SONG_FA_JUNK_RE.search(title):
-            continue
-        if any(x["link"] == u for x in out):
+        if not title:
             continue
         out.append({"link": u, "title": title, "content": ""})
         if len(out) >= 5:
@@ -35978,8 +36029,7 @@ def _identify_via_fa_sites(phrase: str, singer_hint: str = "", matched: str = ""
     from concurrent.futures import wait as _fwait, FIRST_COMPLETED as _FIRST
     t_end = time.time() + budget
     # دور ۱ = ۲ تا ۳ کلمهٔ نادر ؛ دور ۲ = تکِ کلمهٔ نادر (پست‌های بیشتری برمی‌گرداند)
-    _rounds = [_qs[:3]] + ([_qs[3:]] if len(_qs) > 3 else [])
-    pages = {}                                      # future → post (بینِ دو دور حفظ می‌شود)
+    _rounds = [_qs[:2]] + ([_qs[2:]] if len(_qs) > 2 else [])
     for _ri, _round_q in enumerate(_rounds):
         if found or not _round_q:
             break
@@ -35991,43 +36041,34 @@ def _identify_via_fa_sites(phrase: str, singer_hint: str = "", matched: str = ""
         _pp = 5 if _ri == 0 else 8
         jobs = [_SONG_FA_POOL.submit(_song_fa_site_posts, dom, q, _pp, _r_end)
                 for q in dict.fromkeys(_round_q) for dom in _SONG_FA_SITES]
-        pending = set(jobs) | set(pages)
+        pending = set(jobs)
         while pending and time.time() < _r_end:
             done, pending = _fwait(pending, timeout=max(0.05, _r_end - time.time()), return_when=_FIRST)
             for f in done:
-                p = pages.pop(f, None)
                 try:
-                    res = f.result()
+                    posts = f.result() or []
                 except Exception as e:
                     logger.info(f"[SONG-FA] خطا: {type(e).__name__}")
                     continue
-                if p is None:                       # نتیجهٔ جستجو ⇒ متنِ هر پست جداگانه و موازی
-                    for post in res or []:
-                        if post["link"] in seen:
-                            continue
-                        seen.add(post["link"])
-                        pf = _SONG_PAGE_POOL.submit(_song_post_text_full, post["link"], post.get("content") or "")
-                        pages[pf] = post
-                        pending.add(pf)
-                    continue
-                text = res or ""
-                win = _song_post_match(line, text)
-                names = _song_post_names(p["title"], phrase, singer_hint) if win else None
-                if names:
-                    found.append({"title": names[0], "artist": names[1], "matched": win, "url": p["link"]})
-                else:
-                    score = _song_key_score(line, text)[0]
-                    if score > best_miss[0]:
-                        best_miss = (score, _song_post_text(p["title"]).strip(), len(text.split()), bool(win))
+                for p in posts:
+                    if p["link"] in seen:
+                        continue
+                    seen.add(p["link"])
+                    text = _song_post_text_full(p.get("link") or "", p.get("content") or "")
+                    win = _song_post_match(line, text)
+                    names = _song_post_names(p["title"], phrase, singer_hint) if win else None
+                    if not names:
+                        score = _song_key_score(line, text)[0]
+                        if score > best_miss[0]:
+                            best_miss = (score, _song_post_text(p["title"]).strip(), len(text.split()), bool(win))
+                    if names:
+                        found.append({"title": names[0], "artist": names[1], "matched": win, "url": p["link"]})
             if found:
                 _r_end = min(_r_end, time.time() + 0.6)       # کمی صبر برای رأی سایت دوم
         for f in pending:
-            if f not in pages:
-                f.cancel()
+            f.cancel()
         if found:
             break
-    for f in pages:
-        f.cancel()
     if not found:
         logger.info(f"[SONG-FA] مصرع در {len(seen)} پست تأیید نشد q={_qs[0]!r} best={best_miss[1][:60]!r} "
                     f"score={max(best_miss[0], 0):.2f} words={best_miss[2]}"
@@ -36046,8 +36087,10 @@ def _song_fa_identify_answer(phrase: str):
     return _song_head(hit["title"], hit["artist"], sure=True, fa_hint=True)
 
 
-def _song_fast_identify(phrase: str):
-    """سایت‌های فارسی + اپل‌موزیک + lyricsify موازی با سقف ~4s → (جواب قطعی|None, حدس ضعیف, futureها)."""
+def _song_fast_identify(phrase: str, with_apple: bool = True):
+    """سایت‌های فارسی + اپل‌موزیک + lyricsify موازی با سقف ~4s → (جواب قطعی|None, حدس ضعیف, futureها).
+
+    with_apple=False ⇒ اپل‌موزیک جدا (اولویتِ اول) اجرا می‌شود و اینجا تکرار نمی‌شود."""
     rej = getattr(_SONG_TL, "rejected", None)
 
     def _run(fn):
@@ -36061,7 +36104,9 @@ def _song_fast_identify(phrase: str):
         finally:
             _SONG_TL.rejected = prev
 
-    futs = [_SONG_FAST_POOL.submit(_run, fn) for fn in (_song_fa_identify_answer, _song_apple_identify, _lyricsify_identify)]
+    _fns = (_song_fa_identify_answer, _song_apple_identify, _lyricsify_identify) if with_apple \
+        else (_song_fa_identify_answer, _lyricsify_identify)
+    futs = [_SONG_FAST_POOL.submit(_run, fn) for fn in _fns]
     ans, weak = _song_harvest(futs, _SONG_FAST_BUDGET)
     return ans, weak, futs
 
@@ -36104,16 +36149,26 @@ def _song_identify_phrase(user_text: str, phrase: str, from_voice: bool = False)
         hyp_f = _SONG_HYP_POOL.submit(_identify_via_hypothesize_verify, phrase)
     except Exception as e:
         logger.info(f"[SONG-HYP] شروع نشد :: {_err_cause(e)}")
-    ans, weak, fast = _song_fast_identify(phrase)          # مسیرهای سریع موازی (سایت‌های فارسی/اپل/lyricsify)
+    # گامِ اول و اصلی: APPLE-LYR (هم‌زمان شروع می‌شود ولی اولویتِ تصمیم دارد ⇒ مسیرهای کند اجرا نشوند)
+    apple_f = None
+    try:
+        apple_f = _SONG_FAST_POOL.submit(_song_apple_identify, phrase)
+    except Exception as e:
+        logger.info(f"[APPLE-LYR] شروع نشد :: {_err_cause(e)}")
+    ans, weak, fast = _song_fast_identify(phrase, with_apple=False)   # سایت‌های فارسی/lyricsify موازی
     if ans:
         _keep(ans)
         return ans
+    try:
+        if apple_f is not None:
+            apple = apple_f.result(timeout=max(0.5, _APPLE_LYR_STEP_SEC))
+            if apple:
+                logger.info(f"[APPLE-LYR] نتیجهٔ اپل‌موزیک ⇒ مستقیم به FULLSONG: {apple[:90]!r}")
+                _keep(apple)
+                return apple
+    except Exception:
+        pass
     partial = None
-    bk_f = None
-    try:      # گوگل/بینگ + تأییدِ بیت داخلِ خودِ صفحه؛ «پیدا نشد»ِ گروک دیگر حرفِ آخر نیست
-        bk_f = _SONG_BK_POOL.submit(_song_backup_identify, phrase)
-    except Exception as e:
-        logger.info(f"[SONG-BACKUP] شروع نشد :: {_err_cause(e)}")
     g = _song_groq_search(user_text, phrase, from_voice)    # بلافاصله جستجوی وب گروک
     if g and _song_ans_rejected(g):
         logger.info("[SONG-GROQ] found=true -> not-found reason=user_rejected")
@@ -36136,15 +36191,6 @@ def _song_identify_phrase(user_text: str, phrase: str, from_voice: bool = False)
                 logger.info(f"[SONG-HYP] جوابِ تأییدشده: {_ans2[:80]!r}")
                 _keep(_ans2)
                 return _ans2
-        if bk_f is not None:
-            try:
-                _bk = _song_drop_rejected(bk_f.result(timeout=_SONG_BK_WAIT), "backup")
-            except Exception as e:
-                logger.info(f"[SONG-BACKUP] نتیجه نرسید :: {type(e).__name__}")
-                _bk = None
-            if _bk:
-                _keep(_bk)
-                return _bk
     if g is None or g == _SONG_NOT_FOUND:                   # گروک جواب نداد ← مسیرهای کندتر به‌عنوان آخرین فرصت
         # اگر گروک واقعاً با ابزارِ جستجو اجرا شد، یا گروک تایم‌اوت خورد، یا موتورهای رایگان مرده‌اند
         # ⇒ آبشارِ کُندِ lyrics-web + song-multi + r.jina.ai (۹ ثانیه) اجرا نشود.
@@ -36170,8 +36216,7 @@ def _song_identify_phrase(user_text: str, phrase: str, from_voice: bool = False)
             if not ans:
                 ans, partial = _song_ddg_gemini(phrase)
                 ans = _song_drop_rejected(ans, "web") or _song_drop_rejected(_song_gemini_search(phrase), "gemini")
-                if bk_f is None:
-                    ans = ans or _song_drop_rejected(_song_backup_identify(phrase), "backup")
+                ans = ans or _song_drop_rejected(_song_backup_identify(phrase), "backup")
             if ans:
                 _keep(ans)
                 return ans
