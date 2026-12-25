@@ -29247,8 +29247,15 @@ SPELLING: the Persian line may contain a small typing error (e.g. «بازاچه
 plural suffix («در های» = «درهای» = «درای»). So besides the exact line, also search shorter fragments, the natural
 spelling of the doubtful word, and the second half of the line.
 
-SPEED: run at most 2 or 3 quick searches, then write the answer lines immediately. Do not explore more pages,
-do not search more than 3 variants, and do not keep verifying — a fast, well-sourced answer is better than a slow one.
+SPEED: run at most 3 or 4 quick searches, then write the answer lines immediately. Do not explore more pages
+and do not keep verifying — a fast, well-sourced answer is better than a slow one.
+
+WHERE TO LOOK (this is where Persian lyrics live): the Iranian music sites publish the FULL lyric text inside the
+page (بخش «متن آهنگ»): musicdel.ir, upmusics.com, sevilmusics.com, rozmusic.com, musicset.ir,
+mokhtalefmusic.com, musics-fa.com, shabamusic.com, chamedon.com, 4abamusic.com, navahang.ir, musighi.ir,
+razmusic.ir, mokhtalefmusic.com, golsarmusic.ir, music-fa.com.
+Search a DISTINCTIVE FRAGMENT of the line (3 to 5 words, WITHOUT quotes) with "متن آهنگ" or the singer's name,
+and also the fragment alone — the exact full line is often NOT indexed, but the lyric page usually is.
 
 Procedure:
 1. Search the exact line in quotes. If nothing relevant, search variants one by one: Arabic letters ي/ك instead of ی/ک;
@@ -29259,7 +29266,9 @@ Procedure:
    line finds nothing, search shorter fragments without quotes: 3 to 5 distinctive words from the MIDDLE of the line, also with similar-sounding spellings of a doubtful word. Fragments are only for finding
    pages: FOUND: yes still requires a retrieved page with the song's real lyrics clearly matching most of the WHOLE line.
 2. A candidate is valid ONLY if a page you retrieved actually contains the line (at most 2 words different).
-   Copy that page's wording EXACTLY into MATCHED (max 14 words). No page contains it → FOUND: no.
+   Copy that page's wording EXACTLY into MATCHED (max 14 words). If the page's lyric contains MOST of the line
+   (a word or two missing or slightly different) answer FOUND: yes anyway but CONF: low — the page will be
+   re-checked word by word. No page contains it → FOUND: no.
 3. A line can be a poem (poet) AND a song (singer) at the same time: report both. Distinguish poet/lyricist from singer.
 4. NEVER invent singer, lyricist, composer, album or year. If sources do not say it, leave that line empty.
 5. Other singers who performed/covered the same lyrics are not reported here; the ORIGINAL famous version is what you
@@ -29288,24 +29297,33 @@ SINGER: the original singer's name (not a cover artist; empty if unknown)
 MATCHED: the exact wording you saw in the retrieved page (max 14 words; empty when not found)
 CONF: high or low
 IS_COVER: yes or no
-URL: the exact URL of the retrieved page that contains the line
+URL: the exact URL of the retrieved page that contains the line — ALWAYS fill this in with the most promising
+page you saw, even when FOUND is no (that page will be checked again word by word)
 POEM: the poem's name if this line comes from a published poem (empty otherwise)
 LYRICIST: the poet or lyricist if the sources say it (empty otherwise)
 COMPOSER: the composer if the sources say it (empty otherwise)
 Write names and titles in Persian script when the source does."""
 
 
-_GROQ_KV_RE = re.compile(r"^\s*([A-Z][A-Z_ ]{1,26})\s*:\s*(.*)$", re.M)
+# کلید و مقدار باید در یک خط باشند: «\s*» می‌توانست خطِ بعد را بخورد و «SONG:» را با «SINGER:» یکی کند
+# (همان باگی که پاسخِ مدل را خراب می‌کرد: song_title='SINGER:' و matched='CONF: low').
+_GROQ_KV_RE = re.compile(r"^[ \t]*([A-Z][A-Z_]{0,24})[ \t]*:[ \t]*(.*)$", re.M)
+_GROQ_KV_PLACEHOLDER = ("yes or no", "high or low", "high|medium|low", "n/a", "-", "empty")
 
 
 def _groq_kv_parse(content: str) -> dict:
-    """متنِ «KEY: VALUE» مدل → دیکشنری (آخرین مقدارِ هر کلید)."""
+    """متنِ «KEY: VALUE» مدل → دیکشنری (آخرین مقدارِ معتبرِ هر کلید)."""
     out = {}
     for m in _GROQ_KV_RE.finditer(str(content or "")):
         k = m.group(1).strip().upper().replace(" ", "_")
         v = str(m.group(2) or "").strip()
-        if k and v:
-            out[k] = v
+        if not k or not v:
+            continue
+        if re.fullmatch(r"[A-Z][A-Z_]{0,24}:?", v):      # مقدارش عملاً کلیدِ دیگری است ⇒ نادیده
+            continue
+        if v.lower() in _GROQ_KV_PLACEHOLDER:            # پژوگِ قالب («yes or no») ⇒ نادیده
+            continue
+        out[k] = v
     return out
 
 
@@ -32741,6 +32759,72 @@ def _song_groq_check_original(d: dict, phrase: str, was_lyric: bool, model: str)
     return d
 
 
+def _song_names_from_page_title(ptitle: str, phrase: str = "", singer_hint: str = ""):
+    """عنوانِ صفحهٔ موزیک ⇒ (نامِ آهنگ, نامِ خواننده) یا None.
+
+    الگوهای رایجِ سایت‌های فارسی: «دانلود آهنگ X | Y» · «دانلود آهنگ X - Y» · «X به نام Y»."""
+    t = re.sub(r"\s+", " ", _song_post_text(ptitle or "")).strip()
+    if not t:
+        return None
+    t = re.split(r"\s*[|•·]\s*", t)[0].strip()
+    t = _SONG_TITLE_PREFIX_RE.sub("", t).strip(" -–—:")
+    if not t:
+        return None
+    named = re.match(r"^(.+?)\s+(?:به\s*نام|بنام)\s+(.+)$", t)
+    if named:
+        return named.group(2).strip(" -–—:"), named.group(1).strip(" -–—:")
+    by = re.match(r"^(.+)\s+(?:از|با\s*صدای)\s+(.+)$", t)
+    if by:
+        return by.group(2).strip(" -–—:"), by.group(1).strip(" -–—:")
+    parts = [p.strip(" -–—:") for p in re.split(r"\s+[-–—]\s+", t) if p.strip(" -–—:")]
+    if len(parts) == 2:
+        a, b = parts
+        if not (1 <= len(a.split()) <= 7 and 1 <= len(b.split()) <= 6):
+            return None
+        sg = _song_norm(singer_hint or "")
+        if sg and _song_norm(b) and sg in _song_norm(b):
+            return a, b
+        if sg and _song_norm(a) and sg in _song_norm(a):
+            return b, a
+        return a, b                # «آهنگ - خواننده» (قالبِ رایجِ سایت‌های موزیک)
+    return None
+
+
+def _song_line_in_page(url: str, phrase: str):
+    """صفحهٔ لینکِ مدل را می‌خوانیم و بیت را **خودمان** چک می‌کنیم ⇒ (عنوانِ صفحه, پنجرهٔ متن) یا ("", "").
+
+    این مسیر «صادقانه» است: مدل فقط صفحه را پیدا می‌کند، تأییدِ بیت با خودِ متنِ صفحه انجام می‌شود."""
+    if not url:
+        return "", ""
+    page = ""
+    _direct_ok = False
+    try:
+        st, page = _fam_get(url, timeout=5, referer="", deadline=time.monotonic() + 6, tls=True)
+        if st == 200 and page:
+            _direct_ok = True
+        else:
+            page = ""
+    except Exception:
+        page = ""
+    if not _direct_ok:
+        try:
+            page = _fam_reader_get(url, timeout=8) or ""
+        except Exception:
+            page = ""
+    if not page:
+        return "", ""
+    try:
+        text = _song_post_text(page)
+    except Exception:
+        return "", ""
+    win = _song_post_match(phrase, text) or ""
+    if not win:
+        return "", ""
+    m = re.search(r"(?is)<title[^>]*>(.*?)</title>", page)
+    ptitle = re.sub(r"\s+", " ", _song_post_text(m.group(1) if m else "")).strip()[:160]
+    return ptitle, win
+
+
 def _song_groq_finalize(d: dict, phrase: str, tools_used: int, model: str) -> str:
     """JSON مدلِ وب‌گردِ گروک → متن نهایی؛ علتِ هر رد شدنِ found=true در لاگ نوشته می‌شود."""
     raw = {k: d.get(k) for k in _SONG_TITLE_KEYS if d.get(k)}
@@ -32766,6 +32850,25 @@ def _song_groq_finalize(d: dict, phrase: str, tools_used: int, model: str) -> st
     if found and tools_used >= 1:
         d = _song_groq_check_original(d, phrase, was_lyric, model)
         singer, matched = _song_s(d.get("singer")), _song_s(d.get("matched_text"))
+    if not found and url and tools_used >= 1:
+        # مدل گفت «پیدا نشد» ولی یک صفحه داد ⇒ خودمان متنِ همان صفحه را می‌خوانیم و بیت را چک می‌کنیم
+        # (تأییدِ مستقل از مدل ⇒ دقیق‌ترین حالت)
+        try:
+            _ptitle, _win = _song_line_in_page(url, phrase)
+        except Exception:
+            _ptitle, _win = "", ""
+        if _win:
+            logger.info(f"[SONG-GROQ] بیت در صفحهٔ مدل تأیید شد (خودمان چک کردیم): {url[:90]}")
+            d["found"] = True
+            d["matched_text"] = _win
+            if not _song_s(d.get("song_title")) and _ptitle:
+                _names = _song_names_from_page_title(_ptitle, phrase, _song_s(d.get("singer")))
+                if _names:
+                    d["song_title"], d["singer"] = _names[0], (_song_s(d.get("singer")) or _names[1])
+            if d.get("confidence") not in ("high", "medium"):
+                d["confidence"] = "medium"
+            found = True
+            singer, matched = _song_s(d.get("singer")), _song_s(d.get("matched_text"))
     d = _song_loose_accept(d, phrase, searched=tools_used >= 1)
     ans, partial = _song_format(d, phrase), False
     reason = ""
@@ -35396,7 +35499,15 @@ def _song_post_text(content: str) -> str:
 
 def _song_match_tokens(text: str) -> list:
     t = re.sub(r"(?<!\S)(ن?می) (?=\S)", r"\1", _song_norm(text))          # «می‌خونه» ≡ «میخونه»
-    return ["یه" if w == "یک" else w for w in t.split()]
+    toks = ["یه" if w == "یک" else w for w in t.split()]
+    # «در های» ⇒ «درهای» (پسوندِ جمعِ جداافتاده) تا بیتِ کاربر و متنِ سایت به هم بخورند
+    out = []
+    for w in toks:
+        if out and w in _SONG_PLURAL_SUFFIX:
+            out[-1] = out[-1] + w
+        else:
+            out.append(w)
+    return out
 
 
 def _song_key_score(phrase: str, text: str):
@@ -35512,14 +35623,33 @@ def _song_post_text_full(link: str, content: str) -> str:
     return t
 
 
+def _song_fa_queries(line: str) -> list:
+    """کوئری‌های SONG-FA: کلِ بیت (با املای طبیعی و با پسوندِ جمعِ چسبیده) و بعد زیربخش‌ها.
+
+    «بازارچه پشت در های بسته» باید با هر دو شکل جست‌وجو شود: متنِ سایت ممکن است «در های» (با فاصله) یا
+    «درهای» (چسبیده) داشته باشد و جست‌وجوی یکی، پست را پیدا نمی‌کند."""
+    base = _song_clean_query_phrase(line)
+    ws = base.split()
+    out = []
+    for q in (base,                                  # املای طبیعیِ بیت (همان که کاربر نوشته)
+              " ".join(_song_join_plurals(ws)),       # با پسوندِ جمعِ چسبیده
+              " ".join(ws[-4:]),                      # دنبالهٔ ۴ کلمه‌ای
+              " ".join(ws[-3:]),                      # دنبالهٔ ۳ کلمه‌ای (نیمهٔ دومِ بیت)
+              " ".join(ws[-5:-2]) if len(ws) >= 5 else ""):
+        q = re.sub(r"\s+", " ", str(q or "")).strip()
+        if q and q not in out:
+            out.append(q)
+    return out
+
+
 def _identify_via_fa_sites(phrase: str, singer_hint: str = "", matched: str = "", budget: float = _SONG_FA_BUDGET):
     """۳ کلمهٔ متمایز بیت در WP REST سایت‌ها (موازی) → {title, artist, matched, url} فقط اگر مصرع در متن همان پست باشد.
 
-    دو دور: ① کوئریِ اصلی (دنبالهٔ بیت) ② اگر تأیید نشد ⇒ کوئریِ نیمهٔ دیگرِ بیت (تا غلطِ تایپیِ نیمهٔ اول کل را صفر نکند)."""
+    دو دور: ① کلِ بیت (دو املا) ② اگر تأیید نشد ⇒ زیربخش‌ها/نیمهٔ دیگرِ بیت (تا غلطِ تایپیِ نیمهٔ اول کل را صفر نکند)."""
     if not (_SONG_FA_IDENT_ON and _FS_WP_REST_ON and re.search(r"[\u0600-\u06FF]", phrase or "")):
         return None
     line = matched or phrase
-    _qs = _song_short_queries(line)
+    _qs = _song_fa_queries(line)
     if singer_hint:
         _kw = _song_keywords(line)
         _qs = [f"{singer_hint} {' '.join(_kw[:2])}", f"{singer_hint} {' '.join(_kw[-2:])}"] + _qs
@@ -35530,15 +35660,16 @@ def _identify_via_fa_sites(phrase: str, singer_hint: str = "", matched: str = ""
     best_miss = (-1.0, "", 0, False)                # (امتیاز, عنوان, کلمه‌های متن, مصرع جور شد) برای لاگ
     from concurrent.futures import wait as _fwait, FIRST_COMPLETED as _FIRST
     t_end = time.time() + budget
-    _rounds = [[_qs[0]]] + ([[q for q in _qs[1:]]] if len(_qs) > 1 else [])
+    # دور ۱ = دو املایِ کلِ بیت ؛ دور ۲ = زیربخش‌ها
+    _rounds = [_qs[:2]] + ([_qs[2:]] if len(_qs) > 2 else [])
     for _ri, _round_q in enumerate(_rounds):
         if found or not _round_q:
             break
         _r_end = min(t_end, time.time() + (budget * 0.62 if _ri == 0 else budget))
         if _ri > 0:
-            logger.info(f"[SONG-FA] دور ۲ (نیمهٔ دیگرِ بیت): q={_round_q[0]!r} ⇒ ادامه")
+            logger.info(f"[SONG-FA] دور ۲ (زیربخش/نیمهٔ دیگرِ بیت): q={_round_q[0]!r} ⇒ ادامه")
         else:
-            logger.info(f"[SONG-FA] دور ۱: q={_round_q[0]!r}")
+            logger.info(f"[SONG-FA] دور ۱ (کلِ بیت): q={_round_q[0]!r}")
         jobs = [_SONG_FA_POOL.submit(_fs_wp_rest_posts, dom, q, 0.0, 3)
                 for q in dict.fromkeys(_round_q) for dom in _SONG_FA_SITES]
         pending = set(jobs)
