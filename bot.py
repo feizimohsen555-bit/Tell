@@ -31134,6 +31134,293 @@ def _web_enrich(query: str, res: list, list_mode: bool = False) -> list:
     return out
 
 
+# دامنه‌های ضداِسکرپ/کپچادار: در حالتِ لیستی برای fetchِ مستقیم بی‌فایده‌اند (IMDb/RT اسکرپ را بلاک می‌کنند)
+_WEB_LIST_BLOCK_HOSTS = ("imdb.com", "rottentomatoes.com", "metacritic.com", "letterboxd.com",
+                          "themoviedb.org", "tvtime.com", "rateyourmusic.com", "mydramalist.com",
+                          "mydramacampus.id", "douban.com", "goodreads.com")
+
+
+def _web_list_blocked_host(url: str) -> bool:
+    """این دامنه برای fetchِ مستقیمِ لیست مناسب نیست (بلاک/کپچا/فقط صفحهٔ آیتم)."""
+    h = _web_dom(url)
+    if not h:
+        return False
+    return any(h == d or h.endswith("." + d) for d in _WEB_LIST_BLOCK_HOSTS)
+
+
+def _web_list_is_poor(res: list) -> bool:
+    """فهرستِ استخراج‌شده فقیر است؟ (کمتر از ۴ آیتم یا متنِ کوتاه‌تر از ~۱۲۰۰ کاراکتر)"""
+    _items = []
+    for r in (res or []):
+        _items.extend(r.get("list_items") or [])
+    if len(_items) < 4:
+        return True
+    _txt = sum(len(r.get("body") or "") for r in (res or []) if r.get("list_items"))
+    return _txt < 1200
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# استخراجِ تخصصیِ آیتم‌های لیست با Groq (browser_search) — وقتی WEB-ENRICH فقیر بود
+# ──────────────────────────────────────────────────────────────────────────────
+_WEB_GROQ_LIST_MODEL = (os.environ.get("WEB_GROQ_LIST_MODEL", "") or "openai/gpt-oss-120b").strip()
+_WEB_GROQ_LIST_BUDGET = _env_float("WEB_GROQ_LIST_BUDGET_SEC", 15.0)
+_WEB_GROQ_LIST_EXTRACT_PROMPT = """You MUST use the web search tool and extract REAL, SPECIFIC items that match EVERY condition of the user.
+
+USER REQUEST (verbatim): {query}
+Today is {today}.
+
+Give me up to {n} DISTINCT real items (movies, series, books, games, cafes, songs, apps, podcasts …) that satisfy ALL
+the conditions of the user request. Read the request carefully: if the user asked for e.g. horror movies that are NEW and
+HIGH-RATED, then only include recent horror movies whose REAL rating is actually high — never an item with a low score.
+
+How to work:
+- Use the web search tool. Search for roundup/list articles ("best <topic> <year>", "top <n> <topic>", "<topic> of <year>"),
+  OPEN them and read the actual item names inside the article.
+- Do NOT return link/listing pages as items (IMDb, Rotten Tomatoes, Metacritic, Letterboxd pages are NOT items — read the
+  roundup articles instead, and use them only to confirm a name, a year or a score).
+- Only report items you actually saw named in a page. NEVER invent a name, a year, a score or a reason.
+- SCORE = the real rating shown by the source (IMDb / Rotten Tomatoes / Metacritic). If no source shows a score, leave SCORE
+  empty — NEVER make a number up, and never show a low score for something the user called "high-rated".
+- WHY = one or two short concrete lines (max 25 words) about why this item matches the request (genre, freshness, rating,
+  why it is worth it). No spoilers, no marketing fluff.
+
+Output ONLY plain text blocks (one per item, nothing else, no braces, no code block):
+--- ITEM
+NAME: <exact name, with the release year if the source shows it>
+SCORE: <real rating as shown, or empty>
+WHY: <one or two short lines>
+URL: <the page URL where you saw this item>
+If you found nothing usable, answer exactly: NOTHING USABLE"""
+
+
+def _web_groq_list_extract_rows(content: str) -> list:
+    """متنِ مدل ← آیتم‌های لیست (بلوک‌های «--- ITEM» با NAME/SCORE/WHY/URL): [{title, year, score, note, url}]."""
+    txt = _ai_strip_think(str(content or ""))
+    out = []
+    for blk in re.split(r"-{2,}\s*ITEM", txt)[1:]:
+        def _g(k):
+            m = re.search(r"^" + k + r"\s*:\s*(.+)$", blk, re.M | re.I)
+            return m.group(1).strip() if m else ""
+        _name = _g("NAME")
+        if not _name:
+            continue
+        _score = _g("SCORE")[:40]
+        _why = _g("WHY")[:400]
+        _url = _g("URL")[:300]
+        _year = ""
+        _ym = re.search(r"\((?:19|20)\d{2}\)", _name)
+        if _ym:
+            _year = _ym.group(0)[1:-1]
+            _name = (_name[:_ym.start()] + _name[_ym.end():]).strip(" -–—")
+        out.append({"title": _name[:160], "year": _year, "score": _score, "note": _why, "url": _url})
+    return out
+
+
+def _web_groq_list_extract(query: str, n: int = 7, timeout: float = 0.0) -> list:
+    """استخراجِ تخصصیِ آیتم‌های لیست با Groq (browser_search) ⇒ [{title, year, score, note, url}].
+
+    وقتی WEB-ENRICH فقیر بود (IMDb و…) این تماس، خودش مقاله‌های رتبه‌بندی را می‌خواند و ۶ تا ۸ موردِ واقعی
+    و مطابقِ همهٔ شرط‌های کاربر برمی‌گرداند (شرطِ ضدتوهم: بدونِ executed_tools ⇒ هیچ نتیجه‌ای پذیرفته نمی‌شود)."""
+    if not _WEB_GROQ_ON:
+        return []
+    q = re.sub(r"\s+", " ", str(query or "")).strip()
+    if len(q) < 3 or not _ai_keys_of("groq"):
+        return []
+    t0 = time.time()
+    _n = max(3, min(int(n or 7), 12))
+    _rt = float(timeout or _WEB_GROQ_LIST_BUDGET or 15.0)
+    prompt = _WEB_GROQ_LIST_EXTRACT_PROMPT.format(query=q[:300], n=_n, today=time.strftime("%Y-%m-%d", time.localtime()))
+    _models = [m for m in dict.fromkeys([_WEB_GROQ_LIST_MODEL, "openai/gpt-oss-120b", "openai/gpt-oss-20b"]) if m]
+    for model in _models:
+        slot = _next_ai_slot("groq")
+        if not slot:
+            break
+        _, key = slot
+        try:
+            r = _ai_http_post("groq", key, model, [{"role": "user", "content": prompt}], 1600, 0.1,
+                              (6, _rt), vision=False, search_web=True, cap=_rt)
+        except BaseException as e:
+            logger.info(f"[WEB-LIST-GROQ] {model} خطا :: {_err_cause(e)}")
+            continue
+        if getattr(r, "status_code", 0) != 200:
+            logger.info(f"[WEB-LIST-GROQ] {model} HTTP {getattr(r, 'status_code', 0)}")
+            continue
+        try:
+            msg = ((r.json() or {}).get("choices") or [{}])[0].get("message") or {}
+        except Exception:
+            msg = {}
+        content = _ai_strip_think(str(msg.get("content") or ""))
+        if not len(msg.get("executed_tools") or []):
+            logger.info(f"[WEB-LIST-GROQ] {model}: ابزارِ جستجو اجرا نشد ⇒ نتیجه‌ای پذیرفته نشد")
+            return []
+        rows = _web_groq_list_extract_rows(content)[:_n]
+        logger.info(f"[WEB-LIST-GROQ] items={len(rows)} took={time.time() - t0:.1f}s model={model}")
+        if rows:
+            return rows
+    logger.info(f"[WEB-LIST-GROQ] آیتمی برنگشت ({time.time() - t0:.1f}s)")
+    return []
+
+
+# ============================================================
+# حالتِ لیستی: خاموش‌کردنِ قوانینِ متعارضِ پرامپت + قراردادِ قاطع در انتهای پیامِ user
+# (Llama 3.3 70B قوانینِ انتهای پیامِ user را ۱۰۰٪ رعایت می‌کند؛ قوانینِ پرامپتِ سیستم را نه)
+# ============================================================
+_LIST_CONFLICT_FIXES = (
+    (re.compile(r"حداکثر\s*2\s*تا\s*3\s*جمله\s*(?:و\s*(?:فقط\s*)?یک\s*ایده(?:\s*در\s*هر\s*جواب)?)?"),
+     "در این پیامِ فهرست، تعداد آیتم‌ها از قراردادِ فهرستِ پایین می‌آید"),
+    (re.compile(r"جواب‌?ها?\s*کوتاه\s*و\s*انسانی،?\s*نه\s*رسمی\s*و\s*نه\s*قالبی"), "جواب دقیقاً طبقِ قراردادِ فهرستِ پایین"),
+    (re.compile(r"جواب\s*کوتاه\s*و\s*انسانی"), "جواب طبقِ قراردادِ فهرستِ پایین"),
+    (re.compile(r"جواب\s*کوتاه\s*و\s*مفید\s*باشد\s*\(حداکثر\s*100\s*کلمه[^)]*\)"), ""),
+    (re.compile(r"حداکثر\s*100\s*کلمه"), ""),
+    (re.compile(r"جمله‌ها\s*کوتاه\s*و\s*ساده\s*و\s*فقط\s*همون\s*چیزی\s*که\s*پرسیده،?\s*بدون\s*مقدمه\s*و\s*جمع‌بندی"),
+     "برای این پیامِ فهرست، هر آیتم را کامل بنویس (بدون مقدمه و جمع‌بندی)"),
+    (re.compile(r"خبری\s*و\s*گزارشی\s*و\s*مقاله‌ای\s*ننویس"), ""),
+    (re.compile(r"بدون\s*ستاره،?\s*هشتگ،?\s*بولت،?\s*جدول\s*و\s*بک‌تیک"), "طبقِ قراردادِ فهرستِ پایین (فهرستِ شماره‌دار مجاز است)"),
+    (re.compile(r"بدون\s*ستاره،?\s*هشتگ،?\s*بولت\s*و\s*جدول"), "طبقِ قراردادِ فهرستِ پایین (فهرستِ شماره‌دار مجاز است)"),
+    (re.compile(r"خودمونی\s*و\s*کوتاه\s*و\s*محادوره‌ای"), "خودمونی و محاوره‌ای"),
+)
+
+
+def _list_strip_conflicts(system: str) -> str:
+    """قواعدِ پرامپت که با «حالتِ لیستی» تعارض دارند خاموش می‌شوند (پاراگرافی/کوتاه/بدونِ بولت/کارتِ خبری)."""
+    out = str(system or "")
+    for rx, rep in _LIST_CONFLICT_FIXES:
+        out = rx.sub(rep, out)
+    out = re.sub(r"[ \t]{2,}", " ", out)
+    out = re.sub(r"\n{3,}", "\n\n", out)
+    return out + ("\n\n⛔ در این پیام قراردادِ قالبِ فهرست (پایین) بر هر قاعدهٔ دیگرِ این پرامپت مقدم است.")
+
+
+_LIST_USER_CONTRACT = """
+⛔ قراردادِ قالبِ خروجی (فقط برای همین پیام — بر همهٔ قوانینِ دیگر مقدم است):
+• اول یک تیترِ کوتاه بنویس: <b>عنوان</b>
+• بعد آیتم‌ها را شماره‌دار بنویس: 1️⃣ 2️⃣ 3️⃣ 4️⃣ 5️⃣ 6️⃣ — هر آیتم در یک بلوکِ جدا، با یک خطِ خالی بین آیتم‌ها. هرگز همه را در یک پاراگراف نچسبان.
+• قالبِ هر آیتم: 1️⃣ <b>نامِ دقیق (سال)</b> — امتیازِ واقعی — و ۱ تا ۲ خط توضیحِ ملموس.
+• اگر کاربر شرطی گذاشته (مثل «نمره بالا» یا «جدید»)، مواردِ ضعیف (نمرهٔ زیرِ ~۶.۵ یا قدیمی) را نیاور.
+• تعداد: {n} آیتمِ واقعی (اگر کاربر عدد نداده: ۵ تا ۷ آیتم).
+• ممنوعِ مطلق: کاربر را به سایتِ دیگری حواله نده («به IMDb / Rotten Tomatoes / گوگل سر بزن» مطلقاً ممنوع) و هیچ مقدمهٔ کلیشه‌ای ننویس.
+"""
+
+
+def _list_user_contract(n: int = 0) -> str:
+    """قراردادِ قالبِ فهرست برای انتهای پیامِ user."""
+    try:
+        _t = int(n or 0)
+    except Exception:
+        _t = 0
+    return _LIST_USER_CONTRACT.replace("{n}", (str(_t) if 2 <= _t <= 30 else "۵ تا ۷"))
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# [RICH] در حالتِ لیستی: کارتِ خبریِ 📰 اعمال نمی‌شود (فهرست باید با \n\n و بولدِ نام برود)
+# ──────────────────────────────────────────────────────────────────────────────
+def _rich_drop_title_dup(body: list, title: str) -> list:
+    """اگر اولین پاراگرافِ بدنه با همان عنوانِ هدر تکرار شده بود ⇒ آن تکرار حذف شود (باگِ «📰 X X …»)."""
+    if not body or not title:
+        return body
+    t = re.sub(r"\s+", " ", html.unescape(str(title))).strip()
+    if len(t) < 3:
+        return body
+    out = list(body)
+    for i, el in enumerate(out):
+        if not el.startswith("<p>"):
+            continue
+        inner = el[3:-4] if el.endswith("</p>") else el[3:]
+        plain = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", "", inner)).strip()
+        if not plain.startswith(t):
+            break
+        rest = plain[len(t):].lstrip(" ،,.:;-–—")
+        if rest:
+            out[i] = "<p>" + rest + "</p>"
+        else:
+            out.pop(i)
+        break
+    return out
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# محافظِ پس‌پردازشِ ضدچرندنویسی برای حالتِ لیستی
+# ──────────────────────────────────────────────────────────────────────────────
+_LIST_REFERRAL_RE = re.compile(
+    r"(?:[^\n.<>]{0,80}?(?:می\s?تونی|می\s?شه|می\s?شود|برای\s*دیدن|برای\s*لیست\s*کامل|برای\s*فهرست\s*کامل|"
+    r"لیست\s*کامل\s*را|فهرست\s*کامل\s*را|مراجعه\s*کن|سر\s*بزن|نگاه\s*کن)\b[^.\n<>]{0,120}"
+    r"(?:IMDb|Rotten\s*Tomatoes|Metacritic|Letterboxd|سایت|سایت‌ها|سایتها|گوگل|جستجو|نتایج|وب|اینترنت)"
+    r"[^.\n<>]{0,120}[.،!؟]?)", re.I)
+
+_LIST_MARKS = ("1️⃣", "2️⃣", "3️⃣", "4️⃣", "5️⃣", "6️⃣", "7️⃣", "8️⃣")
+
+
+def _list_ctx_key(text: str) -> str:
+    """کلیدِ یکسان‌سازیِ متن برای کشِ آیتم‌های لیست."""
+    return re.sub(r"[^\w\s]+", " ", str(text or "").lower()).strip()[:90]
+
+
+_WEB_LIST_ITEMS: dict = {}
+_WEB_LIST_ITEMS_LOCK = threading.Lock()
+
+
+def _list_items_store(user_id, text: str, items: list) -> None:
+    try:
+        with _WEB_LIST_ITEMS_LOCK:
+            if len(_WEB_LIST_ITEMS) > 200:
+                _WEB_LIST_ITEMS.clear()
+            _WEB_LIST_ITEMS[(int(user_id or 0), _list_ctx_key(text))] = list(items)[:12]
+    except Exception:
+        pass
+
+
+def _list_items_for(user_id, text: str) -> list:
+    try:
+        with _WEB_LIST_ITEMS_LOCK:
+            return list(_WEB_LIST_ITEMS.get((int(user_id or 0), _list_ctx_key(text))) or [])
+    except Exception:
+        return []
+
+
+def _list_strip_referrals(text: str) -> str:
+    """جمله‌های حواله‌دادن به سایت‌های دیگر از متنِ لیست حذف شود."""
+    out = _LIST_REFERRAL_RE.sub("", str(text or ""))
+    out = re.sub(r"[ \t]{2,}", " ", out)
+    out = re.sub(r"\n{3,}", "\n\n", out)
+    return out.strip()
+
+
+def _list_numbered_lines(text: str) -> int:
+    """چند خطِ شماره‌دار در متن هست؟"""
+    return len(re.findall(r"(?m)^\s*(?:[1-9][️⃣]|[1-9][.)]|1️⃣|2️⃣|3️⃣|4️⃣|5️⃣|6️⃣|7️⃣|8️⃣)\s*", str(text or "")))
+
+
+def _render_list_items(items: list, n: int = 6) -> str:
+    """آیتم‌های ساختاریافته ⇒ لیستِ شماره‌دارِ خوشگلِ فارسی."""
+    out = []
+    for i, it in enumerate(list(items or [])[:max(1, int(n or 6))], 1):
+        if not isinstance(it, dict):
+            continue
+        _name = str(it.get("title") or it.get("name") or "").strip()
+        if not _name:
+            continue
+        _year = str(it.get("year") or "").strip()
+        _score = str(it.get("score") or "").strip()
+        _why = str(it.get("note") or it.get("why") or it.get("desc") or "").strip()
+        _head = _LIST_MARKS[i - 1] + " <b>" + _name + (f" ({_year})" if _year else "") + "</b>"
+        if _score:
+            _head += f" — {_score}"
+        out.append(_head + (("\n" + _why) if _why else ""))
+    return "\n\n".join(out)
+
+
+def _list_postprocess(reply: str, items: list = None) -> str:
+    """پس‌پردازشِ حالتِ لیستی: حذفِ جمله‌های حواله‌دادن، و اگر خروجی پاراگرافی بود ⇒ رندرِ مستقیمِ آیتم‌ها."""
+    out = _list_strip_referrals(reply or "")
+    _items = list(items or [])
+    if _items and _list_numbered_lines(out) < 3:
+        _r = _render_list_items(_items, 6)
+        if _r:
+            logger.info(f"[LIST-POST] خروجیِ پاراگرافی/کم‌آیتم ⇒ لیستِ مستقیم رندر شد ({len(_items)} آیتم)")
+            return _r
+    return out
+
+
 def _web_enrich_list(query: str, out: list, qt: list) -> list:
     """غنی‌سازیِ حالتِ لیستی: ۲ تا ۳ صفحهٔ لیستیِ برتر هم‌زمان باز می‌شوند (سقفِ زمان ~۳ ثانیه) و تیترهای داخلی
     (h2/h3/h4) و آیتم‌های li و پاراگرافِ کوتاهِ زیرِ آن‌ها استخراج می‌شود — نه بریدنِ متن روی چند صد کاراکترِ مقدمه.
@@ -31141,9 +31428,11 @@ def _web_enrich_list(query: str, out: list, qt: list) -> list:
     from concurrent.futures import wait
     # انتخابِ هدف: صفحه‌هایی که تیترشان بوی «لیست» می‌دهد (best/top/roundup/…) جلوتر می‌آیند؛ بقیه به ترتیبِ رتبه.
     _cands = []
-    for i, r in enumerate(out[:6]):
+    for i, r in enumerate(out[:8]):
         if not _web_fetchable(r.get("href") or ""):
             continue
+        if _web_list_blocked_host(r.get("href") or ""):
+            continue                                  # IMDb/RT و… ⇒ اسکرپِ مستقیم بی‌فایده است
         _t = (r.get("title") or "").lower()
         _sc = 0
         if re.search(r"\bbest\b|\btop\b|\blist\b|roundup|\bguide\b|های\s|لیست|فهرست|تاپ|بهترین", _t):
@@ -31156,6 +31445,11 @@ def _web_enrich_list(query: str, out: list, qt: list) -> list:
     if not targets:
         logger.info("[WEB-ENRICH-LIST] هیچ صفحهٔ قابل‌بازی نبود (نتایج فقط ریدایرکتِ خبر یا دامنهٔ بلاک‌شده‌اند)")
         return out
+    _skipped = [r.get("href") or "" for r in out[:8]
+                if _web_fetchable(r.get("href") or "") and _web_list_blocked_host(r.get("href") or "")]
+    if _skipped:
+        logger.info(f"[WEB-ENRICH-LIST] {len(_skipped)} دامنهٔ ضداِسکرپ کنار گذاشته شد: "
+                    + ", ".join(_web_dom(u) for u in _skipped[:4]))
     t0 = time.time()
     deadline = time.monotonic() + _WEB_ENRICH_LIST_BUDGET
     futs = {_WEB_ENRICH_POOL.submit(_web_page_listicle, out[i]["href"], deadline): i for i in targets}
@@ -31170,7 +31464,7 @@ def _web_enrich_list(query: str, out: list, qt: list) -> list:
         if not items or len(items) < 3:
             continue
         txt = _web_listicle_text(items, 3000)
-        if len(txt) < 180:
+        if len(txt) < 120:
             continue
         r["body"] = txt
         r["list_items"] = [{"title": it[0], "desc": it[1]} for it in items]
@@ -31779,15 +32073,21 @@ def _search_web(query: str, max_results: int = 5, fresh=None, event: bool = Fals
                 res = _web_enrich(_web_clean_q(query), res, list_mode=True)
             except Exception as e:
                 logger.warning(f"[WEB-ENRICH-LIST] خطا :: {_err_cause(e)}")
-        if not _web_has_list_items(res):
-            logger.info("[WEB-LIST] هیچ صفحهٔ لیستی غنی نشد ⇒ فالبکِ [WEB-GROQ] برای استخراجِ آیتم‌ها")
+        if _web_list_is_poor(res):
+            # WEB-ENRICH فقیر بود (IMDb و… یا متنِ کوتاه) ⇒ استخراجِ تخصصی با Groq (مستقل از WEB-GROQِ معمولی)
+            logger.info("[WEB-LIST] فهرستِ استخراج‌شده فقیر است ⇒ [WEB-LIST-GROQ] اجرا می‌شود")
+            _rows = []
             try:
-                _rows = _search_web_groq_list(query, _list_requested_count(query) or 6)
+                _rows = _web_groq_list_extract(query, _list_requested_count(query) or 7)
             except Exception as e:
-                logger.info(f"[WEB-GROQ-LIST] خطا :: {_err_cause(e)}")
-                _rows = []
+                logger.info(f"[WEB-LIST-GROQ] خطا :: {_err_cause(e)}")
+            if not _rows:
+                try:
+                    _rows = _search_web_groq_list(query, _list_requested_count(query) or 6)
+                except Exception as e:
+                    logger.info(f"[WEB-GROQ-LIST] خطا :: {_err_cause(e)}")
             if _rows:
-                res = list(res) + [{"title": "فهرستِ استخراج‌شده از وب (جستجوی مستقیم)",
+                res = list(res) + [{"title": "فهرستِ استخراج‌شده از وب (جستجوی تخصصی)",
                                     "body": _web_groq_list_text(_rows), "href": "", "date": "",
                                     "src": "groq-list", "list_items": _rows}]
     elif enrich and res and _WEB_ENRICH_ON:
@@ -32077,7 +32377,7 @@ def _web_prev_question(reply_ctx: str = "", history=None) -> str:
 
 
 def _build_web_context(user_text: str, reply_ctx: str = "", q_hint: str = "", fresh=None, history=None,
-                       list_mode=None) -> str:
+                       list_mode=None, user_id=None) -> str:
     """نتایج جستجوی وب → بلوک متنی برای پرامپت سیستم (رشتهٔ خالی = چیزی پیدا نشد/خاموش).
     q_hint = کوئریِ جستجوی ساخته‌شده توسط مدل تشخیص نیت (کوتاه و هدفمند؛ بهتر از جملهٔ خام کاربر)،
     fresh = سؤال «آخرین/جدیدترین/الان» است (None → با regex از متن تشخیص می‌دهد)."""
@@ -32151,6 +32451,11 @@ def _build_web_context(user_text: str, reply_ctx: str = "", q_hint: str = "", fr
              if res else "")
     if block and list_mode:
         block += "\n\n" + _WEB_CTX_LIST_RULES
+        _its = []
+        for _r in (res or []):
+            _its.extend(_r.get("list_items") or [])
+        if _its:
+            _list_items_store(user_id, user_text, _its)
     logger.info(f"[WEB-DDG] q={q[:50]!r} fresh={fresh} results={len(res)} took={time.time() - t0:.1f}s")
     if block:
         _WEB_CTX_CACHE[ck] = block      # شکست را کش نکن (rate-limit موقتی است)
@@ -32294,7 +32599,10 @@ _LYS_ARTIST_PROMPT = (
     "Give the spellings under which this singer/band name is published on Spotify / Genius / lyrics databases.\n"
     "NAME: {n}\n"
     "Return up to 3 spellings: the standard Latin/English one and the original-script (e.g. Persian) one, "
-    "different from the NAME itself. If unsure, return an empty list. Reply ONLY with JSON: {{\"names\": [\"...\"]}}"
+    "different from the NAME itself. If unsure, return an empty list. Reply ONLY with JSON: {{\"names\": [\"...\"]}}\n"
+    "CRITICAL: every returned name must be a SPELLING VARIANT OF THE SAME PERSON. NEVER return a DIFFERENT person whose name merely "
+    "starts with the same letters (for «Ebi» do NOT return «Ebrahim Hatemi-Kia», «Ebrahim Hamidi» or any other Ebrahim; for «Abi» never "
+    "return a name of a different singer). If you only know this one person, return an empty list instead of a similar name."
 )
 
 
@@ -38611,7 +38919,7 @@ def ask_chand_ai(
         _status_web_search()      # پیام انتظار: «در حال جستجو در وب...» (از ترد اصلی صدا زده می‌شود چون ترد-لوکال است)
         _ctx_jobs["web"] = _AI_CTX_POOL.submit(
             lambda: _build_web_context(user_text, reply_ctx, q_hint=intent.get("web_q") or "",
-                                       fresh=intent.get("fresh"), history=history))
+                                       fresh=intent.get("fresh"), history=history, user_id=user_id))
         if not _retry and not (intent.get("market_data") or intent.get("weather")):
             _webpic_begin(user_text, intent.get("web_q") or "", reply_ctx)      # عکس پینترست همراه جواب (هم‌زمان با ساخت جواب)
 
@@ -38668,6 +38976,8 @@ def ask_chand_ai(
         if images and _img_mode == "ocr":
             return [{"role": "system", "content": _OCR_SYSTEM},
                     {"role": "user", "content": _OCR_PROMPT, "images": images}]
+        _list_mode_q = bool(_is_list_request(user_text))         # حالتِ لیستی/معرفی (v6.0.0)
+        _list_count_q = _list_requested_count(user_text)
         _gem_web_now = bool(_gem_web and provider == "gemini")    # جمینی روی مسیر وب (با نتایج DDG/بینگ)
         _lean = bool(_CHAT_LEAN_ON and route == "chat" and not images and not _gem_web_now)   # گپ عادی ⇒ پرامپتِ لاغر
         # مسیرِ بازار ⇒ پرامپتِ لاغرِ داده‌محور (بخش‌های غیرمرتبطِ کارتِ ربات/کد/عکس هرس می‌شوند)
@@ -38811,6 +39121,9 @@ def ask_chand_ai(
         _sty_blk = _ai_style_block(user_id, "fa", text=user_text)
         if _sty_blk:
             system += "\n\n" + _sty_blk
+        # ── حالتِ لیستی: قوانینِ متعارضِ پرامپت خاموش شوند (پاراگراف/کوتاه/بدونِ بولت/کارتِ خبری) ──
+        if _list_mode_q:
+            system = _list_strip_conflicts(system)
         _hist_l = [] if history_override is not None else list(history[-4:] if compact else history)
         if reply_ctx:
             user_content = (reply_ctx + "\n\nپیام کاربر (ریپلای است؛ «این/اینو/همین/اون/درسته/نظرت» و ضمیرهای چسبیده مثل «اسمش/لاتینشو/معنیش/عکسش» "
@@ -38847,6 +39160,8 @@ def ask_chand_ai(
             if _pre or _post:
                 _post += "\nفقط به همین پیامِ آخر، مستقیم و مرتبط جواب بده."
             user_content = _pre + user_content + _post
+        if _list_mode_q:            # قراردادِ لیست در انتهای پیامِ user ⇒ مدل نمی‌تواند نادیده‌اش بگیرد
+            user_content = user_content.rstrip() + "\n\n" + _list_user_contract(_list_count_q)
         _um = {"role": "user", "content": user_content}
         if images:
             _um["images"] = images
@@ -67529,7 +67844,7 @@ def _agent_t_web_search(st: "_AgentState", args: dict) -> str:
     if _dl_note:
         return _dl_note
     block = _web_results_text(res)[:3500]
-    if not st.web_done:
+    if not st.web_done and not _is_list_request(st.question or ""):
         st.extra_ctx.append(_RICH_WRITE_NOTE)
     st.web_done = True
     st.__dict__.setdefault("sources", []).extend(str(x.get("href") or "") for x in res[:5] if isinstance(x, dict))
@@ -68763,8 +69078,11 @@ class _RichSent:
         self.message_id = mid
 
 
-def _rich_build(reply: str, buttons: list, question: str = "") -> str:
-    """جوابِ HTML → HTMLِ پیامِ ریچ؛ '' = این جواب کوتاه/کددار است و باید معمولی برود. buttons = [(برچسب، آدرس)]"""
+def _rich_build(reply: str, buttons: list, question: str = "", list_mode: bool = False) -> str:
+    """جوابِ HTML → HTMLِ پیامِ ریچ؛ '' = این جواب کوتاه/کددار است و باید معمولی برود. buttons = [(برچسب، آدرس)]
+    list_mode=True ⇒ کارتِ خبریِ 📰 ساخته نمی‌شود (فهرستِ شماره‌دار باید با \n\n و بولدِ نام بفرود)."""
+    if list_mode:
+        return ""
     text = (reply or "").strip()
     if not text or "<pre" in text or "<code" in text or not _rich_balanced(text):
         return ""
@@ -68798,7 +69116,10 @@ def _rich_build(reply: str, buttons: list, question: str = "") -> str:
             if h:
                 _flush()
                 t = re.sub(r"<[^>]+>", "", h.group(2)).strip(" :：")
-                first = first or t
+                if not first:
+                    first = t
+                    # همان تیتر در <summary> می‌آید ⇒ در بدنه تکرار نشود (بگِ «📰 X X …»)
+                    continue
                 body.append(f"<h4>{t}</h4>")
             elif _RICH_LI_RE.match(ln) and not re.match(r"\s*\d", ln):
                 if buf:
@@ -68813,6 +69134,7 @@ def _rich_build(reply: str, buttons: list, question: str = "") -> str:
         or re.split(r"[.!؟?\n]", plain)[0]
     if len(title) > 34:
         title = title[:34].rsplit(" ", 1)[0].rstrip(" ،,:؛") + "…"
+    body = _rich_drop_title_dup(body, title)          # بگِ «📰 X X …» ⇒ تکرارِ اول حذف شود
     out = f"<details open><summary>{'📰' if buttons else '📝'} <b>{html.escape(title, quote=False)}</b></summary>{''.join(body)}</details>"
     if buttons:
         out += '<hr/><tg-button-row align="right">' + "".join(
@@ -68889,8 +69211,10 @@ def _rich_send(msg, wait_msg, rich_html: str, image_url: str = ""):
     return None
 
 
-def _rich_try_reply(msg, wait_msg, reply: str, question: str, image_url: str = ""):
+def _rich_try_reply(msg, wait_msg, reply: str, question: str, image_url: str = "", list_mode: bool = False):
     """جوابِ نهایی را اگر مناسبِ قالبِ ریچ بود می‌فرستد → message_id یا None."""
+    if list_mode:
+        return None                                   # فهرستِ شماره‌دار ⇒ کارتِ خبریِ 📰 ممنوع
     if not _RICH_ON or not reply or time.time() < _RICH_OFF_UNTIL[0]:
         return None
     try:
@@ -68967,6 +69291,11 @@ def _agent_t_finish(st: "_AgentState", args: dict) -> str:
     if not text:
         _agent_drop_wait(st)
         return "done"
+    if _is_list_request(getattr(st, "question", "") or ""):
+        try:      # حالتِ لیستی: حواله‌دادن حذف و اگر خروجی پاراگرافی بود ⇒ لیستِ مستقیم
+            text = _list_postprocess(text, _list_items_for(getattr(st, "uid", 0), getattr(st, "question", "") or ""))
+        except Exception as _lpe:
+            logger.info(f"[LIST-POST] خطا :: {_err_cause(_lpe)}")
     safe = html.escape(text, quote=False)
     try:
         _fx = _ai_strip_markdown(text, code_html=True)       # ``` ← code تلگرام ، <b> <i> <tg-spoiler> <blockquote> مجاز
@@ -68981,7 +69310,7 @@ def _agent_t_finish(st: "_AgentState", args: dict) -> str:
     _rh = ""
     if _RICH_ON and st.web_done:
         _rich_note_sources(st.msg, st.__dict__.get("sources"))
-        _rh = _rich_build(safe, _rich_sources(st.msg), st.question)
+        _rh = _rich_build(safe, _rich_sources(st.msg), st.question, _is_list_request(st.question))
     _wp = _webpic_take(reply=safe) if st.web_done else None           # عکس پینترست همراه جواب (فقط وقتی عامل در وب سرچ کرده)
     _bid = _board_answer(st.msg, safe, st.question) if getattr(_BOARD_TL, "item", None) is None else None
     if _bid:
@@ -72209,50 +72538,88 @@ def _fs_norm_fa(s: str) -> str:
 #   (۶ کوئریِ site: بی‌نتیجه + ۸.۶ ثانیه معطلی). برای چنین آهنگی باید با نامِ لاتینِ تمیزِ ASCII سرچ کرد.
 # ──────────────────────────────────────────────────────────────────────────────
 _FS_IRANIAN_LATIN = frozenset((
-    "googoosh", "hayedeh", "haydeh", "shadmehr", "chavoshi", "mohsen chavoshi", "sogand", "sepideh",
-    "sharif", "bahram", "siahkal", "alireza ghorbani", "ghorbani", "meysam", "mohsen yarandi",
-    "amir tataloo", "tataloo", "ashkan", "shamim", "ehsan", "amin", "mehdi", "morteza",
-    "arash", "sina", "hossein", "bahram mehrad", "mehrad", "shervin", "hamed", "maryam",
-    "neda", "sanaz", "yasna", "mahsa", "parisa", "roya", "farhad", "dariush", "esfandiar",
-    "omid", "nima", "sadegh", "shahram", "siavash", "morteza pashaei", "pashaei", "sahba",
-    "ebrahim shakar", "shakar", "bahram sobhi", "amin ajami", "hamed shahidi", "sajjad shahri",
-    "navid", "omid zarei", "reza farahani", "farahani", "babak razavi", "razavi", "sina askari",
-    "mostafa", "hossein zanjani", "zanjani", "ali rehmani", "ehsan dadashi", "dadashi",
-    "shahram mardani", "mardani", "morteza aghayan", "aghayan", "sajad moghadam", "moghadam",
-    "omid kabir", "mehdi khademi", "khademi", "hesam rezazadeh", "rezazadeh", "mohsen mehr",
-    "ali_forough", "forough", "ashkan dehghan", "dehghan", "bahram khatibi", "khatibi",
+    # خوانندگانِ ایرانی (نامِ لاتین) — اگر نامِ خواننده این‌ها بود ⇒ آهنگ فارسی/ایرانی است، نه خارجی
+    # (TRACE #2: «Ebi / Navaresham Koni» با این فهرست اشتباه «خارجی» تشخیص داده شد و سرچِ فارسی رفت)
+    "ebi", "googoosh", "hayedeh", "haydeh", "shadmehr", "shajarian", "homayoun", "chavoshi", "yeganeh",
+    "mohsen chavoshi", "mohsen yeganeh", "siavash ghomayshi", "siavash", "ghomayshi", "tataloo",
+    "shamaizadeh", "farhad", "viguen", "aref", "martik", "andy", "mansour", "shahram", "sattar",
+    "leila forouhar", "forouhar", "mahasti", "homyra", "banoo", "yas", "hichkas", "reza pishro",
+    "pishro", "shayea", "ho3ein", "hossein", "bahram", "sorena", "behnam bani", "macan", "haamim",
+    "alireza talischi", "talischi", "sirvan", "xaniar", "reza bahram", "garsha", "aroon afshar",
+    "afshar", "majid razavi", "razavi", "ragheb", "kasra zahedi", "zahedi", "mohsen ebrahimzadeh",
+    "ebrahimzadeh", "hamid hirad", "hirad", "masoud sadeghloo", "sadeghloo", "babak jahanbakhsh",
+    "jahanbakhsh", "farzad farzin", "farzin", "morteza pashaei", "pashaei", "ehsan khajeh amiri",
+    "khajeh", "ali yasini", "yasini", "sepehr khalse", "khalse", "sijal", "zedbazizi", "putak",
+    "erfan", "sohrab mj", "sohrab", "dariush", "moein", "mohsen", "mahdi", "ehsan", "omid",
+    "sepideh", "sogand", "siahkal", "alireza ghorbani", "ghorbani", "meysam", "mohsen yarandi",
+    "amir tataloo", "ashkan", "shamim", "hesam rezazadeh", "morteza", "arash", "sina", "hossein zanjani",
+    "bahram mehrad", "mehrad", "shervin", "hamed", "maryam", "neda", "sanaz", "yasna", "mahsa",
+    "parisa", "roya", "dariush mehrad", "esfandiar", "nima", "sadegh", "siavash", "ebrahim shakar",
+    "shakar", "bahram sobhi", "amin ajami", "hamed shahidi", "sajjad shahri", "navid",
+    "omid zarei", "reza farahani", "farahani", "babak razavi", "sina askari", "mostafa",
+    "hessein zanjani", "ali rehmani", "ehsan dadashi", "dadashi", "shahram mardani", "mardani",
+    "morteza aghayan", "aghayan", "sajad moghadam", "moghadam", "omid kabir", "mehdi khademi",
+    "khademi", "hesam", "mohsen mehr", "ali forough", "forough", "ashkan dehghan", "dehghan",
+    "bahram khatibi", "khatibi", "sahba", "sharif", "sepideh farahani", "bahram sobhi",
 ))
 _FS_FA_SCRIPT_RE = re.compile(r"[\u0600-\u06FF\u0750-\u077F]")
 _FS_LATIN_RE = re.compile(r"[A-Za-z]")
 
 
-def _is_foreign_song(title: str = "", artist: str = "", artist_fa: str = "") -> bool:
-    """آهنگِ بین‌المللی است؟ (نام/خوانندهٔ لاتین و خواننده جزوِ خوانندگانِ ایرانی نیست، یا نامِ فارسیِ
-    داده‌شده صرفاً آوانویسیِ همان نامِ خارجی است)
-
-    True ⇒ سرچ با نامِ لاتینِ تمیز (ASCII) انجام شود، نه با آوانویسیِ فارسی؛ بودجهٔ DIRECT-SITE کوتاه‌تر شود؛
-    و موجِ ۳ِ SoundCloud (yt-dlp) فقط در همین حالت اجرا شود."""
-    t, a = str(title or ""), str(artist or "")
-    if _FS_FA_SCRIPT_RE.search(t + " " + a):
-        return False                                   # فارسی ⇒ آهنگِ فارسی
-    if not _FS_LATIN_RE.search(t + " " + a):
-        return False                                   # بی‌خطِ لاتین (سیریلیک/چینی/…) ⇒ تصمیمِ دیگری
-    _a_key = re.sub(r"[^a-z0-9 ]", " ", _fold_latin(a).lower())
-    _a_key = re.sub(r"\s+", " ", _a_key).strip()
-    if _a_key and _a_key in _FS_IRANIAN_LATIN:
+def _fs_name_in_iranian(name: str) -> bool:
+    """نام (لاتین یا فارسی) به خوانندهٔ ایرانیِ شناخته‌شده می‌خورد؟"""
+    raw = str(name or "").strip()
+    if not raw:
         return False
-    for _w in _a_key.split():
-        if _w in _FS_IRANIAN_LATIN:
-            return False                               # خوانندهٔ ایرانی ⇒ مسیرِ فارسی
-    # سیگنالِ آوانویسی: اگر نامِ فارسیِ داده‌شده فقط آوانویسیِ همان نامِ لاتین است ⇒ خوانندهٔ خارجی است؛
-    # اگر نامِ فارسیِ واقعی است (نه آوانویسی) ⇒ احتمالاً خوانندهٔ ایرانیِ خارج از فهرست ⇒ مسیرِ فارسی.
-    if artist_fa and _FS_FA_SCRIPT_RE.search(str(artist_fa)):
-        try:
-            if _fs_skel_ratio(str(artist_fa), str(artist)) >= 0.62:
+    cands = [raw]
+    try:
+        cands.append(_fam_translit(raw))
+    except Exception:
+        pass
+    for c in cands:
+        k = re.sub(r"[^a-z0-9 ]", " ", _fold_latin(c).lower())
+        k = re.sub(r"\s+", " ", k).strip()
+        if not k:
+            continue
+        if k in _FS_IRANIAN_LATIN:
+            return True
+        for w in k.split():
+            if w in _FS_IRANIAN_LATIN:
                 return True
+    return False
+
+
+def _is_foreign_song(a: str = "", b: str = "", artist_fa: str = "", title_fa: str = "") -> bool:
+    """آهنگِ بین‌المللی است؟
+
+    a/b = عنوان و خوانندهٔ لاتین (ترتیب مهم نیست)، artist_fa/title_fa = نام‌های فارسیِ همان‌ها.
+    True ⇒ سرچ با نامِ لاتینِ تمیز (ASCII) انجام شود، بودجهٔ DIRECT-SITE کوتاه‌تر شود و موجِ ۳ِ
+    SoundCloud (yt-dlp) اجرا شود.
+
+    False ⇒ آهنگِ فارسی/ایرانی: یا خواننده در فهرستِ خوانندگانِ ایرانی است، یا نامِ فارسی صرفاً
+    آوانویسیِ یک نامِ خارجی نیست (پس خواننده ایرانیِ خارج از فهرست است)."""
+    names = [str(x or "") for x in (a, b, artist_fa, title_fa)]
+    lat = [names[0], names[1]]
+    # ۱) خواننده (یا عنوان) در فهرستِ خوانندگانِ ایرانی ⇒ قطعاً فارسی
+    for nm in names:
+        if _fs_name_in_iranian(nm):
             return False
-        except Exception:
-            pass
+    # ۲) خطِ فارسی در نام‌های اصلی ⇒ فارسی
+    if _FS_FA_SCRIPT_RE.search(names[0] + " " + names[1]):
+        return False
+    if not _FS_LATIN_RE.search(names[0] + " " + names[1]):
+        return False                                   # بی‌خطِ لاتین (سیریلیک/چینی/…) ⇒ تصمیمِ دیگری
+    # ۳) سیگنالِ آوانویسی: نامِ فارسی فقط آوانویسیِ همان نامِ لاتین است ⇒ خوانندهٔ خارجی؛
+    #    نامِ فارسیِ واقعی (نه آوانویسی) ⇒ خوانندهٔ ایرانیِ خارج از فهرست ⇒ مسیرِ فارسی.
+    for fa in (artist_fa, title_fa):
+        if fa and _FS_FA_SCRIPT_RE.search(str(fa)):
+            try:
+                _r = max([float(_fs_skel_ratio(str(fa), x)) for x in lat if x] or [0.0])
+                if _r >= 0.62:
+                    return True
+                return False
+            except Exception:
+                pass
     return True
 
 
@@ -73562,7 +73929,7 @@ def _fullsong_browser_exact(titles, artists, tmpd, deadline):
 
 
 def _fullsong_fetch(names, persian_hint: bool = False, deadline: float = 0.0, exact: bool = False,
-                    ref_dur: float = 0.0, ref_soft: bool = False):
+                    ref_dur: float = 0.0, ref_soft: bool = False, strict_artist: bool = False):
     """names: [(title, artist), ...] ← dict(data, fname, source, title, performer) یا None (منبع پیدا نشد).
     persian_hint: بیت/درخواستِ اصلیِ کاربر فارسی بوده (حتی اگر اسم‌ها در مرحلهٔ شناسایی لاتین شده باشند).
     deadline: سقفِ زمانیِ این شکار (۰ = پیش‌فرض) — تا کارِ کلِ ربات معطلِ شکار نشود.
@@ -73994,6 +74361,10 @@ def _fullsong_fetch(names, persian_hint: bool = False, deadline: float = 0.0, ex
                 # نسخهٔ هم‌مدتِ تأییدشده‌ای نیامد ⇒ بهترین fallback (اول تأییدشده‌ها، بعد بقیه؛ اگر یکی رد شد بعدی)
                 _fb.sort(key=lambda x: (x[0], x[1]))
                 for _rk, _sq, _res, _l in _fb:
+                    if strict_artist and _rk >= 2:
+                        # خواننده حدسی بود و کاتالوگ هم چیزی نداد ⇒ فایلِ «weak» با کپشنِ جعلی ارسال نمی‌شود
+                        logger.info(f"[FULLSONG] fallbackِ weak با خوانندهٔ تأییدنشده ⇒ رد شد ({_l})")
+                        continue
                     try:
                         _out = _accept(_res, _l)
                     except Exception as _e_acc:
@@ -74358,6 +74729,80 @@ def _song_latest(artist: str, artist_fa: str = ""):
     return res
 
 
+# ============================================================
+# [SONG-GUARD] — ضدتوهمِ کد-سطح در ورودیِ send_song (TRACE #2)
+#   AGENT گاهی وقتی کاربر فقط یک مصرع نوشته، خواننده/عنوان را از خودش درمی‌آورد («Ebi / Navaresham Koni»)
+#   ⇒ کاتالوگ 0.00 می‌دهد، بعد یک فایلِ weak از سایتِ فارسی با کپشنِ جعلی فرستاده می‌شود.
+#   این گارد: اگر نامِ خواننده در پیامِ کاربر/ریپلای/تاریخچه نبود ⇒ حدسِ AGENT بی‌اعتماد می‌شود و
+#   عبارتِ کاربر به مسیرِ شناساییِ شعر (lyric) می‌رود.
+# ============================================================
+_SONG_GUARD_DROP_RE = re.compile(
+    r"\b(?:نخود|ربات|آهنگ|اهنگ|اهنک|آهنک|اهنگش|اهنگش|اهنگام|موزیک|موزیکش|موسیقی|ترانه|ترانش|بیت|"
+    r"بفرست|بفرستی|بفرستید|بفرستن|بفرستش|بفرستنش|بفرستشو|دانلود|دانلودش|دانلودشو|دانلود کن|دانلود کنید|"
+    r"پخش|پخش کن|بگیر|بگیرش|بهم|برام|لطفا|لطفاً|رو|را)\b")
+_SONG_GUARD_MIN_WORDS = 3
+
+
+
+def _song_guard_user_text(st) -> str:
+    """متنِ کاربر: پیام + ریپلای + چند پیامِ آخرِ گفتگو."""
+    parts = [str(getattr(st, "question", "") or "")]
+    rm = getattr(st, "reply_msg", None)
+    if rm is not None:
+        try:
+            parts.append(str((getattr(rm, "text", None) or getattr(rm, "caption", None) or ""))[:600])
+        except Exception:
+            pass
+    for m_ in list(getattr(st, "hist", None) or [])[-4:]:
+        if isinstance(m_, dict):
+            parts.append(str(m_.get("content") or "")[:200])
+    return "\n".join(parts)
+
+
+def _song_guard_name_in_user(hay: str, name: str) -> bool:
+    """نامِ خواننده/عنوان در متنِ کاربر (یا ریپلای/تاریخچهٔ اخیر) آمده است؟"""
+    if not name:
+        return False
+    h = _ai_norm_fa(hay or "")
+    h = _fold_latin(h)
+    n = _ai_norm_fa(str(name))
+    toks = [t for t in re.split(r"[^\w]+", n) if len(t) >= 2]
+    if not toks:
+        return False
+    if len(toks) == 1:
+        return toks[0] in h
+    return all(t in h for t in toks)
+
+
+def _song_guard_lyric(text: str) -> str:
+    """پیامِ کاربر ⇒ عبارتِ احتمالیِ مصرع (بعد از حذفِ کلماتِ دستوری)."""
+    t = _ai_norm_fa(text or "")
+    t = _SONG_GUARD_DROP_RE.sub(" ", t)
+    t = re.sub(r"[؟?!،,.;:()\[\]{}\"«»…]+", " ", t)
+    return re.sub(r"\s+", " ", t).strip()
+
+
+def _song_guard_check(st, title: str, artist: str, artist_fa: str = "", title_fa: str = "") -> dict:
+    """نتیجهٔ گارد ⇒ {guessed, block, lyric, why}."""
+    out = {"guessed": False, "block": False, "lyric": "", "why": ""}
+    _hay = _song_guard_user_text(st)
+    _a_ok = (_song_guard_name_in_user(_hay, artist) or _song_guard_name_in_user(_hay, artist_fa))
+    if not (artist or artist_fa):
+        return out                                    # خواننده‌ای نیست ⇒ چیزی برای حدس زدن هم نیست
+    out["guessed"] = not _a_ok
+    if not out["guessed"]:
+        out["why"] = "artist_named_by_user"
+        return out
+    # قاعدهٔ TRACE #2: وقتی کاربر نامِ خواننده را نگفته و پیامش شبیه مصرع/عبارت است ⇒ حدسِ AGENT (خواننده و عنوان)
+    # بی‌اعتماد می‌شود و همان عبارت به مسیرِ شناساییِ شعر می‌رود.
+    _ly = _song_guard_lyric(getattr(st, "question", "") or "")
+    if len(_ly.split()) >= _SONG_GUARD_MIN_WORDS:
+        out.update({"block": True, "lyric": _ly, "why": "artist_guessed_lyric_message"})
+    else:
+        out["why"] = "artist_guessed_no_lyric"
+    return out
+
+
 @_long_job_tool("send_song")
 def _agent_t_send_song(st: "_AgentState", args: dict) -> str:
     """لایهٔ محافظ: آهنگِ ردشده حتی اگر مدل اسمش را از تاریخچه بردارد دوباره فرستاده نمی‌شود."""
@@ -74403,6 +74848,19 @@ def _agent_t_send_song_impl(st: "_AgentState", args: dict) -> str:
         artist_fa = ""
     if not title and title_fa:
         title, artist, title_fa, artist_fa = title_fa, (artist or artist_fa), "", ""
+    # ── [SONG-GUARD]: حدسِ AGENT (خواننده/عنوان) را بی‌اعتماد کن ──────────────
+    #    اگر کاربر نامِ خواننده را نگفته و فقط یک مصرع/عبارت نوشته ⇒ نامِ حدس‌زده دور ریخته می‌شود و
+    #    همان عبارت به‌عنوان lyric به مسیرِ شناساییِ شعر می‌رود (TRACE #2).
+    _guard = _song_guard_check(st, title, artist, artist_fa, title_fa)
+    _guessed_artist = bool(_guard.get("guessed"))
+    if _guard.get("block"):
+        logger.info(f"[SONG-GUARD] {_guard.get('why')}: حدسِ AGENT {artist!r}/{title!r} بی‌اعتماد شد ⇒ "
+                    f"شناساییِ شعر با lyric={_guard.get('lyric')!r}")
+        title, artist, title_fa, artist_fa = "", "", "", ""
+        if _guard.get("lyric"):
+            phrase = _guard["lyric"]
+    elif _guessed_artist:
+        logger.info(f"[SONG-GUARD] {_guard.get('why')}: خوانندهٔ حدس‌زده {artist!r} ⇒ نتیجهٔ بدونِ تأییدِ خواننده ارسال نمی‌شود")
     # «جدیدترین آهنگِ X»: از تاریخِ انتشارِ کاتالوگِ رسمی، نه از جستجوی وب (که در لاگ برای پیشرو نتیجهٔ بی‌ربط داد)
     if (artist or artist_fa) and (_agent_flag(args.get("latest")) or (
             _SONG_LATEST_RE.search(_ai_norm_fa(st.question or "")) and len(_OPEN_SONG_RE.findall(st.question or "")) == 1)):
@@ -74554,7 +75012,11 @@ def _agent_t_send_song_impl(st: "_AgentState", args: dict) -> str:
             except Exception:
                 pass
             if _dl > time.monotonic() + 8:
-                f_full = _ex.submit(_fullsong_fetch, _names, _fa_req, _dl, _use_browser, (0.0 if _generic_req else _fs_ref_duration(_hit)), (False if _generic_req else _ref_soft)) if _FULLSONG_ON else None
+                # خواننده حدسی + کاتالوگِ 0.00 ⇒ فایلِ «weak» با کپشنِ خوانندهٔ جعلی هرگز ارسال نشود
+                _strict_artist = bool(_guessed_artist and not _hit)
+                if _strict_artist:
+                    logger.info(f"[SONG-GUARD] کاتالوگ 0.00 + خوانندهٔ حدسی ⇒ فایلِ weak بدونِ تأییدِ خواننده ارسال نمی‌شود")
+                f_full = _ex.submit(_fullsong_fetch, _names, _fa_req, _dl, _use_browser, (0.0 if _generic_req else _fs_ref_duration(_hit)), (False if _generic_req else _ref_soft), _strict_artist) if _FULLSONG_ON else None
             else:
                 logger.info("[SONG-SEND] وقتِ کار کم است ⇒ شکارِ نسخهٔ کامل رد شد")
                 f_full = None
@@ -83723,6 +84185,9 @@ def _agent_tool_table(st=None) -> dict:
             'catalog and sends the newest release of the RIGHT artist. '
             'SINGER NAMED: when the user names a singer («یه آهنگ شاد از هایده»), ALWAYS fill `artist` AND `artist_fa` as separate args '
             '(also with pick=true; never put the singer only inside `mood`). '
+            'NEVER GUESS THE SONG: if the user only wrote a lyric/poem line and NO singer name (e.g. «میشه نوازشم کنی وقتی گرفته حالم»), '
+            'you MUST NOT invent `artist`/`title`/`artist_fa`/`title_fa` — put ONLY `lyric` (the exact words the user wrote) and let the tool '
+            'identify the song; a guessed name is rejected and the wrong song is never sent. '
             'pick=true: the user named NO song and wants YOU to choose and send one ("یه آهنگ بفرست", "یه آهنگ دلی بفرست", "یه آهنگ خوب بده", '
             '"هرچی خودت دوست داری", "حالم بده یه آهنگ بفرست"). The tool then picks one real song that fits the mood and the chat, verifies it in the '
             'Apple Music catalog and sends it. NEVER answer such a request with a list of suggestions or a question: choose and send. '
@@ -83856,7 +84321,10 @@ def _agent_has_file_ctx(st) -> bool:
 _AGENT_TOPIC_ON = (os.environ.get("AGENT_TOPIC_PRUNE", "") or "1").strip().lower() not in ("0", "false", "off", "no")
 _AGENT_TOPICS = (
     (("send_song", "identify_song", "hear_song", "get_lyrics"), re.compile(
-        r"آهنگ|اهنگ|موزیک|موسیقی|ترانه|خوانند|شعر|بیت|متن|پلی ?لیست|اسپاتی|ریمیکس|کنسرت|آلبوم|البوم|رپ|بخون|خونده|از کیه|مال کیه|پخش|"
+        # غلط‌های تایپیِ رایجِ صفحه‌کلیدِ فارسی هم نشانهٔ موضوع‌اند (TRACE #2: «اهنک» ⇒ ابزارهای موسیقی هرس شدند)
+        r"آهنگ|اهنگ|اهنک|آهنک|اهنگش|اهنگش|اهنگام|موزیک|موزیکش|موسیقی|ترانه|ترانش|خوانند|شعر|بیت|متن|پلی ?لیست|اسپاتی|ریمیکس|کنسرت|آلبوم|البوم|رپ|بخون|خونده|از کیه|مال کیه|پخش|"
+        r"(?:(?:آهنگ|اهنگ|اهنک|آهنک|موزیک|ترانه|بیت|شعر|صوت|کلیپ)\s*(?:[؀‌ ]\s*)?(?:رو\s*)?(?:بفرست|بفرستی|بفرستید|بفرستن|بگو|بگیر|پخش|دانلود|بگیره))|"
+        r"(?:رو|اینو|این رو|اونو|اینو رو)\s*بفرست(?:ی|ید|ن)?\b|"
         r"song|music|lyric|spotify|track|album|mp3|remix|instagram|tiktok|youtu|ریل|ویس", re.I)),
     (("send_video",), re.compile(r"ویدی?و|ویدئو|کلیپ|فیلم|یوتیوب|یوتوب|تریلر|موزیک ?ویدیو|video|clip|youtu|trailer", re.I)),
     (("make_file",), re.compile(r"فایل|پی ?دی ?اف|pdf|ورد|word|docx?|اکسل|excel|xlsx?|txt|csv|html|json|سند|خروجی|دانلود|png|jpg|داکیومنت|file", re.I)),
@@ -87784,6 +88252,11 @@ def handle_group_ai(msg: types.Message):
             reply, _pin_qs = _pin_split_markers(reply)
             reply = _guard_fake_file_claims(reply)
             reply = _guard_false_proxy_claims(reply)
+            if _is_list_request(question):        # حالتِ لیستی: حواله‌دادن حذف، و اگر پاراگرافی بود ⇒ رندرِ مستقیم
+                try:
+                    reply = _list_postprocess(reply, _list_items_for(uid, question))
+                except Exception as _lpe:
+                    logger.info(f"[LIST-POST] خطا :: {_err_cause(_lpe)}")
             if not _reply_on:                 # روی پیامِ دیگری جواب می‌دهد ⇒ مخاطب نویسندهٔ همان پیام است
                 reply = _name_guard_vocative(reply, msg, question, reply_msg, hist)      # اسمِ اشتباه در اولِ جواب
             if imgs:
@@ -87814,11 +88287,12 @@ def handle_group_ai(msg: types.Message):
                 if _pm is not None:
                     sent_ids.append(_pm.message_id)
         # عکس پینترست همراه جواب: فقط اگر جواب با سرچ وب ساخته شده (_webpic_begin). کوتاه ← کپشن عکس؛ بلند ← بعد از متن.
+        _list_mode_q = _is_list_request(question)      # حالتِ لیستی ⇒ کارتِ خبریِ 📰 ممنوع
         _wp_after = None
         if (_PINWEB_ON and not (_uni_intent or {}).get("agent_sent") and not sent_ids and not use_voice and not has_img and not read_text and not ocr_mode
                 and reply and reply not in {render_text_or_default("ai_fail_msg"), render_text_or_default("ai_disabled_msg")}):
             _wp = _webpic_take(reply=reply)
-            _rid = _rich_try_reply(msg, wait_msg, reply, question, str((_wp or {}).get("image_url") or ""))
+            _rid = _rich_try_reply(msg, wait_msg, reply, question, str((_wp or {}).get("image_url") or ""), _list_mode_q)
             if _rid:
                 sent_ids.append(_rid)
                 _wp = None
@@ -87835,7 +88309,7 @@ def handle_group_ai(msg: types.Message):
                 else:
                     _wp_after = _wp
         if not sent_ids and not use_voice and not read_text and not ocr_mode:
-            _rid = _rich_try_reply(msg, wait_msg, reply, question)
+            _rid = _rich_try_reply(msg, wait_msg, reply, question, "", _list_mode_q)
             if _rid:
                 sent_ids.append(_rid)
         # دموی 30 ثانیه‌ایِ آهنگ: فقط وقتی کاربر «لینکِ» آهنگ را خواسته (همراهِ لینک‌ها می‌آید)
