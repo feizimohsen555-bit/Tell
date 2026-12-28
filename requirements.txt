@@ -58,3 +58,4 @@ arabic-reshaper           # متن فارسی در PDF + پوستر + رندرک
 python-bidi               # from bidi.algorithm import get_display (همان کاربردها)
 pypdf                     # خواندن PDF (پکیج جدید)
 PyPDF2                    # fallback خواندن PDF — اگه pypdf import نشد این لود میشه
+rlottie-python
