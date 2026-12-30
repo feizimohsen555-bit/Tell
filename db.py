@@ -2,7 +2,9 @@
 
 کوئری‌های ربات با همان سینتکس قبلی (%s و NOW()) نوشته می‌شوند و اینجا به SQLite ترجمه می‌شوند.
 """
+import base64
 import gzip
+import hashlib
 import json
 import logging
 import os
@@ -25,7 +27,6 @@ DOWNLOAD_MAX_BYTES = 20 * 1000 * 1000          # سقف getFile در Bot API ع�
 _lock = threading.RLock()
 _conn = None
 _path = None
-_clean_changes = 0                              # مقدار total_changes در آخرین بکاپ موفق
 
 # جدول‌های پرخواندنی: نتیجهٔ SELECT در رم می‌ماند و با هر نوشتن در همان جدول باطل می‌شود
 _CACHED_TABLES = {"settings", "groups_list", "group_seen_users", "force_join_channels",
@@ -35,7 +36,18 @@ _CACHE_MAX_PER_TABLE = 1000
 
 
 def default_path() -> str:
-    return os.environ.get("SQLITE_PATH") or "./bot.db"
+    """SQLITE_PATH (یا ./bot.db)؛ اگر پوشه‌اش قابل‌نوشتن نبود، پوشهٔ موقت سیستم."""
+    path = os.environ.get("SQLITE_PATH") or "./bot.db"
+    folder = os.path.dirname(os.path.abspath(path))
+    try:
+        os.makedirs(folder, exist_ok=True)
+        with tempfile.TemporaryFile(dir=folder):
+            pass
+        return path
+    except OSError:
+        fallback = os.path.join(tempfile.gettempdir(), "bot.db")
+        logger.warning("[DB] مسیر %s قابل‌نوشتن نیست؛ از %s استفاده می‌شود", path, fallback)
+        return fallback
 
 
 # ---------- زمان ----------
@@ -119,7 +131,7 @@ def _dict_row(cursor, row):
 
 
 def open_db(path: str | None = None) -> None:
-    global _conn, _path, _clean_changes
+    global _conn, _path
     with _lock:
         close_db()
         _path = path or default_path()
@@ -130,7 +142,7 @@ def open_db(path: str | None = None) -> None:
         for pragma in ("journal_mode=WAL", "busy_timeout=5000", "synchronous=NORMAL", "foreign_keys=ON"):
             _conn.execute("PRAGMA " + pragma)
         _cache.clear()
-        _clean_changes = 0
+        _reset_tracking()
         logger.info("[DB] SQLite آماده است: %s", _path)
 
 
@@ -333,6 +345,11 @@ class RestoreError(RuntimeError):
     pass
 
 
+def _is_backup(pinned) -> bool:
+    name = (getattr(getattr(pinned, "document", None), "file_name", "") or "").lower()
+    return name.endswith((".db.gz", ".json.gz")) or (getattr(pinned, "text", None) or "").startswith(_MAGIC)
+
+
 def restore_from_pin(bot, chat_id, path: str, allow_empty: bool = False, retries: int = 3):
     """فقط وقتی فایل دیتابیس وجود ندارد صدا زده شود.
     خروجی: ("db", تاریخ) | ("json", داده) | ("empty", None). در هر خطا RestoreError."""
@@ -341,6 +358,14 @@ def restore_from_pin(bot, chat_id, path: str, allow_empty: bool = False, retries
     for attempt in range(retries):
         try:
             pinned = getattr(bot.get_chat(chat_id), "pinned_message", None)
+            # انتقالِ یک‌باره: اگر چتِ مقصد هنوز بکاپی ندارد، از چتِ MIGRATE_FROM_CHAT_ID بخوان
+            source = (os.environ.get("MIGRATE_FROM_CHAT_ID", "") or "").strip()
+            if source and not _is_backup(pinned):
+                pinned = getattr(bot.get_chat(int(source)), "pinned_message", None)
+                logger.info("[RESTORE] چتِ مقصد بکاپ ندارد؛ از MIGRATE_FROM_CHAT_ID خوانده می‌شود")
+            text = getattr(pinned, "text", None) or ""
+            if text.startswith(_MAGIC):
+                return "db", _restore_manifest(bot, json.loads(text[len(_MAGIC):]), path)
             doc = getattr(pinned, "document", None)
             name = (getattr(doc, "file_name", "") or "").lower()
             if not name.endswith((".db.gz", ".json.gz")):
@@ -378,25 +403,6 @@ def restore_from_pin(bot, chat_id, path: str, allow_empty: bool = False, retries
     raise RestoreError(f"دریافت بکاپ از تلگرام ناموفق بود ({type(last).__name__}).")
 
 
-def total_changes() -> int:
-    with _lock:
-        return _conn.total_changes if _conn else 0
-
-
-def is_dirty() -> bool:
-    return total_changes() != _clean_changes
-
-
-def mark_clean(token: int, bookkeeping=None) -> None:
-    """token = total_changes قبل از snapshot. نوشته‌های bookkeeping دیتابیس را dirty حساب نمی‌کنند."""
-    global _clean_changes
-    with _lock:
-        before = _conn.total_changes
-        if bookkeeping:
-            bookkeeping()
-        _clean_changes = token + (_conn.total_changes - before)
-
-
 def snapshot(include_secrets: bool = False):
     """با backup API از دیتابیس کپی می‌گیرد و gzip می‌کند. خروجی: (مسیر پوشهٔ موقت، مسیر gz، quick_check)."""
     folder = tempfile.mkdtemp(prefix="bot_backup_")
@@ -423,3 +429,212 @@ def snapshot(include_secrets: bool = False):
     except Exception:
         shutil.rmtree(folder, ignore_errors=True)
         raise
+
+
+# ---------- Snapshot + Delta + Manifest ----------
+# پیام متنیِ پین‌شده (Manifest) به آخرین Snapshot و Deltaهای بعد از آن اشاره می‌کند.
+# Delta = وضعیتِ فعلیِ ردیف‌های تغییرکرده (نه متن کوئری)؛ پس NOW() و random() مشکلی ندارند.
+_MAGIC = "NKWAL1\n"
+_MAX_DELTAS = 20
+_FULL_EVERY_SEC = 2 * 3600
+_KEEP_SNAPSHOTS = 3
+_writer = os.urandom(6).hex()
+_manifest = None          # آخرین Manifest ثبت‌شده توسط همین پروسه
+_manifest_mid = None
+_full_at = 0.0
+_fenced = False
+_tracked_schema = None
+_norowid = False
+
+
+class FencedError(RuntimeError):
+    pass
+
+
+def _reset_tracking() -> None:
+    """بعد از باز شدن دیتابیس: اولین همگام‌سازی همیشه Snapshot کامل است."""
+    global _manifest, _manifest_mid, _tracked_schema
+    _manifest = _manifest_mid = _tracked_schema = None
+    _conn.execute("PRAGMA recursive_triggers=ON")       # تا حذفِ ناشی از REPLACE هم ثبت شود
+    _conn.execute("CREATE TEMP TABLE _dirty(seq INTEGER PRIMARY KEY AUTOINCREMENT, tbl TEXT, rid INTEGER)")
+
+
+def _schema_version() -> int:
+    return _conn.execute("PRAGMA schema_version").fetchone()["schema_version"]
+
+
+def _install_triggers() -> None:
+    global _tracked_schema, _norowid
+    with _lock:
+        if _tracked_schema == _schema_version():
+            return
+        _norowid = False
+        for t in table_names():
+            try:
+                _conn.execute(f'SELECT rowid FROM "{t}" LIMIT 0')
+            except sqlite3.OperationalError:            # WITHOUT ROWID ⇒ همیشه Snapshot کامل
+                _norowid = True
+                continue
+            for op, refs in (("INSERT", ("NEW",)), ("UPDATE", ("OLD", "NEW")), ("DELETE", ("OLD",))):
+                body = "".join(f"INSERT INTO _dirty(tbl,rid) VALUES('{t}',{r}.rowid);" for r in refs)
+                _conn.execute(f'CREATE TEMP TRIGGER IF NOT EXISTS "_tr_{op}_{t}" '
+                              f'AFTER {op} ON main."{t}" BEGIN {body} END')
+        _tracked_schema = _schema_version()
+
+
+def _last_seq() -> int:
+    return _conn.execute("SELECT COALESCE(MAX(seq),0) AS n FROM _dirty").fetchone()["n"]
+
+
+def is_dirty() -> bool:
+    with _lock:
+        if _conn is None or _fenced:
+            return False
+        return _manifest is None or _tracked_schema != _schema_version() or _last_seq() > 0
+
+
+def _build_delta(upto: int, include_secrets: bool) -> bytes:
+    plain = sqlite3.connect(_path, timeout=5)           # بدون converter، مقدارها خام خوانده می‌شوند
+    try:
+        keys = _conn.execute("SELECT DISTINCT tbl, rid FROM _dirty WHERE seq<=?", (upto,)).fetchall()
+        changes = []
+        for k in keys:
+            cur = plain.execute(f'SELECT rowid AS "__rid", * FROM "{k["tbl"]}" WHERE rowid=?', (k["rid"],))
+            row = cur.fetchone()
+            data = None
+            if row is not None:
+                data = dict(zip([d[0] for d in cur.description][1:], row[1:]))
+                if (k["tbl"] == "settings" and not include_secrets
+                        and "cookie" in str(data.get("setting_key", "")).lower()):
+                    data["setting_value"] = ""
+                data = {c: {"__b64__": base64.b64encode(v).decode()} if isinstance(v, bytes) else v
+                        for c, v in data.items()}
+            changes.append([k["tbl"], k["rid"], data])
+        return gzip.compress(json.dumps(changes, ensure_ascii=False).encode("utf-8"))
+    finally:
+        plain.close()
+
+
+def _send_file(bot, chat_id, path: str, name: str) -> list:
+    size = os.path.getsize(path)
+    if size > DOWNLOAD_MAX_BYTES:
+        raise RuntimeError("فایل بزرگ‌تر از سقف دانلود Bot API است")
+    with open(path, "rb") as fh:
+        digest = hashlib.sha256(fh.read()).hexdigest()[:24]
+        fh.seek(0)
+        sent = bot.send_document(chat_id, fh, visible_file_name=name, disable_notification=True)
+    return [sent.message_id, sent.document.file_id, digest]
+
+
+def _delete(bot, chat_id, mid) -> None:
+    try:
+        bot.delete_message(chat_id, mid)
+    except Exception:
+        pass
+
+
+def _check_owner(bot, chat_id) -> bool:
+    """False ← پین دیگر Manifest نیست (باید دوباره ساخته شود). نسخهٔ دیگر ⇒ FencedError."""
+    global _fenced
+    text = getattr(getattr(bot.get_chat(chat_id), "pinned_message", None), "text", None) or ""
+    if not text.startswith(_MAGIC):
+        return False
+    if json.loads(text[len(_MAGIC):])["w"] != _writer:
+        _fenced = True
+        raise FencedError("نسخهٔ دیگری از ربات بکاپ را در دست گرفته؛ این نسخه دیگر چیزی نمی‌نویسد")
+    return True
+
+
+def sync(bot, chat_id, force_full: bool = False, include_secrets: bool = False, bookkeeping=None) -> str:
+    """یک Delta (یا Snapshot کامل) آپلود و Manifest را به‌روز می‌کند. هم‌زمان صدا زده نشود."""
+    global _manifest, _manifest_mid, _full_at
+    if _fenced:
+        raise FencedError("این نسخه کنار گذاشته شده است")
+    old = _manifest
+    owned = old is not None and _check_owner(bot, chat_id)
+    folder = None
+    try:
+        with _lock:
+            full = (force_full or not owned or _norowid or _tracked_schema != _schema_version()
+                    or len(old["d"]) >= _MAX_DELTAS or time.time() - _full_at >= _FULL_EVERY_SEC)
+            _install_triggers()
+            upto = _last_seq()
+            if full:
+                folder, path, check = snapshot(include_secrets)
+                if check != "ok":
+                    raise RuntimeError(f"quick_check: {check}")
+            else:
+                folder = tempfile.mkdtemp(prefix="bot_delta_")
+                path = os.path.join(folder, "delta.json.gz")
+                with open(path, "wb") as fh:
+                    fh.write(_build_delta(upto, include_secrets))
+        size = os.path.getsize(path)
+        entry = _send_file(bot, chat_id, path, "snap.db.gz" if full else "delta.json.gz")
+        if full:
+            older = (old["o"] + [old["s"][0]]) if old else []
+            new = {"w": _writer, "s": entry, "d": [], "o": older[-(_KEEP_SNAPSHOTS - 1):]}
+        else:
+            new = dict(old, d=old["d"] + [entry])
+        text = _MAGIC + json.dumps(new, separators=(",", ":"))
+        if len(text) > 4096:
+            raise RuntimeError("Manifest از ۴۰۹۶ کاراکتر بیشتر شد")
+        if full:
+            # پیام تازه، چون getChat جدیدترین پیامِ پین‌شده را برمی‌گرداند
+            mid = bot.send_message(chat_id, text, parse_mode="", disable_notification=True).message_id
+            bot.pin_chat_message(chat_id, mid, disable_notification=True)
+            if _manifest_mid:
+                _delete(bot, chat_id, _manifest_mid)
+            _manifest_mid, _full_at = mid, time.time()
+        else:
+            bot.edit_message_text(text, chat_id, _manifest_mid, parse_mode="")
+        _manifest = new
+        with _lock:
+            _conn.execute("DELETE FROM _dirty WHERE seq<=?", (upto,))
+            if bookkeeping:                             # ثبتِ خودِ بکاپ نباید Delta تازه بسازد
+                mark = _last_seq()
+                bookkeeping()
+                _conn.execute("DELETE FROM _dirty WHERE seq>?", (mark,))
+        if full and old:
+            for mid in [d[0] for d in old["d"]] + [m for m in older if m not in new["o"]]:
+                _delete(bot, chat_id, mid)
+        return f"{'Snapshot' if full else 'Delta'} {size / 1024:.0f}KB"
+    finally:
+        if folder:
+            shutil.rmtree(folder, ignore_errors=True)
+
+
+def _fetch(bot, entry) -> bytes:
+    raw = bot.download_file(bot.get_file(entry[1]).file_path)
+    if hashlib.sha256(raw).hexdigest()[:24] != entry[2]:
+        raise RestoreError("فایل بکاپ خراب است (هش نمی‌خواند)")
+    return gzip.decompress(raw)
+
+
+def _restore_manifest(bot, m: dict, path: str) -> str:
+    tmp = path + ".restore"
+    with open(tmp, "wb") as fh:
+        fh.write(_fetch(bot, m["s"]))
+    c = sqlite3.connect(tmp, isolation_level=None)      # foreign_keys پیش‌فرض خاموش است
+    try:
+        for entry in m["d"]:
+            changes = json.loads(_fetch(bot, entry).decode("utf-8"))
+            c.execute("BEGIN")
+            for t, rid, _ in changes:                   # اول همهٔ حذف‌ها تا تداخل unique پیش نیاید
+                c.execute(f'DELETE FROM "{t}" WHERE rowid=?', (rid,))
+            for t, rid, data in changes:
+                if data is None:
+                    continue
+                cols = ["rowid"] + [k for k in data]
+                vals = [rid] + [_fix_value(v) for v in data.values()]
+                names = ",".join(f'"{k}"' if k != "rowid" else k for k in cols)
+                c.execute(f'INSERT OR REPLACE INTO "{t}" ({names}) VALUES ({",".join("?" * len(vals))})', vals)
+            c.execute("COMMIT")
+        if c.execute("PRAGMA quick_check").fetchone()[0] != "ok":
+            raise RestoreError("دیتابیس بازسازی‌شده سالم نیست")
+    finally:
+        c.close()
+    for suffix in ("-wal", "-shm"):
+        if os.path.exists(path + suffix):
+            os.unlink(path + suffix)
+    os.replace(tmp, path)
+    return f"Snapshot + {len(m['d'])} Delta"

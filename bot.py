@@ -8927,9 +8927,9 @@ DATABASE_URL = os.environ.get("DATABASE_URL", "")     # فقط برای پنها
 _backup_chat_raw = (os.environ.get("BACKUP_CHAT_ID", "") or "").strip()
 BACKUP_CHAT_ID = int(_backup_chat_raw) if _backup_chat_raw.lstrip("-").isdigit() else (_backup_chat_raw or ADMIN_ID)
 try:
-    BACKUP_INTERVAL_SEC = max(60, int(os.environ.get("BACKUP_INTERVAL_SEC", "600") or 600))
+    BACKUP_INTERVAL_SEC = max(15, int(os.environ.get("BACKUP_INTERVAL_SEC", "30") or 30))
 except ValueError:
-    BACKUP_INTERVAL_SEC = 600
+    BACKUP_INTERVAL_SEC = 30
 
 # ── سرور لوکال Bot API تلگرام (اختیاری) ──
 # حالت خودکار (هاست‌های بدون داکر): AUTO_LOCAL_SERVER=1 → ربات خودش فایل اجرایی telegram-bot-api
@@ -41576,47 +41576,21 @@ def _db_backup_warn_owner(text: str) -> None:
 
 
 def run_db_backup(force: bool = False, wait: float = 0) -> tuple[bool, str]:
-    """force=False ← فقط اگر دیتابیس تغییر کرده باشد. خروجی: (موفق؟، پیام)."""
+    """force=True ← Snapshot کامل؛ وگرنه فقط تغییرات (Delta). خروجی: (موفق؟، پیام)."""
     if not force and not _sdb.is_dirty():
         return False, "تغییری نبود"
     if not _db_backup_lock.acquire(timeout=wait):
         return False, "یک بکاپ دیگر در حال اجراست"
-    folder = None
     try:
-        token = _sdb.total_changes()
-        folder, path, check = _sdb.snapshot(_DB_BACKUP_INCLUDE_SECRETS)
-        size = os.path.getsize(path)
-        _db_backup_state.update(check=check, size=size)
-        if check != "ok":
-            _db_backup_warn_owner(f"quick_check ناموفق بود ({check[:100]})؛ ارسال نشد.")
-            return False, f"quick_check: {check}"
-        if size > _sdb.DOWNLOAD_WARN_BYTES:
-            _db_backup_warn_owner(f"حجم فایل {size / 1048576:.1f}MB است؛ سقف دانلود Bot API حدود 20MB است.")
-            if size > _sdb.DOWNLOAD_MAX_BYTES and not telebot.apihelper.API_URL:
-                return False, "فایل قابل بازیابی نیست؛ پین قبلی دست‌نخورده ماند"
         now = datetime.now(TEHRAN_TZ)
-        with open(path, "rb") as fh:
-            sent = bot.send_document(
-                BACKUP_CHAT_ID, fh, visible_file_name="bot_backup.db.gz", disable_notification=True,
-                caption=html.escape(f"💾 بکاپ SQLite — {now.strftime('%Y-%m-%d %H:%M')} | {size / 1024:.0f}KB"))
-        # اگر پین نشود، استارت بعدی این فایل را پیدا نمی‌کند ⇒ بکاپ ناموفق حساب می‌شود
-        bot.pin_chat_message(BACKUP_CHAT_ID, sent.message_id, disable_notification=True)
-        mids = [x for x in (get_setting(DB_BACKUP_MIDS_KEY, "") or "").split(",") if x.isdigit()]
-        mids.append(str(sent.message_id))
-        keep, old = mids[-_DB_BACKUP_KEEP:], mids[:-_DB_BACKUP_KEEP]
-        info = f"{size / 1024:.0f}KB"
 
         def _book():
-            set_setting(DB_BACKUP_MIDS_KEY, ",".join(keep))
             set_setting(DB_BACKUP_LAST_TS_KEY, now.strftime("%Y-%m-%d %H:%M"))
-            set_setting(DB_BACKUP_LAST_INFO_KEY, info)
+            set_setting(DB_BACKUP_LAST_INFO_KEY, "OK")
 
-        _sdb.mark_clean(token, _book)
-        for mid in old:
-            try:
-                bot.delete_message(BACKUP_CHAT_ID, int(mid))
-            except Exception:
-                pass
+        info = _sdb.sync(bot, BACKUP_CHAT_ID, force_full=force,
+                         include_secrets=_DB_BACKUP_INCLUDE_SECRETS, bookkeeping=_book)
+        _db_backup_state.update(check="ok")
         logger.info(f"[BACKUP] OK — {info}")
         return True, info
     except Exception as e:
@@ -41624,8 +41598,6 @@ def run_db_backup(force: bool = False, wait: float = 0) -> tuple[bool, str]:
         return False, _fs_safe_err(e)
     finally:
         _db_backup_lock.release()
-        if folder:
-            shutil.rmtree(folder, ignore_errors=True)
 
 
 def db_backup_job():
@@ -41703,7 +41675,7 @@ def build_dbbackup_text() -> str:
     last_info = get_setting(DB_BACKUP_LAST_INFO_KEY, "") or "—"
     return (
         "💾 <b>بکاپ دیتابیس (SQLite)</b>\n\n"
-        f"هر <b>{BACKUP_INTERVAL_SEC // 60}</b> دقیقه اگر تغییری باشد، و هنگام خاموشی.\n\n"
+        f"هر <b>{BACKUP_INTERVAL_SEC}</b> ثانیه اگر تغییری باشد، و هنگام خاموشی.\n\n"
         f"آخرین بکاپ: <b>{html.escape(last_ts)}</b>\n"
         f"حجم فشرده: {html.escape(last_info)}\n"
         f"quick_check: {html.escape(str(_db_backup_state['check']))}"
