@@ -188,16 +188,13 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-import psycopg2
-import psycopg2.extensions
-import psycopg2.extras
+import db as _sdb                        # SQLite لوکال (db.py)
 from cachetools import TTLCache          # زود بالا آورده می‌شود: پایین‌تر در ماژول استفاده می‌شود
 from urllib.parse import urlparse
 import telebot
 from telebot import types
 from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton
 from dotenv import load_dotenv, dotenv_values, find_dotenv
-from dbutils.pooled_db import PooledDB
 from apscheduler.schedulers.background import BackgroundScheduler
 import requests
 
@@ -8925,12 +8922,14 @@ ADMIN_ID = int(_require_env("ADMIN_ID"))
 API_PORT = int(os.environ.get("PORT") or os.environ.get("API_PORT") or 8765)
 API_HOST = os.environ.get("API_HOST", "0.0.0.0")
 
-# PostgreSQL (Neon) — فقط یک متغیر: DATABASE_URL (مثال در .env.example)
-DATABASE_URL = _require_env("DATABASE_URL")
+# دیتابیس: SQLite لوکال (SQLITE_PATH) + بکاپ پین‌شده در تلگرام. DATABASE_URL دیگر لازم نیست.
+DATABASE_URL = os.environ.get("DATABASE_URL", "")     # فقط برای پنهان‌ماندن در خروجی‌ها
+_backup_chat_raw = (os.environ.get("BACKUP_CHAT_ID", "") or "").strip()
+BACKUP_CHAT_ID = int(_backup_chat_raw) if _backup_chat_raw.lstrip("-").isdigit() else (_backup_chat_raw or ADMIN_ID)
 try:
-    DB_NAME = (urlparse(DATABASE_URL).path or "/").lstrip("/") or "postgres"
-except Exception:
-    DB_NAME = "postgres"
+    BACKUP_INTERVAL_SEC = max(60, int(os.environ.get("BACKUP_INTERVAL_SEC", "600") or 600))
+except ValueError:
+    BACKUP_INTERVAL_SEC = 600
 
 # ── سرور لوکال Bot API تلگرام (اختیاری) ──
 # حالت خودکار (هاست‌های بدون داکر): AUTO_LOCAL_SERVER=1 → ربات خودش فایل اجرایی telegram-bot-api
@@ -11898,6 +11897,15 @@ def _cv_filter(m):
     return parsed[0] == "menu" or (parsed[0] == "stk") == (src["kind"] == "image")
 
 
+@bot.message_handler(commands=["backup"], func=lambda m: bool(m.from_user) and m.from_user.id == ADMIN_ID)
+def handle_backup_cmd(m):
+    def _work():
+        ok, info = run_db_backup(force=True, wait=30)
+        text = build_dbbackup_text() + ("" if ok else f"\n\n⚠️ {html.escape(str(info))}")
+        bot.reply_to(m, text, parse_mode="HTML")
+    threading.Thread(target=_work, name="backup-cmd", daemon=True).start()
+
+
 @bot.message_handler(func=_cv_filter, content_types=["text", "photo", "document", "animation"])
 def handle_convert_cmd(m):
     _act, sec = _cv_parse(m.text or m.caption)
@@ -12278,167 +12286,10 @@ if LOCAL_API_URL:
 # DB — context-manager based
 # ============================================================
 
-_db_pool = None
-_db_pool_lock = threading.Lock()
-
-
-# bool پایتون → 0/1 تا روی ستون‌های SMALLINT (جایگزین TINYINT(1) قدیمی) خطای نوع نده
-psycopg2.extensions.register_adapter(
-    bool, lambda b: psycopg2.extensions.AsIs("1" if b else "0")
-)
-
-_DB_TIMEZONE = os.environ.get("DB_TIMEZONE", "Asia/Tehran")
-
-
-class _AutoCommitConnection(psycopg2.extensions.connection):
-    """اتصال با autocommit (مثل رفتار قبلی) و ساعت سشن = تهران (برای NOW() و DEFAULT CURRENT_TIMESTAMP)."""
-
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        self.autocommit = True
-        with self.cursor() as _c:
-            _c.execute("SET TIME ZONE %s", (_DB_TIMEZONE,))
-
-
-def _get_db_pool() -> PooledDB:
-    """استخر اتصال PostgreSQL — mincached=2 تا همیشه چند کانکشن گرم و آماده باشد."""
-    global _db_pool
-    if _db_pool is None:
-        with _db_pool_lock:
-            if _db_pool is None:
-                logger.info(
-                    "[DB] connecting to PostgreSQL (%s) ...", DB_NAME,
-                )
-                try:
-                    _db_pool = PooledDB(
-                        creator=psycopg2,
-                        maxconnections=30,
-                        mincached=2,
-                        maxcached=10,
-                        maxshared=0,
-                        blocking=True,
-                        dsn=DATABASE_URL,
-                        connection_factory=_AutoCommitConnection,
-                        cursor_factory=psycopg2.extras.RealDictCursor,
-                        connect_timeout=10,
-                        keepalives=1,
-                        keepalives_idle=30,
-                        keepalives_interval=10,
-                        keepalives_count=3,
-                    )
-                    _test = _db_pool.connection()
-                    _test.close()
-                    logger.info(
-                        "[DB] connection pool OK (mincached=2, maxconnections=30)"
-                    )
-                except Exception as e:
-                    logger.critical(
-                        "[DB] FAILED PostgreSQL connect db=%s | error=%s | "
-                        "check .env DATABASE_URL and network",
-                        DB_NAME, e,
-                    )
-                    raise
-    return _db_pool
-
-@contextmanager
-def db_conn():
-    pool = _get_db_pool()
-    conn = pool.connection()
-    try:
-        yield conn
-    finally:
-        try:
-            conn.close()  # برگرداندن به استخر
-        except Exception:
-            pass
-
-
-@contextmanager
-def db_cursor():
-    with db_conn() as conn:
-        with conn.cursor() as c:
-            yield c
-
-
-# جدول‌های خودِ ربات — هر جدولِ دیگری در دیتابیس «اضافه» حساب می‌شود (بازماندهٔ ربات قبلی).
-# فقط برای پاکسازی یک‌باره‌ی پایین استفاده می‌شود.
-_BOT_OWN_TABLES = frozenset({
-    "users", "groups_list", "settings", "force_join_channels", "fj_users", "fj_groups",
-    "pred_users", "pred_daily", "pred_groups", "pred_bonus", "posted_news",   # جدول‌های قدیمی (دیگر ساخته نمی‌شوند؛ فقط از پاکسازی خودکار محافظت می‌شوند)
-    "api_clients",
-    "bot_meta", "help_buttons",
-    "user_personality", "personality_activity",     # جدول‌های قدیمیِ قابلیت حذف‌شدهٔ /شخصیت (دیگر استفاده نمی‌شوند؛ فقط از پاکسازی خودکار محافظت می‌شوند)
-    "user_ai_profile",                              # قابلیت «تنظیم پرامپت شخصی»
-    "group_messages",                               # حافظهٔ 24 ساعتهٔ گروه‌ها برای هوش مصنوعی
-    "group_seen_users", "group_pp_nudge",           # منشن روزانهٔ «تنظیم پرامپت شخصی» در گروه‌ها
-    "enf_allow", "enf_events", "enf_chat_cfg",      # کنترلر اجرایی امنیت (فایل‌های تأییدشده / رویدادها / تنظیم گروه)
-    "gif_library", "gif_channels",                  # کتابخانهٔ گیف برای پاسخ با گیف
-    "najva_msgs",                                   # نجوا (پیام مخفی گروه)
-    "saved_memories",                               # حافظهٔ دائمی گروه (/سیو — ذخیرهٔ پیام با تحلیل هوش مصنوعی)
-    "img_prompts", "bot_muted", "img_daily_usage", "img_originals",                                  # پرامپت انگلیسیِ عکس‌های ساخته‌شده (برای ادیت با ریپلای، حتی بعد از ری‌استارت)
-    "pv_ai_usage",                           # سهمیهٔ روزانهٔ هوش مصنوعی در پیوی
-    "group_owner_cache",                     # صاحبِ گروه (برای سطح عادی/پرمیومِ سقفِ /سیو — مدیریت محدودیت‌ها)
-    "mailbox_letters",                       # صندوق نامه‌ها (نامه/نظر/درخواست کاربران برای مالک)
-})
-_FIRST_CLEANUP_KEY = "first_db_cleanup_done"
-
-
-def _first_run_db_cleanup():
-    """پاکسازی یک‌باره — **پیش‌فرض خاموش**. روی دیتابیس مشترک/Neon خطرناک است چون هر جدولِ
-    ناشناس را DROP و دادهٔ جدول‌های ربات را TRUNCATE می‌کند. فقط اگر در .env صریحاً
-    DB_FIRST_CLEANUP=1 بگذاری اجرا می‌شود؛ بعدش در bot_meta نشانه ثبت می‌شود و دیگر تکرار نمی‌شود."""
-    if os.environ.get("DB_FIRST_CLEANUP", "0").strip().lower() not in ("1", "true", "yes", "on"):
-        return
-    with db_conn() as conn:
-        with conn.cursor() as c:
-            c.execute(
-                "CREATE TABLE IF NOT EXISTS bot_meta ("
-                "meta_key VARCHAR(64) PRIMARY KEY, meta_value VARCHAR(255), "
-                "updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)"
-            )
-            c.execute("SELECT meta_value FROM bot_meta WHERE meta_key=%s", (_FIRST_CLEANUP_KEY,))
-            if c.fetchone():
-                return  # قبلاً انجام شده
-            logger.warning("[DB-CLEANUP] اولین اجرا — حذف جدول‌های اضافه و پاک‌کردن داده‌ها ...")
-            c.execute(
-                "SELECT table_name AS t, table_type AS ty FROM information_schema.tables "
-                "WHERE table_schema = current_schema()"
-            )
-            rows = c.fetchall() or []
-            dropped, wiped, failed = [], [], []
-            for r in rows:
-                name = r["t"]
-                qname = '"' + str(name).replace('"', '""') + '"'
-                is_view = (r["ty"] or "").upper() == "VIEW"
-                try:
-                    if name not in _BOT_OWN_TABLES:
-                        c.execute(f"DROP {'VIEW' if is_view else 'TABLE'} IF EXISTS {qname} CASCADE")
-                        dropped.append(name)
-                    elif name != "bot_meta" and not is_view:
-                        c.execute(f"TRUNCATE TABLE {qname} CASCADE")
-                        wiped.append(name)
-                except Exception as e:
-                    failed.append(f"{name}: {e}")
-            # نشانه حتی با خطای جزئی ثبت می‌شود تا در استارت‌های بعد دادهٔ تازه هرگز پاک نشود
-            c.execute(
-                "INSERT INTO bot_meta (meta_key, meta_value) VALUES (%s, %s) "
-                "ON CONFLICT (meta_key) DO UPDATE SET meta_value=EXCLUDED.meta_value",
-                (_FIRST_CLEANUP_KEY, datetime.now().strftime("%Y-%m-%d %H:%M:%S")),
-            )
-            logger.warning(
-                f"[DB-CLEANUP] تمام شد — جدول اضافهٔ حذف‌شده ({len(dropped)}): {', '.join(dropped) or '—'} | "
-                f"جدول خالی‌شده ({len(wiped)}): {', '.join(wiped) or '—'}"
-            )
-            for f in failed:
-                logger.error(f"[DB-CLEANUP] خطا: {f}")
+db_cursor = _sdb.db_cursor
 
 
 def init_db():
-    try:
-        _first_run_db_cleanup()
-    except Exception as e:
-        # شکست پاکسازی نباید ربات را از کار بیندازد؛ نشانه ثبت نشده پس استارت بعد دوباره تلاش می‌کند
-        logger.error(f"[DB-CLEANUP] اجرا نشد: {e}", exc_info=True)
     with db_cursor() as c:
         c.execute("""
             CREATE TABLE IF NOT EXISTS users (
@@ -12534,8 +12385,7 @@ def init_db():
         ):
             try:
                 c.execute(
-                    "SELECT 1 FROM information_schema.columns "
-                    "WHERE table_schema = current_schema() AND table_name = 'help_buttons' AND column_name = %s",
+                    "SELECT 1 FROM pragma_table_info('help_buttons') WHERE name = %s",
                     (_col,),
                 )
                 if not c.fetchone():
@@ -12695,7 +12545,7 @@ def init_db():
         try:
             # حفظ سفارشی‌سازی قبلیِ سازگار با بازه‌های جدید (10، 11، 12) در اولین مهاجرت
             c.execute(
-                "UPDATE groups_list SET schedule_times=CONCAT(LPAD(schedule_hour::text,2,'0'),':00') "
+                "UPDATE groups_list SET schedule_times=printf('%02d:00', schedule_hour) "
                 "WHERE schedule_hour IN (10,11,12) AND schedule_times='12:00'"
             )
         except Exception:
@@ -12904,9 +12754,7 @@ def init_db():
                        ("rb_tries", "INTEGER NOT NULL DEFAULT 0")):
         try:
             with db_cursor() as c2:
-                c2.execute("SET lock_timeout = '5s'")
                 c2.execute(f"ALTER TABLE gif_library ADD COLUMN IF NOT EXISTS {_col} {_ddl}")
-                c2.execute("SET lock_timeout = 0")
         except Exception as _e_alt:
             logger.warning(f"[DB] افزودن ستون gif_library.{_col} نشد (ادامه می‌دهیم): {_e_alt}")
     logger.info("DB initialized")
@@ -28005,7 +27853,8 @@ def _ai_leak_secrets() -> list:
     except Exception:
         pass
     try:
-        vals.add(str(DATABASE_URL))
+        if DATABASE_URL:
+            vals.add(str(DATABASE_URL))
         _pw = urlparse(str(DATABASE_URL)).password
         if _pw:
             vals.add(str(_pw))
@@ -40688,7 +40537,7 @@ def extend_api_client(name: str, days: int = 30) -> dict | None:
         with db_cursor() as c:
             c.execute(
                 """UPDATE api_clients
-                   SET expire_at = GREATEST(expire_at, LOCALTIMESTAMP) + make_interval(days => %s),
+                   SET expire_at = datetime(max(expire_at, LOCALTIMESTAMP), '+' || %s || ' days'),
                        is_active = 1
                    WHERE client_name = %s""",
                 (days, name.strip()),
@@ -41646,25 +41495,11 @@ def set_db_quota_mb(mb: float):
 
 
 def _get_db_size_info() -> dict:
-    """حجم واقعی جدول‌ها (داده + ایندکس) در اسکیمای جاری PostgreSQL."""
+    """حجم فایل SQLite و تعداد ردیف‌ها."""
     try:
-        with db_cursor() as c:
-            c.execute(
-                "SELECT "
-                "ROUND((COALESCE(SUM(pg_total_relation_size(c.oid)), 0) / 1024.0 / 1024.0)::numeric, 2) AS mb, "
-                "COUNT(*) AS n_tables, "
-                "COALESCE(SUM(GREATEST(c.reltuples, 0)), 0)::bigint AS n_rows "
-                "FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
-                "WHERE n.nspname = current_schema() AND c.relkind = 'r'"
-            )
-            row = c.fetchone() or {}
-        return {
-            "mb": float(row.get("mb") or 0),
-            "n_tables": int(row.get("n_tables") or 0),
-            "n_rows": int(row.get("n_rows") or 0),
-        }
+        return _sdb.size_info()
     except Exception as e:
-        logger.error(f"[DBMEM] size query failed: {e}")
+        logger.warning(f"[DB] size info: {e}")
         return {"mb": 0.0, "n_tables": 0, "n_rows": 0}
 
 
@@ -41713,275 +41548,170 @@ def admin_dbmem_keyboard() -> InlineKeyboardMarkup:
 
 
 # ============================================================
-# بکاپ خودکار دیتابیس — ساعت 00:00 و 12:00 (به وقت تهران)
-# فایل gzip شدهٔ JSON از همهٔ جدول‌های مهم (همهٔ ستون‌ها و ردیف‌ها) به پیوی مالک ربات
-# فرستاده و پین می‌شود؛ بعد از ارسال و پین موفقِ فایل جدید، پیام بکاپ قبلی پاک می‌شود
-# (اگر ارسال شکست بخورد، بکاپ قبلی دست‌نخورده می‌ماند).
-# جدول‌های موقت/حجیم (پیام‌های گروه و ...) عمداً بکاپ نمی‌شوند.
-# بازگردانی: python bot.py --restore فایل.json.gz  (تابع restore_db_backup پایین‌تر)
+# بکاپ دیتابیس SQLite → فایل bot_backup.db.gz در BACKUP_CHAT_ID (پیش‌فرض: پیوی مالک) و پین
+# فقط وقتی دیتابیس تغییر کرده، هر BACKUP_INTERVAL_SEC ثانیه و هنگام خاموشی تمیز.
+# چند بکاپ آخر نگه داشته می‌شوند؛ بکاپ JSON قدیمی هیچ‌وقت پاک نمی‌شود.
 # ============================================================
-DB_BACKUP_ON_KEY = "db_backup_on"
-DB_BACKUP_LAST_MID_KEY = "db_backup_last_mid"
 DB_BACKUP_LAST_TS_KEY = "db_backup_last_ts"
 DB_BACKUP_LAST_INFO_KEY = "db_backup_last_info"
-# جدول‌هایی که بکاپ نمی‌شوند (حافظهٔ موقت 24 ساعتهٔ گروه‌ها، شمارندهٔ روزانه، منشن روزانه، ...)
-_DB_BACKUP_SKIP = frozenset({
-    "group_messages", "img_daily_usage", "group_pp_nudge", "group_seen_users", "img_prompts",
-    "pv_ai_usage",
-})
-_DB_BACKUP_MAX_BYTES = 49 * 1024 * 1024     # سقف ارسال فایل توسط ربات در تلگرام ≈ 50MB
+DB_BACKUP_MIDS_KEY = "db_backup_mids"
+_DB_BACKUP_KEEP = 5
 _db_backup_lock = threading.Lock()
+_db_backup_state = {"check": "—", "size": 0, "warned_at": 0.0}
 
-
-def _db_backup_enabled() -> bool:
-    return (get_setting(DB_BACKUP_ON_KEY, "0") or "0").strip() == "1"
-
-
-def _db_backup_json_default(o):
-    if isinstance(o, (bytes, bytearray, memoryview)):
-        return {"__b64__": _b64.b64encode(bytes(o)).decode("ascii")}
-    if hasattr(o, "isoformat"):
-        return o.isoformat(sep=" ") if isinstance(o, datetime) else o.isoformat()
-    return str(o)       # Decimal، UUID و ...
-
-
-# کوکی‌های نشست (مثل flow_cookies) در بکاپی که به تلگرام فرستاده می‌شود نباید باشند؛
-# DB_BACKUP_INCLUDE_SECRETS=1 رفتار قبلی (شامل‌کردن) را برمی‌گرداند.
+# کوکی‌های نشست پیش‌فرض داخل فایل ارسالی به تلگرام خالی می‌شوند؛
+# DB_BACKUP_INCLUDE_SECRETS=1 آن‌ها را هم نگه می‌دارد.
 _DB_BACKUP_INCLUDE_SECRETS = (os.environ.get("DB_BACKUP_INCLUDE_SECRETS", "") or "").strip() == "1"
 
 
-def _db_backup_is_secret_setting(key) -> bool:
-    return "cookie" in str(key or "").lower()
-
-
-def _db_backup_build_file() -> tuple[str, dict]:
-    """همهٔ جدول‌های اسکیمای جاری (به‌جز _DB_BACKUP_SKIP) را در یک فایل .json.gz می‌نویسد.
-    خروجی: (مسیر فایل موقت، خلاصه {table: rows}). تکه‌تکه می‌خواند تا رم زیاد نگیرد."""
-    import gzip, tempfile
-    summary: dict = {}
-    tmp = tempfile.NamedTemporaryFile(prefix="nokhod_backup_", suffix=".json.gz", delete=False)
-    tmp_path = tmp.name
-    tmp.close()
+def _db_backup_warn_owner(text: str) -> None:
+    logger.warning(f"[BACKUP] {text}")
+    if time.time() - _db_backup_state["warned_at"] < 6 * 3600:
+        return
+    _db_backup_state["warned_at"] = time.time()
     try:
-        with gzip.open(tmp_path, "wt", encoding="utf-8", compresslevel=6) as gz:
-            now_s = datetime.now(TEHRAN_TZ).strftime("%Y-%m-%d %H:%M:%S")
-            gz.write('{"format":"nokhod-backup-v1","created_at":%s,"tables":{'
-                     % json.dumps(now_s))
-            with db_cursor() as c:
-                c.execute(
-                    "SELECT table_name AS t FROM information_schema.tables "
-                    "WHERE table_schema = current_schema() AND table_type = 'BASE TABLE' "
-                    "ORDER BY table_name"
-                )
-                tables = [r["t"] for r in (c.fetchall() or []) if r["t"] not in _DB_BACKUP_SKIP]
-            first_t = True
-            for t in tables:
-                qname = '"' + str(t).replace('"', '""') + '"'
-                with db_cursor() as c:
-                    c.execute(
-                        "SELECT column_name AS n FROM information_schema.columns "
-                        "WHERE table_schema = current_schema() AND table_name = %s "
-                        "ORDER BY ordinal_position", (t,))
-                    cols = [r["n"] for r in (c.fetchall() or [])]
-                if not first_t:
-                    gz.write(",")
-                first_t = False
-                gz.write('%s:{"columns":%s,"rows":[' % (json.dumps(t), json.dumps(cols)))
-                n_rows, offset, first_r = 0, 0, True
-                while True:
-                    with db_cursor() as c:
-                        c.execute(f"SELECT * FROM {qname} ORDER BY ctid LIMIT 2000 OFFSET %s", (offset,))
-                        batch = c.fetchall() or []
-                    if not batch:
-                        break
-                    for row in batch:
-                        if not first_r:
-                            gz.write(",")
-                        first_r = False
-                        _vals = [row[k] for k in cols]
-                        if (t == "settings" and not _DB_BACKUP_INCLUDE_SECRETS
-                                and "setting_key" in cols and "setting_value" in cols
-                                and _db_backup_is_secret_setting(row["setting_key"])):
-                            _vals[cols.index("setting_value")] = ""
-                        gz.write(json.dumps(_vals, default=_db_backup_json_default,
-                                            ensure_ascii=False))
-                        n_rows += 1
-                    offset += len(batch)
-                    if len(batch) < 2000:
-                        break
-                gz.write("]}")
-                summary[t] = n_rows
-            gz.write("}}")
-        return tmp_path, summary
+        bot.send_message(ADMIN_ID, html.escape(f"⚠️ بکاپ دیتابیس: {text}"))
     except Exception:
-        try:
-            os.unlink(tmp_path)
-        except Exception:
-            pass
-        raise
+        pass
 
 
-def run_db_backup(force: bool = False) -> tuple[bool, str]:
-    """بکاپ می‌گیرد، به پیوی ADMIN_ID می‌فرستد، پین می‌کند و پیام قبلی را پاک می‌کند.
-    force=False ← فقط اگر سوییچ پنل روشن باشد (برای زمان‌بند). خروجی: (موفق؟، پیام)."""
-    if not force and not _db_backup_enabled():
-        return False, "off"
-    if not _db_backup_lock.acquire(blocking=False):
+def run_db_backup(force: bool = False, wait: float = 0) -> tuple[bool, str]:
+    """force=False ← فقط اگر دیتابیس تغییر کرده باشد. خروجی: (موفق؟، پیام)."""
+    if not force and not _sdb.is_dirty():
+        return False, "تغییری نبود"
+    if not _db_backup_lock.acquire(timeout=wait):
         return False, "یک بکاپ دیگر در حال اجراست"
-    path = None
+    folder = None
     try:
-        path, summary = _db_backup_build_file()
+        token = _sdb.total_changes()
+        folder, path, check = _sdb.snapshot(_DB_BACKUP_INCLUDE_SECRETS)
         size = os.path.getsize(path)
-        if size > _DB_BACKUP_MAX_BYTES:
-            msg = f"حجم بکاپ ({size / 1048576:.1f}MB) از سقف ارسال تلگرام (50MB) بیشتر است"
-            logger.error(f"[BACKUP] {msg}")
+        _db_backup_state.update(check=check, size=size)
+        if check != "ok":
+            _db_backup_warn_owner(f"quick_check ناموفق بود ({check[:100]})؛ ارسال نشد.")
+            return False, f"quick_check: {check}"
+        if size > _sdb.DOWNLOAD_WARN_BYTES:
+            _db_backup_warn_owner(f"حجم فایل {size / 1048576:.1f}MB است؛ سقف دانلود Bot API حدود 20MB است.")
+            if size > _sdb.DOWNLOAD_MAX_BYTES and not telebot.apihelper.API_URL:
+                return False, "فایل قابل بازیابی نیست؛ پین قبلی دست‌نخورده ماند"
+        now = datetime.now(TEHRAN_TZ)
+        with open(path, "rb") as fh:
+            sent = bot.send_document(
+                BACKUP_CHAT_ID, fh, visible_file_name="bot_backup.db.gz", disable_notification=True,
+                caption=html.escape(f"💾 بکاپ SQLite — {now.strftime('%Y-%m-%d %H:%M')} | {size / 1024:.0f}KB"))
+        # اگر پین نشود، استارت بعدی این فایل را پیدا نمی‌کند ⇒ بکاپ ناموفق حساب می‌شود
+        bot.pin_chat_message(BACKUP_CHAT_ID, sent.message_id, disable_notification=True)
+        mids = [x for x in (get_setting(DB_BACKUP_MIDS_KEY, "") or "").split(",") if x.isdigit()]
+        mids.append(str(sent.message_id))
+        keep, old = mids[-_DB_BACKUP_KEEP:], mids[:-_DB_BACKUP_KEEP]
+        info = f"{size / 1024:.0f}KB"
+
+        def _book():
+            set_setting(DB_BACKUP_MIDS_KEY, ",".join(keep))
+            set_setting(DB_BACKUP_LAST_TS_KEY, now.strftime("%Y-%m-%d %H:%M"))
+            set_setting(DB_BACKUP_LAST_INFO_KEY, info)
+
+        _sdb.mark_clean(token, _book)
+        for mid in old:
             try:
-                bot.send_message(ADMIN_ID, html.escape(f"⚠️ {msg}؛ ارسال نشد. بکاپ قبلی دست‌نخورده ماند."))
+                bot.delete_message(BACKUP_CHAT_ID, int(mid))
             except Exception:
                 pass
-            return False, msg
-        now = datetime.now(TEHRAN_TZ)
-        fname = f"nokhod_backup_{now.strftime('%Y-%m-%d_%H-%M')}.json.gz"
-        total_rows = sum(summary.values())
-        caption = (
-            f"💾 بکاپ دیتابیس — {now.strftime('%Y-%m-%d %H:%M')}\n"
-            f"جدول‌ها: {len(summary)} | ردیف‌ها: {total_rows} | حجم: {size / 1024:.0f}KB\n"
-            "بازگردانی: python bot.py --restore «این فایل»"
-        )
-        with open(path, "rb") as fh:
-            sent = bot.send_document(ADMIN_ID, fh, visible_file_name=fname,
-                                     caption=html.escape(caption))
-        new_mid = sent.message_id
-        try:
-            bot.pin_chat_message(ADMIN_ID, new_mid, disable_notification=True)
-        except Exception as e:
-            logger.warning(f"[BACKUP] پین نشد: {e}")
-        # فقط بعد از ارسال موفق، پیام بکاپ قبلی پاک می‌شود
-        old_mid = (get_setting(DB_BACKUP_LAST_MID_KEY, "") or "").strip()
-        if old_mid.isdigit() and int(old_mid) != new_mid:
-            try:
-                bot.delete_message(ADMIN_ID, int(old_mid))
-            except Exception as e:
-                logger.warning(f"[BACKUP] حذف بکاپ قبلی نشد: {e}")
-        set_setting(DB_BACKUP_LAST_MID_KEY, str(new_mid))
-        set_setting(DB_BACKUP_LAST_TS_KEY, now.strftime("%Y-%m-%d %H:%M"))
-        info = f"{len(summary)} جدول، {total_rows} ردیف، {size / 1024:.0f}KB"
-        set_setting(DB_BACKUP_LAST_INFO_KEY, info)
         logger.info(f"[BACKUP] OK — {info}")
         return True, info
     except Exception as e:
-        logger.error(f"[BACKUP] شکست: {e}", exc_info=True)
-        try:
-            # متنِ خطا escape می‌شود؛ وگرنه هر «<» یا «&» در پیام تلگرام را می‌شکند
-            bot.send_message(ADMIN_ID, html.escape(
-                f"⚠️ بکاپ خودکار دیتابیس ناموفق بود:\n{type(e).__name__}: {str(e)[:300]}"))
-        except Exception:
-            pass
-        return False, f"{type(e).__name__}: {e}"
+        _db_backup_warn_owner(f"ناموفق: {_fs_safe_err(e)}")
+        return False, _fs_safe_err(e)
     finally:
         _db_backup_lock.release()
-        if path:
-            try:
-                os.unlink(path)
-            except Exception:
-                pass
+        if folder:
+            shutil.rmtree(folder, ignore_errors=True)
 
 
 def db_backup_job():
-    """کار زمان‌بند — هر روز 00:00 و 12:00 تهران؛ اگر سوییچ خاموش باشد کاری نمی‌کند."""
     try:
-        run_db_backup(force=False)
+        run_db_backup()
     except Exception as e:
-        logger.error(f"[BACKUP] job: {e}", exc_info=True)
+        logger.error(f"[BACKUP] job: {_fs_safe_err(e)}")
 
 
 def restore_db_backup(path: str, overwrite: bool = False, dry_run: bool = False) -> None:
-    """بازگردانی بکاپ در دیتابیس فعلی (DATABASE_URL). از خط فرمان اجرا می‌شود:
-        python bot.py --restore nokhod_backup_XXXX.json.gz [--overwrite] [--dry-run]
-    مراحل: DATABASE_URL را به دیتابیس جدید بده ← دستور بالا را اجرا کن (جدول‌ها را خودش می‌سازد) ← ربات را عادی اجرا کن.
-    ردیف‌های تکراری رد می‌شوند؛ --overwrite اول جدول‌های موجود در بکاپ را خالی می‌کند."""
+    """وارد کردن بکاپ JSON قدیمی: python bot.py --restore nokhod_backup_XXXX.json.gz [--overwrite] [--dry-run]"""
     import gzip
     with gzip.open(path, "rt", encoding="utf-8") as fh:
         data = json.load(fh)
     if data.get("format") != "nokhod-backup-v1":
         raise SystemExit("فرمت فایل بکاپ ناشناخته است.")
-    tables = data["tables"]
-    print(f"بکاپ ساخته‌شده در: {data.get('created_at')}")
-    for t, d in tables.items():
+    for t, d in data["tables"].items():
         print(f"  {t}: {len(d['rows'])} ردیف")
-    if dry_run:
-        return
-
-    def _fix(v):
-        if isinstance(v, dict) and "__b64__" in v:
-            return psycopg2.Binary(_b64.b64decode(v["__b64__"]))
-        if isinstance(v, (dict, list)):
-            return psycopg2.extras.Json(v)
-        return v
-
-    q = lambda s: '"' + str(s).replace('"', '""') + '"'
-    conn = psycopg2.connect(DATABASE_URL)
-    conn.autocommit = False
-    cur = conn.cursor()
-    try:
-        cur.execute("SELECT table_name FROM information_schema.tables "
-                    "WHERE table_schema = current_schema() AND table_type = 'BASE TABLE'")
-        existing = {r[0] for r in cur.fetchall()}
-        for t, d in tables.items():
-            if t not in existing:
-                print(f"⚠️  جدول {t} در دیتابیس نیست؛ رد شد.")
-                continue
-            cur.execute("SELECT column_name FROM information_schema.columns "
-                        "WHERE table_schema = current_schema() AND table_name = %s", (t,))
-            have = {r[0] for r in cur.fetchall()}
-            idx = [i for i, c in enumerate(d["columns"]) if c in have]
-            cols = [d["columns"][i] for i in idx]
-            if not cols:
-                continue
-            if overwrite:
-                cur.execute(f"TRUNCATE {q(t)} CASCADE")
-            rows = [tuple(_fix(r[i]) for i in idx) for r in d["rows"]]
-            if rows:
-                psycopg2.extras.execute_values(
-                    cur,
-                    f"INSERT INTO {q(t)} ({', '.join(q(c) for c in cols)}) VALUES %s ON CONFLICT DO NOTHING",
-                    rows, page_size=1000,
-                )
-            for c in cols:      # هماهنگ‌کردن شمارندهٔ SERIAL
-                cur.execute("SELECT pg_get_serial_sequence(%s, %s)", (q(t), c))
-                seq = cur.fetchone()[0]
-                if seq:
-                    cur.execute(f"SELECT setval(%s, COALESCE((SELECT MAX({q(c)}) FROM {q(t)}), 0) + 1, false)", (seq,))
-            print(f"✅ {t}: {len(rows)} ردیف")
-        conn.commit()
+    if not dry_run:
+        _sdb.import_tables(data["tables"], overwrite)
         print("بازگردانی تمام شد.")
-    except Exception:
-        conn.rollback()
-        raise
-    finally:
-        conn.close()
+
+
+def _db_prepare_schema() -> None:
+    """همهٔ جدول‌ها، از جمله آن‌هایی که قبلاً هنگام اولین استفاده ساخته می‌شدند."""
+    init_db()
+    if _HAS_NEWS:
+        _nsvc_init(db_cursor, None, None, None, get_all_groups, None)
+    _BM_LOADED[0] = _UPRO_LOADED[0] = _BG_LOADED[0] = False
+    _BM_NEXT_TRY[0] = _UPRO_NEXT_TRY[0] = _BG_NEXT_TRY[0] = 0
+    _BM_MUTED.clear()
+    _UPRO.clear()
+    _bm_ensure_loaded()
+    _upro_ensure_loaded()
+    _bg_ensure()
+    _gr_lists_init()
+
+
+def _db_startup(use_pin: bool = True) -> None:
+    """اگر فایل دیتابیس نیست، اول از پیامِ پین‌شده بازیابی می‌کند. خطا = توقف استارت (بکاپ سالم رونویسی نمی‌شود)."""
+    path = _sdb.default_path()
+    imported = False
+    if use_pin and not os.path.exists(path):
+        allow_empty = (os.environ.get("ALLOW_EMPTY_DB", "") or "").strip() == "1"
+        kind, payload = _sdb.restore_from_pin(bot, BACKUP_CHAT_ID, path, allow_empty=allow_empty)
+        if kind == "db":
+            logger.info(f"[RESTORE] دیتابیس از بکاپ {payload} بازیابی شد")
+        elif kind == "json":
+            tmp = path + ".importing"           # تا وقتی کامل نشده اسم اصلی را نمی‌گیرد
+            for suffix in ("", "-wal", "-shm"):
+                if os.path.exists(tmp + suffix):
+                    os.unlink(tmp + suffix)
+            _sdb.open_db(tmp)
+            _db_prepare_schema()
+            report = _sdb.import_tables(payload["tables"], overwrite=True)
+            _sdb.close_db()
+            os.replace(tmp, path)
+            imported = True
+            done = ", ".join(f"{t}={n}" for t, n in report.items() if n is not None)
+            skipped = ", ".join(t for t, n in report.items() if n is None) or "—"
+            logger.info(f"[RESTORE] بکاپ قدیمی ({payload.get('created_at')}) وارد شد: {done} | ردشده: {skipped}")
+            try:
+                bot.send_message(ADMIN_ID, html.escape(
+                    f"✅ داده‌ها از بکاپ {payload.get('created_at')} به SQLite منتقل شد."))
+            except Exception:
+                pass
+    _sdb.open_db(path)
+    _db_prepare_schema()
+    if imported:
+        run_db_backup(force=True)
 
 
 def build_dbbackup_text() -> str:
-    on = _db_backup_enabled()
     last_ts = get_setting(DB_BACKUP_LAST_TS_KEY, "") or "—"
     last_info = get_setting(DB_BACKUP_LAST_INFO_KEY, "") or "—"
     return (
-        "💾 <b>بکاپ خودکار دیتابیس</b>\n\n"
-        f"وضعیت: {'🟢 روشن' if on else '🔴 خاموش'}\n"
-        "زمان: هر روز ساعت <b>00:00</b> و <b>12:00</b> (تهران)\n"
-        "مقصد: پیوی همین ربات — فایل پین می‌شود و بکاپ قبلی پاک می‌شود.\n\n"
+        "💾 <b>بکاپ دیتابیس (SQLite)</b>\n\n"
+        f"هر <b>{BACKUP_INTERVAL_SEC // 60}</b> دقیقه اگر تغییری باشد، و هنگام خاموشی.\n\n"
         f"آخرین بکاپ: <b>{html.escape(last_ts)}</b>\n"
-        f"محتوا: {html.escape(last_info)}"
+        f"حجم فشرده: {html.escape(last_info)}\n"
+        f"quick_check: {html.escape(str(_db_backup_state['check']))}"
     )
 
 
 def admin_dbbackup_keyboard() -> InlineKeyboardMarkup:
     kb = InlineKeyboardMarkup(row_width=1)
-    if _db_backup_enabled():
-        kb.add(btn("🔴 خاموش کردن", callback_data="adm:bk_toggle", style="danger"))
-    else:
-        kb.add(btn("🟢 روشن کردن", callback_data="adm:bk_toggle", style="success"))
     kb.add(btn("📤 همین الان بکاپ بگیر", callback_data="adm:bk_now", style="primary"))
     kb.add(btn("◄ برگشت", callback_data="adm:main", style="danger"))
     return kb
@@ -53389,8 +53119,7 @@ def _x_health_view():
             ms = (time.time() - t0) * 1000
             lines.append(f"🗄 دیتابیس: ✅ پاسخ در <b>{ms:.0f}ms</b>")
             try:
-                c.execute("SELECT pg_database_size(current_database()) AS sz")
-                sz = (c.fetchone() or {}).get("sz")
+                sz = _sdb.file_size()
                 if sz:
                     lines.append(f"💾 حجم دیتابیس: <b>{int(sz) / 1048576:.1f} MB</b>")
             except Exception:
@@ -86855,6 +86584,8 @@ def _sm_cap_full_text(chat_id: int, n: int, cap: int) -> str:
             f"با <code>/سیو حذف شماره</code> جا باز کن یا <code>/سیو لیست</code> رو ببین.{extra}")
 
 
+_SM_SAVE_LOCK = threading.Lock()     # «شمارش ← درج» /سیو اتمی بماند
+
 def _sm_upsert(chat_id: int, target_m, saved_by_name: str, saved_by_id, analysis: str,
                keywords: str, transcript: str, cap=None, ch=None) -> dict:
     """ذخیرهٔ یک پیام در حافظهٔ دائمی (اگر قبلاً با همین message_id سیو شده باشد، به‌روزرسانی می‌شود)."""
@@ -86881,50 +86612,42 @@ def _sm_upsert(chat_id: int, target_m, saved_by_name: str, saved_by_id, analysis
     # اتصال‌های استخر autocommit هستند؛ پس «شمارش ← درج» اتمی نیست و چند /سیوِ هم‌زمان (تحلیلِ هوش مصنوعی چند ثانیه
     # طول می‌کشد) از سقف رد می‌شدند یا یک پیام دوبار ثبت می‌شد. قفلِ سشنِ هر گروه این دو را سریالی می‌کند.
     old_ch = None
-    _lk = (7311, int(chat_id) % 2147483647)
-    with db_cursor() as c:
-        c.execute("SELECT pg_advisory_lock(%s, %s)", _lk)
-        try:
-            c.execute("SELECT id, ch_id, ch_msg_id, ch_ana_msg_id FROM saved_memories WHERE chat_id=%s AND message_id=%s",
-                      (chat_id, mid))
-            old = c.fetchone()
-            if old:
-                if isinstance(old, dict):
-                    oid = int(old["id"])
-                    old_ch = (old.get("ch_id"), old.get("ch_msg_id"), old.get("ch_ana_msg_id"))
-                else:
-                    oid = int(old[0])
-                    old_ch = (old[1], old[2], old[3])
-                c.execute(
-                    "UPDATE saved_memories SET saved_ts=%s, sender_name=%s, sender_id=%s, saved_by_name=%s, "
-                    "saved_by_id=%s, media_type=%s, file_id=%s, media_name=%s, body=%s, transcript=%s, "
-                    "analysis=%s, keywords=%s, ch_id=%s, ch_msg_id=%s, ch_ana_msg_id=%s WHERE id=%s",
-                    (now, sender[:64], sender_id, saved_by_name[:64], saved_by_id, media_type, file_id,
-                     media_name, body, transcript[:2000], analysis, keywords, ch_id, ch_msg, ch_ana, oid),
-                )
+    with _SM_SAVE_LOCK, db_cursor() as c:
+        c.execute("SELECT id, ch_id, ch_msg_id, ch_ana_msg_id FROM saved_memories WHERE chat_id=%s AND message_id=%s",
+                  (chat_id, mid))
+        old = c.fetchone()
+        if old:
+            if isinstance(old, dict):
+                oid = int(old["id"])
+                old_ch = (old.get("ch_id"), old.get("ch_msg_id"), old.get("ch_ana_msg_id"))
             else:
-                if cap is not None:                     # سقفِ نهایی: زیر قفل، درست قبل از درج
-                    c.execute("SELECT COUNT(*) AS n FROM saved_memories WHERE chat_id=%s", (chat_id,))
-                    _cr = c.fetchone()
-                    _cn = int(_cr["n"] if isinstance(_cr, dict) else _cr[0])
-                    if _cn >= int(cap):
-                        raise _SMCapFull(_cn, int(cap))
-                c.execute(
-                    "INSERT INTO saved_memories (chat_id, message_id, msg_ts, saved_ts, sender_name, sender_id, "
-                    "saved_by_name, saved_by_id, media_type, file_id, media_name, body, transcript, analysis, keywords, "
-                    "ch_id, ch_msg_id, ch_ana_msg_id) "
-                    "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id",
-                    (chat_id, mid, msg_ts, now, sender[:64], sender_id, saved_by_name[:64], saved_by_id,
-                     media_type, file_id, media_name, body, transcript[:2000], analysis, keywords,
-                     ch_id, ch_msg, ch_ana),
-                )
-                row = c.fetchone()
-                oid = int(row["id"] if isinstance(row, dict) else row[0])
-        finally:
-            try:
-                c.execute("SELECT pg_advisory_unlock_all()")      # قفلِ سشن هرگز روی اتصالِ استخر نمی‌ماند
-            except Exception:
-                pass
+                oid = int(old[0])
+                old_ch = (old[1], old[2], old[3])
+            c.execute(
+                "UPDATE saved_memories SET saved_ts=%s, sender_name=%s, sender_id=%s, saved_by_name=%s, "
+                "saved_by_id=%s, media_type=%s, file_id=%s, media_name=%s, body=%s, transcript=%s, "
+                "analysis=%s, keywords=%s, ch_id=%s, ch_msg_id=%s, ch_ana_msg_id=%s WHERE id=%s",
+                (now, sender[:64], sender_id, saved_by_name[:64], saved_by_id, media_type, file_id,
+                 media_name, body, transcript[:2000], analysis, keywords, ch_id, ch_msg, ch_ana, oid),
+            )
+        else:
+            if cap is not None:                     # سقفِ نهایی: زیر قفل، درست قبل از درج
+                c.execute("SELECT COUNT(*) AS n FROM saved_memories WHERE chat_id=%s", (chat_id,))
+                _cr = c.fetchone()
+                _cn = int(_cr["n"] if isinstance(_cr, dict) else _cr[0])
+                if _cn >= int(cap):
+                    raise _SMCapFull(_cn, int(cap))
+            c.execute(
+                "INSERT INTO saved_memories (chat_id, message_id, msg_ts, saved_ts, sender_name, sender_id, "
+                "saved_by_name, saved_by_id, media_type, file_id, media_name, body, transcript, analysis, keywords, "
+                "ch_id, ch_msg_id, ch_ana_msg_id) "
+                "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id",
+                (chat_id, mid, msg_ts, now, sender[:64], sender_id, saved_by_name[:64], saved_by_id,
+                 media_type, file_id, media_name, body, transcript[:2000], analysis, keywords,
+                 ch_id, ch_msg, ch_ana),
+            )
+            row = c.fetchone()
+            oid = int(row["id"] if isinstance(row, dict) else row[0])
         # مطلبِ قدیمی دیگر خودکار پاک نمی‌شود
     _sm_invalidate(chat_id)
     return {"id": oid, "chat_id": chat_id, "message_id": mid, "msg_ts": msg_ts, "saved_ts": now,
@@ -89045,17 +88768,6 @@ def handle_admin_cb(call: types.CallbackQuery):
             reply_markup=admin_dbbackup_keyboard(), parse_mode="HTML",
         )
 
-    elif data == "adm:bk_toggle":
-        new_on = not _db_backup_enabled()
-        set_setting(DB_BACKUP_ON_KEY, "1" if new_on else "0")
-        bot.edit_message_text(
-            build_dbbackup_text(),
-            call.message.chat.id, call.message.message_id,
-            reply_markup=admin_dbbackup_keyboard(), parse_mode="HTML",
-        )
-        bot.answer_callback_query(call.id, "🟢 بکاپ خودکار روشن شد" if new_on else "🔴 بکاپ خودکار خاموش شد")
-        return
-
     elif data == "adm:bk_now":
         bot.answer_callback_query(call.id, "◐ در حال ساخت بکاپ ...")
         def _bk_now_worker(_cid=call.message.chat.id, _mid=call.message.message_id):
@@ -90801,10 +90513,10 @@ def setup_scheduler():
         )
 
 
-    # بکاپ خودکار دیتابیس: 00:00 و 12:00 تهران (کار خودش چک می‌کند سوییچ پنل روشن باشد)
+    # بکاپ دیتابیس (کار خودش چک می‌کند چیزی تغییر کرده باشد)
     scheduler.add_job(
-        db_backup_job, "cron", hour="0,12", minute=0,
-        id="db_backup", replace_existing=True, max_instances=1, coalesce=True, misfire_grace_time=1800,
+        db_backup_job, "interval", seconds=BACKUP_INTERVAL_SEC,
+        id="db_backup", replace_existing=True, max_instances=1, coalesce=True, misfire_grace_time=600,
     )
     try:
         scheduler.add_job(
@@ -91681,7 +91393,7 @@ if __name__ == "__main__":
     try:
         logger.info("[STARTUP] 1/6 init_db ...")
         sys.stdout.flush()
-        init_db()
+        _db_startup(use_pin="--restore" not in sys.argv)
         logger.info("[STARTUP] 1/6 init_db OK")
         if "--restore" in sys.argv:          # حالت بازگردانی بکاپ: python bot.py --restore فایل.json.gz
             _ri = sys.argv.index("--restore")
@@ -91809,9 +91521,9 @@ if __name__ == "__main__":
     _shutdown_started = threading.Event()
     # مهلت نهایی؛ بعد از این زمان پروسه بدون قید و شرط بسته می‌شود
     try:
-        _SHUTDOWN_GRACE = float(os.environ.get("SHUTDOWN_GRACE_SEC", "3") or 3)
+        _SHUTDOWN_GRACE = float(os.environ.get("SHUTDOWN_GRACE_SEC", "25") or 25)
     except ValueError:
-        _SHUTDOWN_GRACE = 3.0
+        _SHUTDOWN_GRACE = 25.0
 
     def _raw_log(msg: str):
         """نوشتن مستقیم روی stderr بدون هیچ قفل logging — حتی اگر لاگر گیر کرده باشد ثبت می‌شود."""
@@ -91890,6 +91602,10 @@ if __name__ == "__main__":
         _safe_log(logging.INFO, f"[SHUTDOWN] سیگنال {signum} دریافت شد — بستن منابع ...")
         try:
             group_mem_flush()      # پیام‌های هنوز-ننوشتهٔ حافظهٔ گروه قبل از بسته‌شدن استخر دیتابیس
+        except Exception:
+            pass
+        try:
+            run_db_backup(wait=10)   # قبل از stop_polling؛ وگرنه ترد اصلی وسط آپلود خارج می‌شود
         except Exception:
             pass
         _cleanup_resources()
@@ -92139,6 +91855,12 @@ if __name__ == "__main__":
     finally:
         # مسیر خروج عادی (خطای polling یا KeyboardInterrupt) — همان مسیر تمیز و سریع
         _hard_exit(_SHUTDOWN_GRACE)
+        if not _shutdown_started.is_set():
+            try:
+                group_mem_flush()
+                run_db_backup(wait=10)
+            except Exception:
+                pass
         _cleanup_resources()
         _safe_log(logging.INFO, "[SHUTDOWN] خاموشی تمیز انجام شد.")
         _flush_and_exit()
