@@ -32605,7 +32605,11 @@ def _song_gemini_ask(prompt: str, search_web: bool = False, max_tokens: int = 60
     if not keys:
         return None
     messages = [{"role": "user", "content": prompt}]
-    models = list(GEMINI_MODELS) or ["gemini-3.6-flash", "gemini-3.5-flash-lite"]
+    # TRACE #1: مدل‌های کاملِ gemini-3.6-flash/3.8-flash در این مسیر (SONG-GEMINI و MLINK) همیشه
+    # تایم‌اوت/503 می‌دادند (~۶.۷ث بودجه می‌سوزاند) ⇒ فقط مدل‌های lite (سریع و پایدار)؛
+    # استخراج/راستی‌آزماییِ نام آهنگ به مدلِ کامل نیاز ندارد.
+    models = [m for m in (list(GEMINI_MODELS) or []) if "lite" in str(m).lower()] or \
+        ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]
     if not search_web and _SONG_LITE_FIRST and len(models) > 1:
         # استخراج از نتایجی که خودمان دادیم (و کد بعدش راستی‌آزمایی می‌کند) به مدلِ کامل نیاز ندارد؛ lite اول = بدون
         # سوزاندن ۵+۵ ثانیه روی مدل‌های کامل وقتی سهمیه/کندی دارند (در لاگ: 429 و ReadTimeout قبل از رسیدن به lite)
@@ -33083,42 +33087,56 @@ def _song_apple_identify(phrase: str, cancel=None):
             return _song_head(c["title"], c["artist"], sure=True,
                               fa_hint=bool(_SONG_FA_RE.search(phrase or "")))
     # ② بقیهٔ کاندیداها ⇒ بررسیِ موازیِ متنِ واقعی (بدونِ Genius)
-    from concurrent.futures import ThreadPoolExecutor as _TPE
+    # TRACE #1: خروجِ فوری به محضِ اولین تأییدِ قطعی (cov ≥ آستانه + anchor) — قبلاً `with ThreadPoolExecutor`
+    # تا تمام‌شدنِ کندترینِ ۶ کاندیدا (≈۱۱ ثانیه) منتظر می‌ماند و SONG-GROQ/بقیهٔ مسیرها معطل می‌شدند.
+    from concurrent.futures import ThreadPoolExecutor as _TPE, as_completed as _AC
+    _verified_ev = threading.Event()
     hits = []
 
     def _check(c):
         if cancel is not None and cancel.is_set():
             return None
+        if _verified_ev.is_set():        # یک کاندیدای دیگر قبلاً تأییدِ قطعی شد ⇒ کارِ اضافی لازم نیست
+            return None
         try:
             txt = _song_candidate_text(c["artist"], c["title"], 2.5, phrase)
         except Exception:
             return None
-        if not txt:
+        if not txt or _verified_ev.is_set():
             return None
         ok, cov, anchor_ok, missing, win = _song_verify_line(phrase, txt)
         logger.info(f"[APPLE-LYR] q={phrase[:30]!r} cand='{c['artist']} - {c['title']}' cov={cov:.2f} "
                     f"anchor_ok={anchor_ok} missing={missing}")
         if ok:
+            _verified_ev.set()
             return (c, cov, anchor_ok, missing, win)
         return None
 
+    ex = None
     try:
-        with _TPE(max_workers=min(6, len(cands))) as ex:
-            futs = [ex.submit(_check, c) for c in cands]
-            for f in futs:
-                try:
-                    r = f.result(timeout=3.0)
-                except Exception:
-                    r = None
-                if r:
-                    hits.append(r)
-                    break
+        ex = _TPE(max_workers=min(6, len(cands)))
+        futs = [ex.submit(_check, c) for c in cands]
+        for f in _AC(futs):              # به‌محضِ اولین نتیجهٔ آماده (تأیید ⇒ break؛ رد ⇒ کاندیدای بعدی)
+            try:
+                r = f.result(timeout=3.0)
+            except Exception:
+                r = None
+            if r:
+                hits.append(r)
+                break
     except Exception as e:
         logger.info(f"[APPLE-LYR] بررسیِ موازی خطا :: {_err_cause(e)}")
+    finally:
+        if ex is not None:               # کاندیداهای باقی‌مانده لغو می‌شوند ⇒ برگشتِ زیرِ ۰.۱ ثانیه
+            try:
+                ex.shutdown(wait=False, cancel_futures=True)
+            except TypeError:
+                ex.shutdown(wait=False)
     if not hits:
         logger.info(f"[APPLE-LYR] هیچ‌کدام از {len(cands)} نتیجهٔ اپل روی کلِ بیت تأیید نشد ⇒ رد")
         return None
     c, cov, anchor_ok, missing, win = hits[0]
+    # نامِ رسمیِ اپل‌موزیک (مثل «Shabe Meykhooneh») عیناً برگردانده می‌شود — بدونِ بازنویسی/املایِ جایگزین
     logger.info(f"[APPLE-LYR] با متنِ واقعی تأیید شد: {c['artist']} - {c['title']} (cov={cov:.2f})")
     return _song_head(c["title"], c["artist"], sure=True, fa_hint=bool(_SONG_FA_RE.search(phrase or "")))
 
@@ -72403,11 +72421,15 @@ def _fs_limit_hashed(items, page_url=""):
     hs = [m for m in items if _fs_hashed_name(_fam_fname_of(_u(m)) or "")]
     if len(hs) <= _FS_WEB_HASHED_PAGE_LIMIT:
         return items
-    keep = [m for m in hs if isinstance(m, dict) and m.get("own")][:_FS_WEB_HASHED_KEEP] or hs[:_FS_WEB_HASHED_KEEP]
+    # TRACE #1: فقط لینکِ هش‌شده‌ای که مستقیم در آبجکت/تگِ اصلیِ همین صفحه است (own=True) نگه داشته می‌شود؛
+    # اگر هیچ own نبود (۴۱ لینکِ هش‌شده از سایدبار/پیشنهادی‌ها مثل aparatmusic.com)، انتخابِ «۳ تای اول»
+    # یعنی برداشتنِ آهنگِ تصادفیِ سایدبار ⇒ کلِ لینک‌های هش‌شدهٔ این صفحه کنار گذاشته می‌شوند.
+    keep = [m for m in hs if isinstance(m, dict) and m.get("own")][:_FS_WEB_HASHED_KEEP]
     keep_ids = {id(m) for m in keep}
     hs_ids = {id(m) for m in hs}
     out = [m for m in items if id(m) not in hs_ids or id(m) in keep_ids]
-    logger.info(f"[FULLSONG-WEB] {_fam_host(page_url)}: {len(hs)} لینکِ هش‌شده ⇒ فقط {len(keep)} تا نگه داشته شد (سایدبار/پیشنهادی‌ها حذف)")
+    logger.info(f"[FULLSONG-WEB] {_fam_host(page_url)}: {len(hs)} لینکِ هش‌شده ⇒ {len(keep)} لینکِ own نگه داشته شد"
+                + ("" if keep else " (بدونِ لینکِ own ⇒ همهٔ هش‌شده‌ها حذف شدند؛ سایدبار/پیشنهادی‌ها)"))
     return out
 
 
@@ -72473,9 +72495,50 @@ def _fs_dur_mismatch(dur, ref) -> bool:
         return False
 
 
-def _fs_post_download_gate(path: str, artists, verdict: str, ref_dur: float = 0.0, dur=None, ref_soft: bool = False):
+def _fs_id3_title_verdict(path: str, titles) -> str:
+    """عنوانِ تگِ ID3 فایل ← "ok" | "other" | "unknown" (تگِ خالی/تبلیغِ سایت ⇒ unknown).
+
+    TRACE #1: برای فایلِ هش‌شدهٔ بی‌نام از صفحهٔ چندلینکی، تنها ضماننِ واقعی خواندنِ تگِ داخلِ خود فایل است."""
+    try:
+        t_tag, _a = _fam_id3_tags(path)
+    except Exception:
+        return "unknown"
+    t_c = str(t_tag or "").strip()
+    if not t_c or re.search(r"www\.|https?:|\.(?:com|ir|net|org|info)\b", t_c, re.I):
+        return "unknown"
+    if not _fam_tokens(t_c):
+        return "unknown"
+    try:
+        return "ok" if (titles and _fam_name_matches(t_c, list(titles))) else "other"
+    except Exception:
+        return "unknown"
+
+
+def _fs_anon_media_link(url, artists, titles) -> bool:
+    """لینکِ صوتیِ «بی‌نام» نسبت به خواننده/عنوانِ هدف؟ (TRACE #1)
+
+    نامِ فایل هش‌شده است (am-dhjhy…c1.mp3) یا هیچ واژه‌ای از نامِ خواننده/عنوانِ آهنگ در نامِ فایل نیست
+    ⇒ از صفحهٔ چندلینکی (سایدبار/پیشنهادی‌ها) آمده و فقط بعد از تأییدِ تگِ ID3 پذیرفته می‌شود."""
+    try:
+        fname = _fam_fname_of(url) or ""
+        if _fs_hashed_name(fname):
+            return True
+        if artists and _fs_artist_verdict(url, artists, titles) == "ok":
+            return False
+        if titles and _fam_name_matches(fname, list(titles)):
+            return False
+        return True
+    except Exception:
+        return True
+
+
+def _fs_post_download_gate(path: str, artists, verdict: str, ref_dur: float = 0.0, dur=None, ref_soft: bool = False,
+                           hashed_multi: bool = False, titles=None):
     """فایلِ دانلودشده ← (ok, conf, علت/توضیح, مدت).
     • تگِ ID3 خوانندهٔ دیگری را نشان بدهد و نامِ فایل هم خواننده را تأیید نکرده باشد ⇒ رد
+    • hashed_multi (TRACE #1): فایلِ هش‌شده/بی‌نام از صفحهٔ چندلینکی (سایدبارِ aparatmusic و …)
+      ⇒ هرگز به‌خاطرِ URL/عنوانِ صفحه پذیرفته نمی‌شود؛ فقط و فقط وقتی تگِ واقعی ID3 داخلِ خودِ فایل
+      خوانندهٔ هدف (و/یا عنوانِ هدف) را تأیید کند. تگِ خالی یا خوانندهٔ دیگر ⇒ فوری رد (و هرگز weak_sink نه).
     • مدت با مدتِ رسمی نخواند:
         - خواننده تأییدشده (نامِ فایل/تگ) ⇒ رد «قطعی» نیست؛ conf="dur_mismatch" (فقط fallback)
         - مرجع نرم است (ref_soft: مدتِ مرجع از عنوانِ Live/Acoustic/… گرفته شده) ⇒ conf="weak" (فقط fallback)
@@ -72483,6 +72546,11 @@ def _fs_post_download_gate(path: str, artists, verdict: str, ref_dur: float = 0.
     • conf = "confirmed" (خواننده در نامِ فایل یا تگ تأیید شد) | "weak" (هیچ نشانی نبود ⇒ فقط fallback)
              | "dur_mismatch" (تأییدشده ولی مدت نمی‌خواند ⇒ فقط fallback)"""
     tv = _fs_tag_artist_verdict(path, artists)
+    if hashed_multi:
+        # TRACE #1: تأییدِ قطعی فقط از داخلِ خودِ فایل (ID3v2/ID3v1)، نه از URL/عنوانِ صفحه
+        ttv = _fs_id3_title_verdict(path, titles or ())
+        if tv == "other" or not (tv == "ok" or ttv == "ok"):
+            return False, "", "فایلِ هش‌شدهٔ تأییدنشده: تگِ ID3 خالی/بی‌ربط است یا خوانندهٔ دیگری دارد", 0.0
     if tv == "other" and verdict != "ok":
         return False, "", "تگِ ID3 خوانندهٔ دیگری را نشان می‌دهد", 0.0
     if dur is None:
@@ -72876,15 +72944,26 @@ def _fs_parse_url_list(content: str) -> list:
                 continue          # لینکِ موتورِ جستجو/ویکی ⇒ نمونهٔ دانلود نیست
             if u not in out:
                 out.append(u)
-    seen, res = set(), []
+    # TRACE #1: یکتاسازی با کلیدِ نرمال‌شده (حذفِ اسلشِ انتهایی، حذفِ utm_*/fbclid/gclid، lowercaseِ هاست،
+    # بی‌توجهی به scheme/www) + یکتاسازیِ سطحِ «هاست+مسیر» برای صفحاتی که فقط با پارامترِ کوئری فرق دارند
+    # (aparatmusic.com و msbmusic.ir دو بار اسکرپ نمی‌شوند؛ صفحاتِ ?p=123 با مسیرِ «/» جدا می‌مانند).
+    seen, seen_hp, res = set(), set(), []
     for u in out:
         try:
             k = _fs_url_key(u)
+            _p = urllib.parse.urlsplit(u)
+            _host = (_p.hostname or "").lower()
+            _path = urllib.parse.unquote(_p.path or "").rstrip("/")
         except Exception:
-            k = u
+            k, _host, _path = u, "", ""
         if k in seen:
             continue
         seen.add(k)
+        if _host and _path and len(_path) > 1:
+            _hp = _host + _path
+            if _hp in seen_hp:
+                continue
+            seen_hp.add(_hp)
         res.append(u)
     return res
 
@@ -72975,6 +73054,19 @@ def _groq_find_song_pages(title_fa, artist_fa, title, artist, max_urls: int = 8)
                 logger.info(f"[FULLSONG-GROQ] {model}: متنِ نهاییِ مدل لینک نداشت ⇒ "
                             f"{len(_raw_urls)} URL از نتایجِ ابزارِ جستجو استخراج شد")
         urls = [u for u in _raw_urls if _fs_groq_url_ok(u)]
+        # TRACE #1: یکتاسازیِ نهایی پس از فیلتر (نرمال‌سازی: اسلشِ انتهایی/utm_*/هاستِ lowercase) —
+        # هیچ صفحه‌ای (مثل aparatmusic.com یا msbmusic.ir) دو بار به FULLSONG-WEB داده نمی‌شود
+        _seen_k, _uniq = set(), []
+        for u in urls:
+            try:
+                _k = _fs_url_key(u)
+            except Exception:
+                _k = u
+            if _k in _seen_k:
+                continue
+            _seen_k.add(_k)
+            _uniq.append(u)
+        urls = _uniq
         if not urls:
             # لاگِ دیباگ: چند URL خام دیده شد و چرا رد شدند (پارسر؟ فیلترِ دامنه؟ خواننده؟)؛
             # اگر متنِ خامِ مدل هم لینک نداشت، ۲۰۰ کاراکترِ اولش چاپ می‌شود تا علتِ raw=0 برای همیشه معلوم بماند
@@ -73197,6 +73289,8 @@ def _fullsong_web_full(titles, artists, tmpd, deadline, ref_dur: float = 0.0, ca
     # ── صفحه‌ها را باز می‌کنیم و لینکِ صوتیِ داخلشان را درمی‌آوریم
     cands = []
     _strong = set()          # لینک‌های صوتیِ «صفحهٔ دانلودِ همین آهنگ» (عنوانِ صفحه «دانلود آهنگ» + کلِ عبارتِ clean_title)
+    _page_nlinks = {}        # TRACE #1: صفحه ← تعدادِ لینکِ صوتیِ خامِ کلِ صفحه (۱-۲ ⇒ صفحهٔ تک‌لینکی)
+    _multi_hash = set()      # TRACE #1: لینک‌های بی‌نام/هش‌شدهٔ صفحاتِ چندلینکی (raw>3) ⇒ فقط با تأییدِ ID3 پذیرفته می‌شوند
 
     def _wn(s):
         return re.sub(_FAM_SEP_RE, " ", _fam_norm_txt(s)).strip()
@@ -73251,10 +73345,14 @@ def _fullsong_web_full(titles, artists, tmpd, deadline, ref_dur: float = 0.0, ca
             _kept_links = _fs_limit_hashed(_raw_links, u)
             _kept_links = _fs_cap_page_links(_kept_links, a_all, t_all, want_remix=_want_remix_w)
             _pg_dbg.append(f"{_fam_host(u)}:200/{len(html) // 1024}KB/{len(_raw_links)}→{len(_kept_links)}L")
+            _page_nlinks[u] = len(_raw_links)
             for m in _kept_links:
                 mu = m.get("url") if isinstance(m, dict) else m
                 if not mu:
                     continue
+                # TRACE #1: لینکِ بی‌نام/هش‌شده از صفحهٔ چندلینکی (سایدبار/پیشنهادی) ⇒ گیتِ سختِ ID3 بعد از دانلود
+                if len(_raw_links) > 3 and _fs_anon_media_link(mu, a_all, t_all):
+                    _multi_hash.add(mu)
                 cands.append((mu, u, " ".join([meta.get("og", ""), meta.get("title", ""), meta.get("desc", ""), txt]), u))
                 if _is_strong:
                     _strong.add(mu)
@@ -73266,24 +73364,50 @@ def _fullsong_web_full(titles, artists, tmpd, deadline, ref_dur: float = 0.0, ca
     # نامِ فایل باید با «عنوانِ بدونِ (feat. …)» هم بخواند: «Do You Love Me (feat. Bendalys)»
     # با «Do You Love Me.mp3» یکی است ⇒ کلمهٔ feat/ft و اسمِ مهمان نباید گیت را رد کنند.
     t_match = _fs_core_titles(t_all)
-    # ترتیب: اول لینک‌های صفحه‌های قوی (نامِ فایل با clean_title ← کیفیت ۳۲۰ ← بقیهٔ mp3های همان صفحه)،
-    # بعد بقیه؛ در هر گروه بهترین کیفیت اول.
-    _re320 = re.compile(r"(?<!\d)320(?!\d)")
+    # ترتیب: اولویتِ واقعیِ نامزدها با _ckey (TRACE #1)؛ کیفیتِ 320/128/64 داخلِ _fs_quality_score لحاظ می‌شود.
 
     def _ckey(c):
-        # لینک‌های نام‌دار (نامِ فایل واقعی) همیشه قبل از هش‌های CDN (am-…mp3)؛ درونِ هر گروه ترتیبِ قبلی
-        # کیفیت: 320 همیشه بالاتر از 256/192/128/64 (امتیازِ _fs_quality_score)
+        # TRACE #1 — اولویتِ واقعیِ دانلودِ نامزدها (قبل از این، هش‌های CDN صفحاتِ پرلینک در ابتدای صف می‌نشستند
+        # و ۱۲ ثانیه بودجه می‌سوزاندند و سایت‌های تک‌لینکی مثل musics-mehr.com/uptune.ir اصلاً امتحان نمی‌شدند):
+        #   ۱) نامِ خواننده + نامِ آهنگ در نامِ فایل/مسیرِ URL (hayedeh - shabe meykhooneh.mp3)
+        #   ۲) نامِ خواننده یا نامِ آهنگ در نامِ فایل
+        #   ۳) فایلِ صفحهٔ تک‌لینکی (۱-۲ لینکِ صوتی در کلِ صفحه) با عنوانِ منطبق (musics-mehr.com، uptune.ir، navasong.com)
+        #   ۴) بقیهٔ لینک‌های نام‌دار / لینک‌های صفحاتِ قوی
+        #   آخر) لینک‌های هش‌شده/بی‌نام (am-…mp3) از صفحاتِ پرلینک — و فقط با شرطِ تأییدِ ID3 (گیتِ post-download)
+        # درونِ هر گروه: کیفیتِ ۳۲۰ همیشه بالاتر از ۲۵۶/۱۲۸/۶۴ (امتیازِ _fs_quality_score)؛ ترتیبِ قبلی حفظ می‌شود.
         try:
             _mu = c[0]
             _q = -_fs_quality_score(_mu)
-            _h = 1 if _fs_hashed_name(_fam_fname_of(_mu) or "") else 0
-            if _mu in _strong:
-                _fn = _fam_fname_of(_mu) or ""
-                _rank = 0 if _fam_name_matches(_fn, t_match) else (1 if _re320.search(str(_mu).lower()) else 2)
-                return (_h, 0, _q, _rank)          # کیفیت (320 بر 128/64) ⇒ سپس تطبیقِ نام
-            return (_h, 1, 0, _q)
+            _fn = _fam_fname_of(_mu) or ""
+            _anon = 1 if (_fs_hashed_name(_fn) or _mu in _multi_hash) else 0
+            _is_strong = _mu in _strong
+            _pg = c[1] or ""
+            try:
+                _npg = int(_page_nlinks.get(_pg, 99) or 99)
+            except Exception:
+                _npg = 99
+            _single = 1 <= _npg <= 2
+            try:
+                _a_ok = bool(a_all) and _fs_artist_verdict(_mu, a_all, t_match) == "ok"
+            except Exception:
+                _a_ok = False
+            try:
+                _t_ok = bool(t_match) and _fam_name_matches(_fn, t_match)
+            except Exception:
+                _t_ok = False
+            if _a_ok and _t_ok:
+                _tier = 0
+            elif _a_ok or _t_ok:
+                _tier = 1
+            elif _single:
+                _tier = 2
+            elif _is_strong:
+                _tier = 3
+            else:
+                _tier = 4
+            return (_anon, _tier, _q)
         except Exception:
-            return (2, 2, 0, 0)
+            return (2, 9, 0)
 
     cands.sort(key=_ckey)
     # ── فیلترِ «کامل بودن» + «همین آهنگ بودن»
@@ -73407,7 +73531,8 @@ def _fullsong_web_full(titles, artists, tmpd, deadline, ref_dur: float = 0.0, ca
             except OSError:
                 pass
             continue
-        _ok_g, _conf, _why_g, _ = _fs_post_download_gate(path, a_all, _v, ref_dur, dur=dur, ref_soft=ref_soft)
+        _ok_g, _conf, _why_g, _ = _fs_post_download_gate(path, a_all, _v, ref_dur, dur=dur, ref_soft=ref_soft,
+                                                         hashed_multi=(mu in _multi_hash), titles=t_match)
         if not _ok_g:
             logger.info(f"[FULLSONG-WEB] ✘ {fname[:50]!r}: {_why_g}")
             _rej(fname, _why_g)
