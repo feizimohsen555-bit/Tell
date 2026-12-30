@@ -110,6 +110,7 @@ import html
 import difflib
 import base64 as _b64
 import signal
+from types import SimpleNamespace
 import ctypes
 import ctypes.util
 from typing import TYPE_CHECKING
@@ -11689,25 +11690,18 @@ logger.info("[OWNER] حالت تعمیر و لیست سیاه گروه‌ها ف
 
 
 # ============================================================
-# 🔄 تبدیل رسانه: استیکر → عکس ، گیف → عکس ، عکس → استیکر   (CONVERT=0 خاموشش می‌کند)
-#   دستورها (ریپلای روی رسانه، یا کپشنِ خودِ رسانه؛ «نخود» اولش اختیاری است):
-#     تبدیل / /convert            ← منوی متناسب با همان رسانه
-#     تبدیل به عکس / /toimg       ← استیکر یا گیف به PNG بدونِ افت (برای گیف: «تبدیل به عکس 2.5» = ثانیهٔ 2.5)
-#     تبدیل به استیکر / /tosticker ← عکس به استیکر 512px
-#   خروجیِ عکس به‌صورت «فایل» فرستاده می‌شود چون send_photo تصویر را فشرده می‌کند.
-#   استیکر متحرک (TGS) به پکیج اختیاریِ rlottie-python نیاز دارد.
+# 🔄 تبدیل رسانه   (CONVERT=0 خاموشش می‌کند)
+#   ریپلای روی رسانه (یا کپشنِ عکس) + «تبدیل»:  استیکر/گیف ← عکس  ،  عکس ← استیکر
+#   بدون منو و دکمه؛ خروجی خودِ عکس یا استیکر است (نه فایل). برای گیف: «تبدیل 2.5» = ثانیهٔ 2.5
+#   استیکر متحرک (TGS) به پکیج rlottie-python نیاز دارد.
 # ============================================================
 _CV_ON = (os.environ.get("CONVERT", "") or "1").strip().lower() not in ("0", "false", "off", "no")
 _CV_SEM = threading.Semaphore(2)              # پردازش هم‌زمان (رم/CPU)
 _CV_LOCK = threading.Lock()
-_CV_JOBS = {}                                 # key -> {"src", "uid", "ts"}
 _CV_LAST = {}                                 # uid -> زمان آخرین درخواست
-_CV_TTL = 3600
 _CV_COOLDOWN = 1.5
 _CV_MAX_IN = 20 * 1024 * 1024                 # سقف دانلودِ Bot API ابری
-_CV_MAX_OUT = 45 * 1024 * 1024
 _CV_MAX_PIXELS = 40_000_000
-_CV_MAX_FRAMES = 900
 _CV_STICKER_BYTES = 512 * 1024
 _CV_CMD_RE = re.compile(
     r"^\s*(?:نخود\s+)?(?:"
@@ -11777,12 +11771,6 @@ def _cv_open(path):
     return out
 
 
-def _cv_png(im):
-    buf = io.BytesIO()
-    im.save(buf, "PNG", optimize=True, icc_profile=im.info.get("icc_profile"))
-    return buf.getvalue()
-
-
 def _cv_ffmpeg(args, timeout=180):
     ff = _ig_ffmpeg_bin()
     if not ff:
@@ -11836,90 +11824,11 @@ def _cv_frame(src, path, folder, pos=None):
     return _cv_open(out)
 
 
-def _cv_all_frames(src, path, folder):
-    """مسیر PNG همهٔ فریم‌ها + آیا سقف خورد."""
-    fdir = os.path.join(folder, "frames")
-    os.makedirs(fdir, exist_ok=True)
-    if src["kind"] == "tgs":
-        with _cv_tgs(path) as anim:
-            total = anim.lottie_animation_get_totalframe()
-            for i in range(min(total, _CV_MAX_FRAMES)):
-                anim.render_pillow_frame(frame_num=i).save(os.path.join(fdir, f"{i + 1:05d}.png"))
-    else:
-        _d, dec = _cv_probe(path)
-        tail = ["-frames:v", str(_CV_MAX_FRAMES + 1), os.path.join(fdir, "%05d.png")]
-        r = _cv_ffmpeg(dec + ["-i", path, "-fps_mode", "passthrough"] + tail, 300)
-        if r.returncode != 0:                            # ffmpeg قدیمی‌تر از 5.1
-            _cv_ffmpeg(dec + ["-i", path, "-vsync", "0"] + tail, 300)
-    files = sorted(os.path.join(fdir, n) for n in os.listdir(fdir))
-    if not files:
-        raise _CvError("⚠️ هیچ فریمی استخراج نشد.")
-    return files[:_CV_MAX_FRAMES], len(files) > _CV_MAX_FRAMES or (src["kind"] == "tgs" and total > _CV_MAX_FRAMES)
-
-
-def _cv_zips(files, folder):
-    """ZIP بدون فشرده‌سازی مجدد؛ اگر بزرگ شد چند تکه."""
-    import zipfile
-    groups, size = [[]], 0
-    for f in files:
-        n = os.path.getsize(f)
-        if groups[-1] and size + n > _CV_MAX_OUT:
-            groups.append([])
-            size = 0
-        groups[-1].append(f)
-        size += n + 200
-    out = []
-    for i, g in enumerate(groups, 1):
-        p = os.path.join(folder, f"frames_{i}.zip")
-        with zipfile.ZipFile(p, "w", zipfile.ZIP_STORED) as z:
-            for f in g:
-                z.write(f, os.path.basename(f))
-        out.append(p)
-    return out
-
-
-def _cv_sheet(src, path, folder):
-    """برگهٔ 9 فریم از سراسر انیمیشن."""
-    from PIL import Image
-    files, _cut = _cv_all_frames(src, path, folder)
-    n = min(9, len(files))
-    picks = [files[round(i * (len(files) - 1) / max(1, n - 1))] for i in range(n)]
-    ims = [_cv_open(f) for f in picks]
-    w, h = ims[0].size
-    cols = min(3, n)
-    sheet = Image.new("RGBA", (w * cols, h * ((n + cols - 1) // cols)), (0, 0, 0, 0))
-    for i, im in enumerate(ims):
-        sheet.paste(im, ((i % cols) * w, (i // cols) * h))
-    return sheet
-
-
-def _cv_sticker_bytes(im, style="full"):
+def _cv_sticker_bytes(im):
     """WebP استیکر: ضلع بلند دقیقاً 512، ترجیحاً lossless، حداکثر 512KB."""
-    from PIL import Image, ImageChops, ImageDraw, ImageFilter
-    im = im.copy()
-    if style == "circle":
-        side = min(im.size)
-        x, y = (im.width - side) // 2, (im.height - side) // 2
-        im = im.crop((x, y, x + side, y + side))
-    border = 12 if style == "border" else 0
-    scale = (512 - 2 * border) / max(im.size)
+    from PIL import Image
+    scale = 512 / max(im.size)
     im = im.resize((max(1, round(im.width * scale)), max(1, round(im.height * scale))), Image.LANCZOS)
-    if style in ("round", "circle"):
-        big = (im.width * 4, im.height * 4)
-        mask = Image.new("L", big, 0)
-        d = ImageDraw.Draw(mask)
-        if style == "circle":
-            d.ellipse((0, 0, big[0] - 1, big[1] - 1), fill=255)
-        else:
-            d.rounded_rectangle((0, 0, big[0] - 1, big[1] - 1), radius=min(big) // 9, fill=255)
-        im.putalpha(ImageChops.multiply(im.getchannel("A"), mask.resize(im.size, Image.LANCZOS)))
-    if border:
-        canvas = Image.new("RGBA", (im.width + 2 * border, im.height + 2 * border), (0, 0, 0, 0))
-        canvas.paste(im, (border, border))
-        outline = canvas.getchannel("A").filter(ImageFilter.MaxFilter(2 * border - 1))
-        white = Image.new("RGBA", canvas.size, (255, 255, 255, 0))
-        white.putalpha(outline)
-        im = Image.alpha_composite(white, canvas)
     for opts in [{"lossless": True, "quality": 100}] + [{"quality": q} for q in (98, 95, 90, 85, 75, 65)]:
         buf = io.BytesIO()
         im.save(buf, "WEBP", method=6, exact=True, **opts)
@@ -11928,165 +11837,32 @@ def _cv_sticker_bytes(im, style="full"):
     raise _CvError("⚠️ نتونستم استیکر رو زیر 512 کیلوبایت جا بدم.")
 
 
-# ---------------- ارسال و رابط کاربری ----------------
-def _cv_job(src, uid):
-    key = os.urandom(5).hex()
-    now = time.time()
-    with _CV_LOCK:
-        for k in [k for k, v in _CV_JOBS.items() if now - v["ts"] > _CV_TTL]:
-            _CV_JOBS.pop(k, None)
-        _CV_JOBS[key] = {"src": src, "uid": uid, "ts": now}
-    return key
-
-
-def _cv_kb(key, rows):
-    kb = InlineKeyboardMarkup()
-    for row in rows:
-        kb.row(*[InlineKeyboardButton(t, callback_data=f"cv:{a}:{key}") for t, a in row])
-    return kb
-
-
-def _cv_menu_rows(kind):
-    if kind == "image":
-        return [[("😺 استیکر", "s_full"), ("⬜ گوشه‌گرد", "s_round")],
-                [("⚪ دایره", "s_circle"), ("✨ حاشیهٔ سفید", "s_border")],
-                [("📄 فایل PNG", "png"), ("➕ پک من", "pack")]]
-    if kind == "webp":
-        return [[("📄 PNG بدون افت", "png"), ("🖼 نمایش عکس", "photo")],
-                [("➕ پک من", "pack")]]
-    rows = [[("⏮ اولین فریم", "first"), ("⏺ وسط", "mid"), ("⏭ آخرین", "last")],
-            [("🧩 برگهٔ 9 فریم", "sheet"), ("🗂 همهٔ فریم‌ها ZIP", "zip")]]
-    if kind != "gif":
-        rows.append([("➕ پک من", "pack")])
-    return rows
-
-
-def _cv_send_doc(chat_id, data, name, reply_to=None, caption=None, **kw):
-    bio = io.BytesIO(data)
-    bio.name = name
-    return bot.send_document(chat_id, bio, caption=caption, reply_to_message_id=reply_to,
-                             disable_content_type_detection=True, allow_sending_without_reply=True,
-                             timeout=180, **kw)
-
-
-def _cv_add_to_pack(src, user, folder):
-    name_bot = (_get_bot_username() or "").lstrip("@")
-    if not name_bot:
-        raise _CvError("⚠️ یوزرنیم ربات پیدا نشد.")
-    name = f"u{user.id}_by_{name_bot}"
-    fmt = {"webm": "video", "tgs": "animated"}.get(src["kind"], "static")
-    spec = {"format": fmt, "emoji_list": [src.get("emoji") or "🙂"]}
-    files = None
-    if src["kind"] == "image":
-        data = _cv_sticker_bytes(_cv_open(_cv_download(src, folder)))
-        spec["sticker"] = "attach://stk"
-        files = {"stk": ("sticker.webp", data, "image/webp")}
-    else:
-        spec["sticker"] = src["fid"]
-    try:
-        exists = _stk_get_set(name) is not None
-        if exists:
-            params = {"user_id": user.id, "name": name, "sticker": json.dumps(spec)}
-        else:
-            title = f"{(user.first_name or 'My')[:30]} @{name_bot}"[:64]
-            params = {"user_id": user.id, "name": name, "title": title, "stickers": json.dumps([spec])}
-        telebot.apihelper._make_request(bot.token, "addStickerToSet" if exists else "createNewStickerSet",
-                                        method="post", params=params, files=files)
-    except telebot.apihelper.ApiTelegramException as e:
-        err = str(e).upper()
-        if "PEER_ID_INVALID" in err or "USER_IS_BOT" in err or "BOT WAS BLOCKED" in err:
-            raise _CvError("⚠️ اول ربات رو در پیوی استارت کن، بعد دوباره «پک من» رو بزن.")
-        if "STICKERS_TOO_MUCH" in err:
-            raise _CvError("⚠️ پک تو پر شده.")
-        raise
-    return f"https://t.me/addstickers/{name}"
-
-
-def _cv_run(chat_id, user, src, action, reply_to, sec=None):
-    """action: png | photo | first | mid | last | at | sheet | zip | s_* | pack"""
+def _cv_run(chat_id, src, reply_to, sec=None):
+    """عکس ← استیکر؛ استیکر/گیف ← عکس."""
     import tempfile
+    from PIL import Image
     if not _CV_SEM.acquire(timeout=60):
         raise _CvError("⏳ الان سرم شلوغه؛ چند لحظه دیگه دوباره بزن.")
     try:
         with tempfile.TemporaryDirectory(prefix="cv_") as folder:
-            common = {"reply_to_message_id": reply_to, "allow_sending_without_reply": True}
-            if action == "pack":
-                url = _cv_add_to_pack(src, user, folder)
-                bot.send_message(chat_id, f"✅ به پک {html.escape(user.first_name or '')} اضافه شد:\n{url}", **common)
-                return
             path = _cv_download(src, folder)
-            if action.startswith("s_"):
-                if src["kind"] != "image":
-                    raise _CvError("↩️ برای ساخت استیکر روی یک عکس ریپلای کن.")
-                bio = io.BytesIO(_cv_sticker_bytes(_cv_open(path), action[2:]))
+            common = {"reply_to_message_id": reply_to, "allow_sending_without_reply": True, "timeout": 120}
+            if src["kind"] == "image":
+                bio = io.BytesIO(_cv_sticker_bytes(_cv_open(path)))
                 bio.name = "sticker.webp"
-                sent = bot.send_sticker(chat_id, bio, timeout=120, **common)
-                if sent.sticker:                       # دکمه‌ها: سبک دیگر / فایل / پک
-                    key = _cv_job(src, user.id)
-                    pkey = _cv_job({"kind": "webp", "fid": sent.sticker.file_id,
-                                    "size": sent.sticker.file_size or 0, "emoji": "🙂"}, user.id)
-                    kb = _cv_kb(key, [[("مربع کامل", "s_full"), ("گوشه‌گرد", "s_round")],
-                                      [("دایره", "s_circle"), ("حاشیه", "s_border")]])
-                    kb.row(InlineKeyboardButton("➕ افزودن به پک من", callback_data=f"cv:pack:{pkey}"))
-                    bot.edit_message_reply_markup(chat_id, sent.message_id, reply_markup=kb)
+                bot.send_sticker(chat_id, bio, **common)
                 return
-            if action == "zip":
-                files, cut = _cv_all_frames(src, path, folder)
-                parts = _cv_zips(files, folder)
-                for i, p in enumerate(parts, 1):
-                    cap = f"🗂 {len(files)} فریم — بخش {i} از {len(parts)}"
-                    if cut and i == len(parts):
-                        cap += f"\n(فقط {_CV_MAX_FRAMES} فریم اول)"
-                    with open(p, "rb") as f:
-                        _cv_send_doc(chat_id, f.read(), os.path.basename(p), reply_to, cap)
-                return
-            if action == "sheet":
-                im = _cv_sheet(src, path, folder)
-            else:
-                pos = {"first": "first", "last": "last", "mid": None, "at": sec}.get(action)
-                if action == "mid" and src["kind"] == "tgs":
-                    with _cv_tgs(path) as anim:
-                        pos = anim.lottie_animation_get_totalframe() / 2 / (anim.lottie_animation_get_framerate() or 60)
-                elif action == "mid" and src["kind"] == "webm":
-                    pos = _cv_probe(path)[0] / 2
-                im = _cv_frame(src, path, folder, pos)
-            if action == "photo":
-                from PIL import Image
-                bg = Image.new("RGBA", im.size, (255, 255, 255, 255))
-                bg.alpha_composite(im)
-                buf = io.BytesIO()
-                bg.convert("RGB").save(buf, "JPEG", quality=100, subsampling=0)
-                buf.seek(0)
-                bot.send_photo(chat_id, buf, timeout=120, **common)
-                return
-            data = _cv_png(im)
-            if len(data) > _CV_MAX_OUT:
-                raise _CvError("⚠️ خروجی بزرگ‌تر از سقف ارسال تلگرامه.")
-            key = _cv_job(src, user.id)
-            _cv_send_doc(chat_id, data, "nokhod.png", reply_to,
-                         f"🖼 PNG بدون افت • {im.width}×{im.height}",
-                         reply_markup=_cv_kb(key, _cv_menu_rows(src["kind"])))
+            # گیف: فریم وسط (یا ثانیهٔ خواسته‌شده)؛ استیکر: فریم اول
+            pos = sec if src["kind"] != "webp" else None
+            im = _cv_frame(src, path, folder, pos)
+            bg = Image.new("RGBA", im.size, (255, 255, 255, 255))     # عکس تلگرام شفافیت ندارد
+            bg.alpha_composite(im)
+            buf = io.BytesIO()
+            bg.convert("RGB").save(buf, "JPEG", quality=100, subsampling=0)
+            buf.seek(0)
+            bot.send_photo(chat_id, buf, **common)
     finally:
         _CV_SEM.release()
-
-
-def _cv_safe_run(chat_id, user, src, action, reply_to, sec=None):
-    try:
-        bot.send_chat_action(chat_id, "upload_document")
-    except Exception:
-        pass
-    try:
-        _cv_run(chat_id, user, src, action, reply_to, sec)
-        return
-    except _CvError as e:
-        msg = str(e)
-    except Exception as e:
-        logger.warning(f"[CONVERT] {action}/{src.get('kind')} ناموفق: {type(e).__name__}: {e}", exc_info=True)
-        msg = "⚠️ تبدیل انجام نشد؛ دوباره امتحان کن."
-    try:
-        bot.send_message(chat_id, msg, reply_to_message_id=reply_to, allow_sending_without_reply=True)
-    except Exception as e:
-        logger.warning(f"[CONVERT] ارسال خطا ناموفق: {e}")
 
 
 def _cv_allowed(chat, user):
@@ -12115,58 +11891,37 @@ def _cv_filter(m):
     parsed = _cv_parse(m.text or m.caption)
     if not parsed:
         return False
-    if _cv_source(m) or _cv_source(getattr(m, "reply_to_message", None)):
-        return True
-    # بدون رسانه: فقط دستورهای صریح راهنما بگیرند؛ «تبدیل» تنها به هوش مصنوعی سپرده می‌شود
-    return parsed[0] != "menu" or (m.text or "").startswith("/")
+    src = _cv_source(m) or _cv_source(getattr(m, "reply_to_message", None))
+    if not src:
+        return False
+    # «تبدیل به عکس» روی عکس و «تبدیل به استیکر» روی استیکر/گیف کاری ندارد
+    return parsed[0] == "menu" or (parsed[0] == "stk") == (src["kind"] == "image")
 
 
 @bot.message_handler(func=_cv_filter, content_types=["text", "photo", "document", "animation"])
 def handle_convert_cmd(m):
-    act, sec = _cv_parse(m.text or m.caption)
+    _act, sec = _cv_parse(m.text or m.caption)
     if m.chat.type != "private" and _gr_msg_locked(m):   # قفل‌های گروه همین پیام را حذف کرده‌اند
         return
     if not _cv_allowed(m.chat, m.from_user):
         return
     src = _cv_source(m) or _cv_source(m.reply_to_message)
-    if not src:
-        bot.reply_to(m, "🔄 <b>تبدیل رسانه</b>\nروی استیکر، گیف یا عکس ریپلای کن و بنویس:\n"
-                        "<code>تبدیل</code>\n<code>تبدیل به عکس</code> (گیف: <code>تبدیل به عکس 2.5</code>)\n"
-                        "<code>تبدیل به استیکر</code>")
-        return
-    action = None
-    if act == "stk":
-        action = "s_full" if src["kind"] == "image" else None
-    elif act == "img":
-        action = "at" if (sec is not None and src["kind"] in ("gif", "webm", "tgs")) else \
-                 ("mid" if src["kind"] == "gif" else "png")
-    if action is None:
-        key = _cv_job(src, m.from_user.id)
-        bot.reply_to(m, "🔄 چه تبدیلی انجام بدم؟", reply_markup=_cv_kb(key, _cv_menu_rows(src["kind"])))
-        return
-    _cv_safe_run(m.chat.id, m.from_user, src, action, m.message_id, sec)
-
-
-@bot.callback_query_handler(func=lambda c: (c.data or "").startswith("cv:"))
-def handle_convert_cb(c):
     try:
-        _p, action, key = c.data.split(":", 2)
-        with _CV_LOCK:
-            job = _CV_JOBS.get(key)
-        if not _CV_ON or not job or time.time() - job["ts"] > _CV_TTL or not c.message:
-            bot.answer_callback_query(c.id, "منقضی شده؛ دوباره «تبدیل» رو بزن.", show_alert=True)
-            return
-        # «پک من» برای هر کسی آزاد است (به پک خودش اضافه می‌شود)؛ بقیه فقط برای درخواست‌کننده
-        if action != "pack" and c.from_user.id != job["uid"]:
-            bot.answer_callback_query(c.id, "این دکمه‌ها برای کس دیگه‌ایه.", show_alert=True)
-            return
-        if not _cv_allowed(c.message.chat, c.from_user):
-            bot.answer_callback_query(c.id, "⏳ چند ثانیه صبر کن.")
-            return
-        bot.answer_callback_query(c.id, "در حال تبدیل…")
-        _cv_safe_run(c.message.chat.id, c.from_user, job["src"], action, c.message.message_id)
+        bot.send_chat_action(m.chat.id, "choose_sticker" if src["kind"] == "image" else "upload_photo")
+    except Exception:
+        pass
+    try:
+        _cv_run(m.chat.id, src, m.message_id, sec)
+        return
+    except _CvError as e:
+        msg = str(e)
     except Exception as e:
-        logger.warning(f"[CONVERT] callback: {type(e).__name__}: {e}")
+        logger.warning(f"[CONVERT] {src.get('kind')} ناموفق: {type(e).__name__}: {e}", exc_info=True)
+        msg = "⚠️ تبدیل انجام نشد؛ دوباره امتحان کن."
+    try:
+        bot.send_message(m.chat.id, msg, reply_to_message_id=m.message_id, allow_sending_without_reply=True)
+    except Exception as e:
+        logger.warning(f"[CONVERT] ارسال خطا ناموفق: {e}")
 
 
 
@@ -23554,6 +23309,16 @@ def handle_group_member_update(upd: types.ChatMemberUpdated):
         new = getattr(upd, "new_chat_member", None)
         if old is None or new is None:
             return
+        # ثبت ورود/خروج برای «تگ»؛ حتی وقتی پیام سرویسیِ عضویت نمی‌آید
+        u = new.user
+        gone = new.status in ("left", "kicked") or (
+            new.status == "restricted" and not getattr(new, "is_member", True)
+        )
+        _seen_note(SimpleNamespace(
+            chat=upd.chat, from_user=None, sender_chat=None,
+            new_chat_members=None if gone else [u],
+            left_chat_member=u if gone else None,
+        ))
         old_status = getattr(old, "status", "")
         was_out = old_status in ("left", "kicked") or (
             old_status == "restricted" and not getattr(old, "is_member", True)
@@ -90808,7 +90573,6 @@ def _seen_note(m) -> None:
         key = (chat.id, u.id)
         if key in _SEEN_CACHE:
             continue
-        _SEEN_CACHE[key] = 1
         try:
             fn = (getattr(u, "first_name", "") or "")[:64]
             un = getattr(u, "username", None)
@@ -90819,8 +90583,9 @@ def _seen_note(m) -> None:
                     "ON CONFLICT (group_id, user_id) DO UPDATE SET first_name=%s, username=%s, last_seen=%s",
                     (chat.id, u.id, fn, un, now, fn, un, now),
                 )
+            _SEEN_CACHE[key] = 1
         except Exception as e:
-            logger.debug(f"[SEEN] ثبت عضو ناموفق: {e}")
+            logger.warning(f"[SEEN] ثبت عضو ناموفق: {e}")
 
 
 def _nudge_slot_minute(gid: int, day: str) -> int:
