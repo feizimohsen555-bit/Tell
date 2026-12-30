@@ -33861,6 +33861,13 @@ def _song_groq_finalize(d: dict, phrase: str, tools_used: int, model: str) -> st
                 f"matched={matched[:40]!r} loose={bool(d.get('_loose_ok'))} url={_song_s(d.get('source_url'))[:100]!r} "
                 f"-> {'partial' if partial else 'answer' if ans else 'not-found'}"
                 + (f" reason={reason}" if reason else ""))
+    if url and ans and ans != _SONG_NOT_FOUND:
+        # TRACE #9: لینکِ صفحهٔ موزیکِ پیدا‌شده (مثل singertak.ir/…) به‌عنوان seed نگه داشته می‌شود تا
+        # send_song آن را مستقیم به موج ۰ِ FULLSONG بدهد (قبلاً این url کلاً دور ریخته می‌شد!)
+        try:
+            _SONG_TL.src_url = url
+        except Exception:
+            pass
     return ans or _SONG_NOT_FOUND
 
 
@@ -36760,11 +36767,52 @@ def _song_hypothesize(phrase: str, max_c: int = 5) -> list:
 
 
 def _song_candidate_text(singer: str, song: str, budget: float = 5.0, phrase: str = "") -> str:
-    """متنِ واقعیِ ترانه برای یک کاندیدا: اول LRCLIB (رایگان، بدونِ کلید) و بعد سایتِ موزیکِ فارسی."""
+    """متنِ واقعیِ ترانه برای یک کاندیدا: اول LRCLIB (رایگان، بدونِ کلید) و بعد سایتِ موزیکِ فارسی.
+
+    TRACE #9 (کوئریِ قاطیِ فارسی+فینگلیش): وقتی اپل‌موزیک کاندیدایی با اسکریپتِ ترکیبی برمی‌گرداند
+    (مثل artist='هایده' فارسی + title='Shabe Meykhooneh' لاتین):
+    • LRCLIB: علاوه بر کوئریِ اصلی، معادلِ لاتینِ خوانندهٔ فارسی (جدولِ املاهای دیگر + لاتین‌ساز) و
+      کوئریِ فقط-عنوان هم امتحان می‌شود (کوئریِ مخلوطِ «هایده Shabe Meykhooneh» همیشه صفر می‌گرفت).
+    • سایتِ موزیکِ فارسی: عنوانِ لاتین/فینگلیش هرگز به سایتِ فارسی داده نمی‌شود؛ کوئری = خوانندهٔ فارسی +
+      ۱-۲ کلمهٔ نادرِ بیتِ کاربر (مثل «هایده میخونه») تا صفحهٔ دقیقِ شعر بالا بیاید و کاندیدا در همان
+      ثانیهٔ اول تأیید/رد شود."""
     t_left = max(0.5, float(budget or 5.0))
+    _fa_rx = re.compile(r"[\u0600-\u06FF]")
+    _s_fa, _t_fa = bool(_fa_rx.search(singer or "")), bool(_fa_rx.search(song or ""))
+    # ── کوئری‌های LRCLIB: اصلی + (کاندیدای اسکریپتِ ترکیبی ⇒) نسخهٔ تماماً لاتین و فقط-عنوان
+    _lrclib_qs = [f"{singer} {song}".strip()]
+    if _s_fa != _t_fa:
+        _lat_t, _lat_a = song, singer
+        try:
+            _lt2, _la2 = _song_latinize(song, singer)
+            if _lt2 and not _fa_rx.search(_lt2):
+                _lat_t = _lt2
+            if _la2 and not _fa_rx.search(_la2):
+                _lat_a = _la2
+        except Exception:
+            pass
+        if _fa_rx.search(_lat_a or ""):                   # معادلِ لاتینِ خواننده از جدولِ املاها
+            try:
+                for _nm in (_lys_artist_names(singer) or []):
+                    if _nm and not _fa_rx.search(_nm):
+                        _lat_a = _nm
+                        break
+            except Exception:
+                pass
+        if _lat_a and not _fa_rx.search(_lat_a):
+            _q = f"{_lat_a} {_lat_t}".strip()
+            if _q not in _lrclib_qs:
+                _lrclib_qs.append(_q)
+        if _lat_t and _lat_t not in _lrclib_qs:
+            _lrclib_qs.append(_lat_t)                     # فقط عنوانِ لاتین (بدونِ خواننده)
     try:
         ctx = _lsv_Ctx(t_left)
-        _rows = _lsv_p_lrclib(ctx, f"{singer} {song}") or []
+        _rows, _q_used = [], ""
+        for _q in _lrclib_qs[:3]:
+            _q_used = _q
+            _rows = _lsv_p_lrclib(ctx, _q) or []
+            if _rows:
+                break
         _best = 0.0
         for r in _rows:
             t = r.get("lyrics") or ""
@@ -36772,16 +36820,36 @@ def _song_candidate_text(singer: str, song: str, budget: float = 5.0, phrase: st
                 continue
             _win = _song_colloq_match(phrase, t) if phrase else ""
             _best = max(_best, 1.0 if _win else 0.0)
-            logger.info(f"[SONG-LRCLIB] q='{singer} {song}' rows={len(_rows)} best={_best:.2f} "
+            logger.info(f"[SONG-LRCLIB] q='{_q_used}' rows={len(_rows)} best={_best:.2f} "
                         f"⇒ متن={len(t)} کاراکتر")
             return t
-        logger.info(f"[SONG-LRCLIB] q='{singer} {song}' rows={len(_rows)} best={_best:.2f} (متنی نبود)")
+        logger.info(f"[SONG-LRCLIB] q='{_q_used}' rows={len(_rows)} best={_best:.2f} (متنی نبود)"
+                    + (f" (کوئری‌های دیگر: {_lrclib_qs[1:3]})" if len(_lrclib_qs) > 1 else ""))
     except Exception as e:
         logger.info(f"[SONG-LRCLIB] q='{singer} {song}' خطا :: {_err_cause(e)}")
+    # ── سایتِ موزیکِ فارسی: کوئری باید فارسیِ خالص باشد؛ عنوانِ لاتین/فینگلیش هرگز به سایتِ فارسی نمی‌رود
+    _fa_qs = []
+    if _s_fa and not _t_fa:
+        # کاندیدای اسکریپتِ ترکیبی ⇒ خوانندهٔ فارسی + ۱-۲ کلمهٔ نادرِ بیتِ کاربر («هایده میخونه»)
+        try:
+            for _r in _song_fa_queries(phrase)[:2]:
+                _q2 = f"{singer} {_r}".strip()
+                if len(_q2) >= 3 and _q2 not in _fa_qs:
+                    _fa_qs.append(_q2)
+        except Exception:
+            _fa_qs = []
+        if not _fa_qs:
+            _fa_qs = [singer]                             # حداقلِ ممکن: خودِ خوانندهٔ فارسی
+    else:
+        _q = f"{singer} {song}".strip()
+        if len(_q) >= 3:
+            _fa_qs = [_q]
     try:
-        q = f"{singer} {song}".strip()
-        if len(q) >= 3:
-            posts = _song_fa_site_posts(_SONG_FA_SITES[0], q, 5, time.monotonic() + max(1.0, t_left)) or []
+        _fa_dead = time.monotonic() + max(1.0, t_left)
+        for q in _fa_qs[:2]:
+            if len(q) < 3 or time.monotonic() > _fa_dead:
+                break
+            posts = _song_fa_site_posts(_SONG_FA_SITES[0], q, 5, _fa_dead) or []
             for p in posts[:3]:
                 t = _song_post_text_full(p.get("link") or "", p.get("content") or "")
                 if len(t.split()) >= 10:
@@ -36790,7 +36858,7 @@ def _song_candidate_text(singer: str, song: str, budget: float = 5.0, phrase: st
                     return t
             logger.info(f"[SONG-LRCLIB] q='{q}' rows=0 best=0.0 (سایتِ فارسی هم چیزی نداد)")
     except Exception as e:
-        logger.info(f"[SONG-LRCLIB] q='{q}' خطای سایت :: {_err_cause(e)}")
+        logger.info(f"[SONG-LRCLIB] q='{(_fa_qs or [''])[0]}' خطای سایت :: {_err_cause(e)}")
     return ""
 
 
@@ -37005,6 +37073,12 @@ def _song_fa_identify_answer(phrase: str, cancel=None):
     hit = _identify_via_fa_sites(phrase, cancel=cancel)
     if not hit or _song_is_rejected([hit["title"]], [hit["artist"]]):
         return None
+    try:
+        _u = str(hit.get("url") or "").strip()
+        if _u.startswith("http") and _song_src_url_ok(_u):
+            _SONG_TL.src_url = _u      # لینکِ صفحهٔ موزیک/شعر ⇒ seed برای موج ۰ِ FULLSONG (مثل SONG-GROQ)
+    except Exception:
+        pass
     return _song_head(hit["title"], hit["artist"], sure=True, fa_hint=True)
 
 
@@ -70990,6 +71064,14 @@ def _songsend_itunes_pick(title: str, artist: str, want_variant=None):
                             sc -= 0.04                   # (Remastered)/(Radio Edit): فقط پایین‌تر از نسخهٔ ساده
                     if it.get("previewUrl"):
                         sc += 0.01                       # با برابری، ردیفِ دارای پیش‌نمایش
+                    try:
+                        _ms = float(it.get("trackTimeMillis") or 0)
+                    except Exception:
+                        _ms = 0.0
+                    if _ms > _FS_REF_ODD_SEC * 1000.0:
+                        # TRACE #9: نسخهٔ خیلی طولانیِ هم‌نام (مدلی/کاست؛ مثل 1589s) ⇒ ردیفِ استانداردِ تک‌آهنگ
+                        # (120s-540s) در انتخابِ مدتِ رسمی مقدم است؛ این ردیف جریمه می‌شود
+                        sc -= 0.08
                     if prefer_solo and _song_is_collab(it.get("artistName") or ""):
                         if sc > collab_s:
                             collab, collab_s = it, sc
@@ -72280,6 +72362,9 @@ _FULLSONG_MIN_FULL_SEC = 55
 _FULLSONG_MIN_SOFT_BYTES = 600_000
 # مدتِ فایل باید با مدتِ رسمیِ آهنگ (iTunes: trackTimeMillis) در این تلرانس بخواند؛ وگرنه کاور/نسخهٔ دیگر است ⇒ رد.
 _FS_DUR_TOL_SEC = _env_int_simple("FULL_SONG_DUR_TOL_SEC", 35, 3, 120)
+# TRACE #9: مدتِ مرجعِ غیرعادی (iTunes مدتی > این حد برگرداند؛ مثل 1589s برای «شب میخونه» — مدلی/کاست/آلبوم)
+# هرگز فیلترِ سختِ «±tolerance» نمی‌سازد؛ فایل‌های عادیِ ۱۲۰ تا ۱۸۰۰ ثانیه‌ای پذیرفته می‌شوند.
+_FS_REF_ODD_SEC = _env_int_simple("FULL_SONG_REF_ODD_SEC", 600, 120, 3600)
 # سقفِ زمانیِ «هر دانلودِ» _fam_direct_mp3 در FULLSONG-WEB: یک سایتِ کند (مثل rokna.net) کلِ بودجهٔ باقی‌مانده را نبلعد
 _FS_WEB_DL_CAP_SEC = _env_int_simple("FULL_SONG_WEB_DL_CAP_SEC", 8, 3, 60)
 # سقفِ تعدادِ دانلود در FULLSONG-WEB (قبلاً 11 فایلِ هش‌شدهٔ aparat پشت‌سرهم ~19s می‌سوزاند)
@@ -72373,9 +72458,17 @@ def _fs_ref_duration(hit) -> float:
 
 
 def _fs_dur_mismatch(dur, ref) -> bool:
-    """هر دو معلوم‌اند و اختلاف از تلرانس بیشتر است؟ (مرجعِ کوتاه‌تر از ۳۰ثانیه معتبر نیست)"""
+    """هر دو معلوم‌اند و اختلاف از تلرانس بیشتر است؟ (مرجعِ کوتاه‌تر از ۳۰ثانیه معتبر نیست)
+
+    مرجعِ غیرعادی (iTunes مدتِ > _FS_REF_ODD_SEC برگرداند؛ مثل 1589s = مدلی/کاست/آلبوم) هرگز فیلترِ سخت
+    نمی‌سازد (TRACE #9: MP3های عادیِ ۴-۷ دقیقه‌ایِ سایت‌های ایرانی به‌خاطرِ اختلاف با 1589s رد می‌شدند)."""
     try:
-        return bool(dur and ref and float(ref) >= 30 and abs(float(dur) - float(ref)) > _FS_DUR_TOL_SEC)
+        dur, ref = float(dur or 0.0), float(ref or 0.0)
+        if not (dur and ref) or ref < 30:
+            return False
+        if ref > _FS_REF_ODD_SEC:
+            return False
+        return abs(dur - ref) > _FS_DUR_TOL_SEC
     except Exception:
         return False
 
@@ -72644,6 +72737,9 @@ _FS_GROQ_KNOWN_MUSIC = frozenset((
     "khazinmusic.ir", "melody-music.ir", "novinmusic.ir", "pars-music.ir", "dornmusic.ir"))
 _FS_GROQ_MUSIC_TOKENS = ("music", "muzik", "song", "mp3", "meli", "sound", "track", "audio")
 _FS_GROQ_PATH_TOKENS = ("music", "song", "mp3", "danlod", "download", "track")
+# دامنه‌های موتورِ جستجو/مرجع: در فالبکِ سراسریِ Regexِ پارسر حذف می‌شوند (نتایجِ ابزارِ جستجو پُر از این‌هاست)
+_FS_URL_JUNK_HOSTS = ("exa.ai", "google.com", "bing.com", "yahoo.com", "duckduckgo.com", "wikipedia.org",
+                      "mojeek.com", "brave.com", "yandex.com", "baidu.com", "ask.com", "startpage.com")
 
 _FS_GROQ_PAGES_PROMPT = """You MUST use the web search tool to find REAL pages.
 
@@ -72740,11 +72836,19 @@ def _fs_groq_url_ok(u: str) -> bool:
 
 
 def _fs_parse_url_list(content: str) -> list:
-    """متنِ مدل ← فهرستِ URL (بلوک‌های «KEY: VALUE» و اگر نبود ⇒ قالبِ قدیمی/متنِ آزاد)."""
+    """متنِ مدل ← فهرستِ URL.
+
+    ① بلوک‌های «--- PAGE» (قالبی که خودِ پرامپتِ FULLSONG-GROQ خواسته!) و «--- RESULT» با KEY: VALUE
+       — قبلاً فقط RESULT پارس می‌شد و قالبِ PAGE اصلاً شناخته نمی‌شد.
+    ② لیستِ JSON ([...] / [{"url": …}]).
+    ③ فالبکِ سراسریِ Regex روی کلِ متن: هر https?://… شامل لینک‌های Markdown «[عنوان](https://…)»
+       و لینکِ خامِ داخلِ متنِ ساده؛ دامنه‌های موتورِ جستجو/ویکی (exa.ai/google/bing/yahoo/wikipedia/…)
+       خودکار حذف می‌شوند (TRACE #9: با status=200 هم raw=0 می‌شد)."""
     txt = _ai_strip_think(str(content or ""))
     out = []
-    for d in _groq_kv_blocks(txt):
-        u = str(d.get("URL") or "").strip()
+    for p in re.split(r"(?im)^\s*-{0,3}\s*(?:PAGE|RESULT)\s*\d*\s*:?\s*$", txt)[1:]:
+        d = _groq_kv_parse(p)
+        u = str(d.get("URL") or "").strip().strip("<>").strip("\"'")[:600]
         if u.startswith("http"):
             out.append(u)
     if not out:
@@ -72761,12 +72865,15 @@ def _fs_parse_url_list(content: str) -> list:
                         if u.startswith("http"):
                             out.append(u)
                     elif isinstance(it, dict):
-                        u = str(it.get("url") or it.get("href") or "").strip()
+                        u = str(it.get("url") or it.get("href") or it.get("link") or "").strip()
                         if u.startswith("http"):
                             out.append(u)
     if not out:
         for mm in re.finditer(r"https?://[^\s\"'<>\]\)]+", txt):
             u = mm.group(0).rstrip(".,;")
+            _h = (_fam_host(u) or "").lower()
+            if _h and any(_h == b or _h.endswith("." + b) for b in _FS_URL_JUNK_HOSTS):
+                continue          # لینکِ موتورِ جستجو/ویکی ⇒ نمونهٔ دانلود نیست
             if u not in out:
                 out.append(u)
     seen, res = set(), []
@@ -72853,11 +72960,27 @@ def _groq_find_song_pages(title_fa, artist_fa, title, artist, max_urls: int = 8)
             _raw_urls = _fs_parse_url_list(content)
         except Exception as _pe:
             _raw_urls = []
+        if not _raw_urls and len(_tools or []) >= 1:
+            # TRACE #9 (raw=0 پیاپی): متنِ نهاییِ مدل لینکِ literal ندارد ⇒ URLهای معتبرِ صفحه‌های موزیک
+            # مستقیماً از نتایجِ ابزارِ جستجوِ همین پاسخ (executed_tools / browser_search) استخراج می‌شوند
+            try:
+                _tool_txt = json.dumps(_tools, ensure_ascii=False, default=str)
+            except Exception:
+                _tool_txt = str(_tools)
+            try:
+                _raw_urls = _fs_parse_url_list(_tool_txt)
+            except Exception:
+                _raw_urls = []
+            if _raw_urls:
+                logger.info(f"[FULLSONG-GROQ] {model}: متنِ نهاییِ مدل لینک نداشت ⇒ "
+                            f"{len(_raw_urls)} URL از نتایجِ ابزارِ جستجو استخراج شد")
         urls = [u for u in _raw_urls if _fs_groq_url_ok(u)]
         if not urls:
-            # لاگِ دیباگ: چند URL خام دیده شد و چرا رد شدند (پارسر؟ فیلترِ دامنه؟ خواننده؟)
-            logger.info(f"[FULLSONG-GROQ] {model}: پاسخِ سالم ولی لینکِ معتبری نبود ⇒ raw={len(_raw_urls)} "
-                        f"rejected_sample={[_fam_host(u) or u[:60] for u in _raw_urls[:5]]} ⇒ فالبکِ مدلِ بعدی اجرا نشد")
+            # لاگِ دیباگ: چند URL خام دیده شد و چرا رد شدند (پارسر؟ فیلترِ دامنه؟ خواننده؟)؛
+            # اگر متنِ خامِ مدل هم لینک نداشت، ۲۰۰ کاراکترِ اولش چاپ می‌شود تا علتِ raw=0 برای همیشه معلوم بماند
+            logger.info(f"[FULLSONG-GROQ] {model}: پاسخِ سالم ولی لینکِ معتیری نبود ⇒ raw={len(_raw_urls)} "
+                        f"rejected_sample={[_fam_host(u) or u[:60] for u in _raw_urls[:5]]} "
+                        f"raw_preview={str(content or '')[:200]!r} ⇒ فالبکِ مدلِ بعدی اجرا نشد")
             break
         urls = urls[:_mx]
         logger.info(f"[FULLSONG-GROQ] {len(urls)} لینک وب پیدا شد: "
@@ -73878,13 +74001,16 @@ def _fullsong_browser_exact(titles, artists, tmpd, deadline):
 
 
 def _fullsong_fetch(names, persian_hint: bool = False, deadline: float = 0.0, exact: bool = False,
-                    ref_dur: float = 0.0, ref_soft: bool = False, strict_artist: bool = False):
+                    ref_dur: float = 0.0, ref_soft: bool = False, strict_artist: bool = False, seed_urls=None):
     """names: [(title, artist), ...] ← dict(data, fname, source, title, performer) یا None (منبع پیدا نشد).
     persian_hint: بیت/درخواستِ اصلیِ کاربر فارسی بوده (حتی اگر اسم‌ها در مرحلهٔ شناسایی لاتین شده باشند).
     deadline: سقفِ زمانیِ این شکار (۰ = پیش‌فرض) — تا کارِ کلِ ربات معطلِ شکار نشود.
     exact: نام‌ها از یک سرویسِ معتبر (اپل/دیزر/شزم) آمده‌اند ⇒ بدونِ ترجمه/لاتین‌سازی/تطبیقِ سخت
     عیناً به «مرورگر» می‌روند.
-    ref_dur: مدتِ رسمیِ مرجع (ثانیه)؛ ref_soft: آن مدت از عنوانی با (Live)/(Acoustic)/… گرفته شده (کاربر نخواسته) ⇒ قطعی نیست."""
+    ref_dur: مدتِ رسمیِ مرجع (ثانیه)؛ ref_soft: آن مدت از عنوانی با (Live)/(Acoustic)/… گرفته شده (کاربر نخواسته) ⇒ قطعی نیست.
+    seed_urls: صفحه‌های موزیکِ آماده از مرحلهٔ شناسایی (لینکِ SONG-GROQ/SONG-FA مثل singertak.ir/…) ⇒
+    بلافاصله در موج ۰ (موازی با DIRECT-SITE) با همان اسکرپرِ MP3 باز می‌شوند (TRACE #9: قبلاً این لینک
+    کلاً به FULLSONG پاس داده نمی‌شد و شکار از صفر با سرچِ موتور شروع می‌شد)."""
     if not _FULLSONG_ON:
         return None
     titles, artists = [], []
@@ -74043,8 +74169,13 @@ def _fullsong_fetch(names, persian_hint: bool = False, deadline: float = 0.0, ex
         # cancel_event مشترکِ DIRECT-SITE / fa-music / FULLSONG-WEB: به‌محضِ انتخابِ فایلِ تأییدشده (یا پایانِ شکار) ست می‌شود
         _cancel = _thr_fs.Event()
         if ref_dur:
-            logger.info(f"[FULLSONG] مدتِ رسمیِ آهنگ ≈ {ref_dur:.0f}s (تلرانس ±{_FS_DUR_TOL_SEC}s)"
-                        f"{' — مرجع نسخهٔ فرعی (Live/…) است ⇒ مدت‌نامطابق فقط fallback' if ref_soft else ''}")
+            if float(ref_dur) > _FS_REF_ODD_SEC:
+                logger.info(f"[FULLSONG] مدتِ رسمیِ آهنگ ≈ {ref_dur:.0f}s غیرعادی است "
+                            f"(> {_FS_REF_ODD_SEC:.0f}s؛ احتمالاً مدلی/کاست/آلبوم) ⇒ فیلترِ سختِ مدت غیرفعال شد "
+                            "(مجاز: 120s..1800s)")
+            else:
+                logger.info(f"[FULLSONG] مدتِ رسمیِ آهنگ ≈ {ref_dur:.0f}s (تلرانس ±{_FS_DUR_TOL_SEC}s)"
+                            f"{' — مرجع نسخهٔ فرعی (Live/…) است ⇒ مدت‌نامطابق فقط fallback' if ref_soft else ''}")
 
         def _gated(fn):
             def _run():
@@ -74080,6 +74211,29 @@ def _fullsong_fetch(names, persian_hint: bool = False, deadline: float = 0.0, ex
             _ds_titles, _ds_artists, _ds_deadline = titles, artists, deadline
         _clean_t = next((_fs_clean_title(t) for t in _ds_titles if not _fa_rx.search(t or "")), "") \
             or _fs_clean_title(_ds_titles[0]) or _ds_titles[0]
+        # ── موج ۰ (TRACE #9): صفحهٔ موزیکِ آماده از شناسایی (لینکِ SONG-GROQ مثل singertak.ir/…)
+        #    بلافاصله و موازی با DIRECT-SITE/FULLSONG-WEB با همان اسکرپرِ MP3 باز می‌شود (بدونِ سرچِ موتور)؛
+        #    اگر لینکِ مستقیمِ .mp3 معتبر روی صفحه باشد، آهنگ ~۲ ثانیه بعد از شناسایی آماده است.
+        _seeds = []
+        for _u in (seed_urls or []):
+            _u = str(_u or "").strip()
+            if not _u.startswith("http"):
+                continue
+            try:
+                _h0 = _fam_host(_u) or ""
+                if (not _h0) or "archive.org" in _h0 or len(_fam_up.urlparse(_u).path.strip("/")) < 3:
+                    continue                      # صفحهٔ خانگی/آرشیو ⇒ بی‌فایده
+            except Exception:
+                continue
+            if _u not in _seeds:
+                _seeds.append(_u)
+        if _seeds:
+            logger.info(f"[FULLSONG] موج ۰: {len(_seeds)} صفحهٔ آماده از شناسایی (بدونِ سرچِ موتور): "
+                        + ", ".join(_fam_host(u) or u[:40] for u in _seeds[:3]))
+            _plan.append(("صفحهٔ آماده از شناسایی (موج ۰)",
+                          lambda d=_sub("sd"), s=_seeds: _fullsong_web_full(
+                              titles, artists, d, deadline, ref_dur, _cancel, ref_soft, _weak_sink,
+                              seed_urls=s, allow_search=False)))
         _plan.append(("سایت‌های موزیک ایرانی (جستجوی مستقیم)",
                       _gated(lambda d=_sub("ds"): _direct_fa_sites_fetch(_ds_artists, _ds_titles, _clean_t, d, _ds_deadline, ref_dur, _cancel, ref_soft, _weak_sink))))
         _plan.append(("وب (سرچِ نامِ اپل)",
@@ -74264,6 +74418,7 @@ def _fullsong_fetch(names, persian_hint: bool = False, deadline: float = 0.0, ex
                             _cancel.set()
                             return _win
                 _waves_done.set()
+                _t_waves_end = time.monotonic()      # TRACE #9: بعد از پایانِ موج ۲، سرچِ وبِ موج ۱ دیگر بی‌قید معطل نمی‌ماند
                 # ── باقیِ موج ۱: یک نفسِ کوتاه، بعدش فقط منبعِ کند نمی‌ماند (TRACE #6) ─────
                 #    موج ۲ (لینک‌یابِ گروک + اسکرپِ صفحه‌ها) بی‌نتیجه تمام شد ⇒ دیگر منتظرِ سایتِ کندِ
                 #    موج ۱ (DIRECT-SITE؛ مثلاً tinytunes.ir که ۸.۶ ثانیه معطلی ساخت) نمی‌مانیم:
@@ -74276,7 +74431,11 @@ def _fullsong_fetch(names, persian_hint: bool = False, deadline: float = 0.0, ex
 
                 def _is_slow(_f):
                     _l = _futures.get(_f, "") or ""
-                    return ("جستجوی مستقیم" in _l) or _l.startswith("مرورگر")
+                    if ("جستجوی مستقیم" in _l) or _l.startswith("مرورگر"):
+                        return True
+                    # TRACE #9: موج ۲ تمام شد و موتورِ سرچِ وب بلاک/در کول‌داون است ⇒ سرچِ وبِ موج ۱ (یاهو)
+                    # هم مثل منابعِ کند «رهاکردنی» است؛ نباید ۱۱ ثانیه تابع را نگه دارد
+                    return _l == "وب (سرچِ نامِ اپل)" and _fs_web_search_broken()
 
                 while _pending and _win is None and time.monotonic() < _deadline_all:
                     if all(_is_slow(f) for f in _pending):
@@ -74284,6 +74443,22 @@ def _fullsong_fetch(names, persian_hint: bool = False, deadline: float = 0.0, ex
                                     "(جستجوی مستقیم/مرورگر) لغو شد ⇒ شکار همین‌جا تمام می‌شود")
                         _cancel.set()
                         _gate["stop"] = True
+                        break
+                    # TRACE #9 (+43.48s): فقط سرچِ وبِ موج ۱ (یاهوی نامربوط) مانده و موج ۲ بی‌نتیجه تمام شده ⇒
+                    # حداکثر ۴ ثانیهٔ اضافه (یا فوراً اگر موتور بلاک/کول‌داون است)؛ بعدش cancel + shutdownِ فوری
+                    # تا پاسخ فوراً برگردد و کلِ پردازش روی ۵۶ ثانیه نمانَد
+                    _web_only = (any(_futures.get(f, "") == "وب (سرچِ نامِ اپل)" for f in _pending)
+                                 and all(_is_slow(f) or _futures.get(f, "") == "وب (سرچِ نامِ اپل)"
+                                         for f in _pending))
+                    if _web_only and (_fs_web_search_broken() or time.monotonic() - _t_waves_end > 4.0):
+                        logger.info("[FULLSONG] موج ۲ بی‌نتیجه ⇒ FULLSONG-WEB (یاهو؛ بلاک/نامربوط) "
+                                    "معطل نگه داشته نشد ⇒ cancel + shutdown فوری")
+                        _cancel.set()
+                        _gate["stop"] = True
+                        try:
+                            _hex.shutdown(wait=False, cancel_futures=True)
+                        except TypeError:
+                            _hex.shutdown(wait=False)
                         break
                     _t = max(0.5, _deadline_all - time.monotonic())
                     _pending -= _drain(_pending, min(_t, 3.0))
@@ -74840,6 +75015,7 @@ def _agent_t_send_song_impl(st: "_AgentState", args: dict) -> str:
         return ("ERROR: pass `title` (+ `artist`) or the exact lyric line in `lyric` (at least 2 words); "
                 "if the user named NO song and wants you to choose one, pass pick=true and a short `mood`.")
     _wait_set(st.msg.chat.id, st.wait_msg, _wt("wait_web"))
+    _SONG_TL.src_url = ""       # seed موج ۰ِ FULLSONG: اگر SONG-GROQ/SONG-FA در همین شناسایی لینکِ صفحه داد پر می‌شود
     ident, unsure, picked_hit = "", False, None
     try:
         if pick:
@@ -74965,7 +75141,19 @@ def _agent_t_send_song_impl(st: "_AgentState", args: dict) -> str:
                 _strict_artist = bool(_guessed_artist and not _hit)
                 if _strict_artist:
                     logger.info(f"[SONG-GUARD] کاتالوگ 0.00 + خوانندهٔ حدسی ⇒ فایلِ weak بدونِ تأییدِ خواننده ارسال نمی‌شود")
-                f_full = _ex.submit(_fullsong_fetch, _names, _fa_req, _dl, _use_browser, (0.0 if _generic_req else _fs_ref_duration(_hit)), (False if _generic_req else _ref_soft), _strict_artist) if _FULLSONG_ON else None
+                # TRACE #9: لینکِ صفحهٔ موزیکِ شناسایی‌شده (SONG-GROQ/SONG-FA؛ مثل singertak.ir/…)
+                # مستقیم به‌عنوان seed به FULLSONG می‌رود ⇒ موج ۰ بدونِ سرچِ موتور همان صفحه را اسکرپ می‌کند
+                _seed_u = ""
+                try:
+                    _seed_u = str(getattr(_SONG_TL, "src_url", "") or "").strip()
+                    _SONG_TL.src_url = ""
+                except Exception:
+                    _seed_u = ""
+                if _seed_u and (not _seed_u.startswith("http") or not _song_src_url_ok(_seed_u)):
+                    _seed_u = ""
+                if _seed_u:
+                    logger.info(f"[SONG-SEND] صفحهٔ موزیکِ شناسایی‌شده ⇒ seed موج ۰ِ FULLSONG: {_seed_u[:110]!r}")
+                f_full = _ex.submit(_fullsong_fetch, _names, _fa_req, _dl, _use_browser, (0.0 if _generic_req else _fs_ref_duration(_hit)), (False if _generic_req else _ref_soft), _strict_artist, ([_seed_u] if _seed_u else None)) if _FULLSONG_ON else None
             else:
                 logger.info("[SONG-SEND] وقتِ کار کم است ⇒ شکارِ نسخهٔ کامل رد شد")
                 f_full = None
