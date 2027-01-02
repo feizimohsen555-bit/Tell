@@ -20504,7 +20504,7 @@ def handle_enforce_command(m):
     arg = (args[0].lower() if args else "")
     if arg in ("on", "off", "روشن", "خاموش"):
         _enf_set_chat_enabled(m.chat.id, arg in ("on", "روشن"))
-    on = _ENF_ENABLED and _enf_chat_enabled(m.chat.id)
+    on = _enf_chat_enabled(m.chat.id)
     n = _enf_db("SELECT COUNT(*) FROM enf_events WHERE chat_id=%s AND false_positive=FALSE "
                 f"AND created_at > now() - interval '{_ENF_STRIKE_DAYS} days'", (m.chat.id,), one=True)
     lines = [
@@ -20715,13 +20715,14 @@ def _gp_view_main(chat, owner, note: str = ""):
 
 def _gp_view_enf(chat, owner, note: str = ""):
     cid = chat.id
-    on = _ENF_ENABLED and _enf_chat_enabled(cid)
+    on = _enf_chat_enabled(cid)
     n = _enf_db("SELECT COUNT(*) FROM enf_events WHERE chat_id=%s AND false_positive=FALSE "
                 f"AND created_at > now() - interval '{_ENF_STRIKE_DAYS} days'", (cid,), one=True)
     lines = [
         "🦠 <b>ضد فایل خطرناک</b>",
         "",
         f"وضعیت: {'🟢 روشن' if on else '⚪️ خاموش'}" + ("" if _ENF_ENABLED else " (برای کلِ ربات خاموشه؛ ENFORCE=0)"),
+        *([] if _enf_chat_enabled(cid) else ["در این گروه فایل‌ها اسکن نمی‌شن و هشداری هم نمیاد."]),
         f"📊 آستانهٔ ریسک: <b>{_gp_fa(_ENF_MIN_SCORE)}</b> از 100",
         f"⏱ مدت میوت: {_enf_dur_text(_ENF_MUTE_SECONDS)}"
         + (" ← 24 ساعت ← 7 روز (تخلفِ دوم و سوم)" if _ENF_ESCALATE else ""),
@@ -21126,6 +21127,7 @@ _GP_TOGGLES = [
     ("tr_off", "🌐 ترجمه", "ترجمهٔ متن و ویس"),
     ("price_off", "💵 قیمت‌ها", "کارت قیمت و نمودارِ ارز، طلا و سکه"),
     ("ig_off", "📸 اینستاگرام", "دانلودِ پست، ریل و استوری از روی لینک"),
+    ("webdl_off", "⬇️ دانلود فایل", "دانلود و فرستادنِ برنامه، مقاله و فایل از وب"),
     ("pin_off", "🅿️ پینترست", "دانلودِ عکس و ویدیو از روی لینکِ پین"),
     ("najva_off", "🤫 نجوا", "پیامِ مخفی که فقط گیرنده می‌تواند بخواند"),
     ("pinmsg_off", "📌 پین پیام", "دستورهای «پین» و «آنپین» برای ادمین‌ها"),
@@ -25112,6 +25114,8 @@ def handle_group_document_scan(msg):
     doc = getattr(msg, "document", None)
     if doc is None:
         return None
+    if not _enf_chat_enabled(msg.chat.id):                 # خاموش از پنل = هیچ اسکن، هشدار، حذف یا ری‌اکشنی
+        return None
     if _enf_is_allowed(msg.chat.id, doc):                  # قبلاً توسط ادمین به‌عنوان False Positive تأیید شده
         logger.info(f"[ENFORCE] فایل تأییدشدهٔ ادمین؛ اسکن رد شد chat={msg.chat.id}")
         return None
@@ -26038,7 +26042,7 @@ _AI_SELF_FEATURES = (
     "فایل: هر چیزی را می‌توانم به txt، md، html، json، csv، xml، yaml، pdf، docx، xlsx یا فایل کد تبدیل کنم؛ فایل pdf، docx، xlsx، csv، json، متنی و کد را هم می‌خوانم.\n"
     "آهنگ بیشتر: «نخود آهنگ X رو بفرست» یا «نخود یه آهنگ دلی بفرست» (خودم انتخاب می‌کنم) فایل آهنگ را می‌فرستم؛ اگر نسخهٔ کاملش پیدا شود (از سایت‌های موزیک فارسی: موزیکدل، رز موزیک، آپ موزیک، آپارات موزیک، نیک موزیک، سویل موزیک، موزیکفا و … — یا SoundCloud/آرشیو با دانلود آزاد) خودِ فایل کامل ارسال می‌شود و اسم سایت در کپشن می‌آید، وگرنه فایلِ پیش‌نمایش رسمی 30 ثانیه‌ای (اپل/دیزر) با دکمهٔ لینک اسپاتیفای/اپل‌موزیک فرستاده می‌شود — پس هیچ‌وقت فقط لینک نده و نگو «پیدا نشد» (هرگز ادعا نکن فایل کامل فرستاده‌ای و اسم فایل داخل [ ] ننویس)؛ «آهنگ این ریل چیه» با لینک ریل یا ریپلای روی ویدیو.\n"
     "حافظه: گفتگوی گروه را تا حدود 24 ساعت (40 پیام آخر) یادم می‌ماند. جوین اجباری و ضد اسپم هم دارم (5 درخواست در 5 ثانیه محدودیت موقت می‌آورد).\n"
-    "مدیریت گروه (ادمین): «پنل» (قفل‌ها، امنیت، اعضا، خوشامد، امکانات ربات، روزنامهٔ شبانه)؛ /enforce وضعیت، /enforce on و /enforce off برای اقدام خودکار روی فایل خطرناک.\n"
+    "مدیریت گروه (ادمین): «پنل» (قفل‌ها، امنیت، اعضا، خوشامد، امکانات ربات، روزنامهٔ شبانه)؛ /enforce وضعیت، /enforce on و /enforce off برای روشن و خاموش‌کردن کاملِ اسکن فایل خطرناک.\n"
     "فهرست کامل دستورها و راهنما: توی گروه فقط «/راهنما» (حتماً با اسلش) را بفرستد. «راهنما گروه» یا فقط «راهنما» توی گروه کار نمی‌کند؛ "
     "دکمهٔ «راهنما گروه» فقط زیر /start توی پیوی ربات است.\n"
     "اگر کاری خواست که در این فهرست نیست، صادقانه بگو نمی‌دانی ربات این را دارد یا نه و حدس نزن."
@@ -26899,6 +26903,7 @@ _TRACE_TOOLS = {
     "pptx_to_pdf": ("⇄", "تبدیل پاورپوینت به PDF"),
     "read_file": ("▦", "خواندن محتوای فایل"),
     "make_file": ("▧", "نوشتن و ساخت فایل خروجی"),
+    "fetch_file": ("↓", "پیدا کردن و دانلود فایل از وب"),
     "react": ("♡", "گذاشتن ری‌اکشن روی پیام"),
     "send_gif": ("◧", "پیدا کردن و ارسال گیف"),
     "group_admin": ("❖", "انجام کار مدیریتی در گروه"),
@@ -38644,7 +38649,7 @@ _LEAN_LYRIC_RE = re.compile(r"آهنگ|اهنگ|ترانه|شعر|بیت|خوا�
 # نام‌های کوتاهِ توانایی‌ها برای فهرستِ لاغر (کلیدِ هر گروه = اولین ابزارش در _CAP_GROUPS)
 _CAP_SHORT_FA = {
     "read_link": "خواندن لینک و پین", "web_search": "جستجوی وب", "find_pictures": "عکس از پینترست", "make_image": "ساخت عکس و پوستر",
-    "edit_image": "ادیت و ترکیب عکس", "look_at_image": "دیدن عکس", "make_file": "ساخت و خواندن فایل", "solve_math_sheet": "حل مسئله با برگهٔ PDF",
+    "edit_image": "ادیت و ترکیب عکس", "look_at_image": "دیدن عکس", "make_file": "ساخت و خواندن فایل", "fetch_file": "دانلود برنامه و مقاله", "solve_math_sheet": "حل مسئله با برگهٔ PDF",
     "find_place": "نقشه و مکان", "transcribe_replied": "ویس به متن", "identify_song": "شناسایی آهنگ و متنش", "fix_code": "اصلاح و اجرای کد و تحلیل داده",
     "send_video": "ویدیو از یوتیوب", "sports": "نتیجه فوتبال و NBA", "mention_user": "صدا زدن عضو، گیف، ری‌اکشن", "group_admin": "مدیریت گروه (فقط ادمین)",
     "edit_message": "ویرایش پیام خودم", "recall_saved": "حافظهٔ دائمی گروه",
@@ -84270,6 +84275,607 @@ def _agent_t_edit_message(st: "_AgentState", args: dict) -> str:
 # ==== EDITMSG-END ====
 
 
+# ==== WEBDL-BEGIN ====
+# دانلود و ارسال فایل از وب (برنامه/APK، مقاله، سند)
+#   • برنامه‌ها فقط از منبع رسمی: سایت سازنده، GitHub Releases یا F-Droid (APK از سایت ناشناس = خطر بدافزار)
+#   • مقاله: arXiv / Europe PMC / OpenAlex و بعد جستجوی وب (فقط PDF واقعی)
+#   • فایل بزرگ‌تر از سقف تلگرام: زیپ و در صورت نیاز چند تکه (.zip.001 ...)
+# .env: WEB_DOWNLOAD=1 ، WEBDL_MAX_MB=500 ، WEBDL_PART_MB ، WEBDL_PER_HOUR=6 ، GITHUB_TOKEN ، OPENALEX_API_KEY
+_WEBDL_ON = os.environ.get("WEB_DOWNLOAD", "1").strip().lower() not in ("0", "false", "off", "no")
+_WEBDL_MAX_BYTES = _env_int_simple("WEBDL_MAX_MB", 500, 10, 4000) * 1024 * 1024
+_WEBDL_PER_HOUR = _env_int_simple("WEBDL_PER_HOUR", 6, 1, 1000)
+_WEBDL_MAX_PARTS = 25
+_WEBDL_DEADLINE_SEC = 900
+_WEBDL_POOL = ThreadPoolExecutor(max_workers=2, thread_name_prefix="webdl")
+_WEBDL_QUEUE = threading.BoundedSemaphore(6)
+_WEBDL_RATE = {}
+_WEBDL_RATE_LOCK = threading.Lock()
+_WEBDL_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36"
+_WEBDL_EXEC_EXTS = ("apk", "apks", "xapk", "exe", "msi", "msix", "dmg", "pkg", "deb", "rpm", "appimage", "jar", "bat", "cmd", "ps1", "sh", "scr")
+_WEBDL_PACKED_EXTS = ("apk", "apks", "xapk", "zip", "rar", "7z", "gz", "xz", "msix", "dmg", "jar", "docx", "xlsx", "pptx", "epub", "mp4", "mkv", "mp3")
+# دامنه‌هایی که فایل اجرایی‌شان از خودِ سازنده است (github.com عمداً نیست: هر کسی می‌تواند آن‌جا فایل بگذارد)
+_WEBDL_TRUSTED_HOSTS = ("telegram.org", "psiphon.ca", "f-droid.org", "videolan.org", "mozilla.org", "torproject.org",
+                        "wireguard.com", "openvpn.net", "signal.org", "whatsapp.com", "7-zip.org", "python.org")
+
+_WEBDL_DIRECT = {
+    "telegram": {"android": "https://telegram.org/dl/android/apk", "windows": "https://telegram.org/dl/desktop/win64",
+                 "linux": "https://telegram.org/dl/desktop/linux", "mac": "https://telegram.org/dl/desktop/mac"},
+    "psiphon": {"android": "https://psiphon.ca/PsiphonAndroid.apk", "windows": "https://psiphon.ca/psiphon3.exe"},
+}
+_WEBDL_GITHUB = {
+    "v2rayng": "2dust/v2rayNG", "v2rayn": "2dust/v2rayN", "hiddify": "hiddify/hiddify-app",
+    "nekobox": "MatsuriDayo/NekoBoxForAndroid", "nekoray": "MatsuriDayo/nekoray", "singbox": "SagerNet/sing-box",
+    "clashmeta": "MetaCubeX/ClashMetaForAndroid", "clashverge": "clash-verge-rev/clash-verge-rev",
+    "amneziavpn": "amnezia-vpn/amnezia-client", "invizible": "Gedsh/InviZible", "newpipe": "TeamNewPipe/NewPipe",
+}
+_WEBDL_FDROID = {"wireguard": "com.wireguard.android", "openvpn": "de.blinkt.openvpn"}
+_WEBDL_ALIASES = {
+    "تلگرام": "telegram", "telegramdesktop": "telegram", "سایفون": "psiphon", "psiphon3": "psiphon",
+    "هیدیفای": "hiddify", "hiddifynext": "hiddify", "ویتوریانجی": "v2rayng", "v2ray": "v2rayng",
+    "نکوباکس": "nekobox", "امنزیا": "amneziavpn", "amnezia": "amneziavpn", "وایرگارد": "wireguard",
+    "openvpnforandroid": "openvpn", "اوپنویپیان": "openvpn", "singboxforandroid": "singbox",
+    "clashmetaforandroid": "clashmeta", "clashvergerev": "clashverge",
+}
+
+
+def _webdl_part_bytes() -> int:
+    """سقف هر فایل ارسالی: Bot API ابری 50MB؛ سرور لوکال تا 2GB (ولی requests کل تکه را در RAM می‌خواند)."""
+    if LOCAL_API_URL:
+        return _env_int_simple("WEBDL_PART_MB", 400, 5, 1900) * 1024 * 1024
+    return _env_int_simple("WEBDL_PART_MB", 48, 5, 49) * 1024 * 1024
+
+
+def _webdl_norm(name: str) -> str:
+    s = _ai_norm_fa(str(name or "")).lower()
+    s = re.sub(r"(?<!\w)(?:apk|android|windows|latest|version|app|client|برنامه|اپ|اندروید|ویندوز|اخرین|آخرین|ورژن|نسخه|فیلترشکن)(?!\w)", " ", s)
+    s = re.sub(r"[\W_]+", "", s)
+    return _WEBDL_ALIASES.get(s, s)
+
+
+def _webdl_ext(name_or_url: str) -> str:
+    path = urlparse(str(name_or_url or "")).path or str(name_or_url or "")
+    base = path.rstrip("/").rsplit("/", 1)[-1].lower()
+    return base.rsplit(".", 1)[-1] if "." in base else ""
+
+
+def _webdl_host_trusted(url: str) -> bool:
+    h = (urlparse(url).hostname or "").lower()
+    return any(h == d or h.endswith("." + d) for d in _WEBDL_TRUSTED_HOSTS)
+
+
+def _webdl_json(url: str, params=None, headers=None):
+    h = {"User-Agent": _WEBDL_UA, "Accept": "application/json"}
+    h.update(headers or {})
+    r = _FAST_HTTP.get(url, params=params, headers=h, timeout=(6, 20))
+    if r.status_code != 200:
+        raise RuntimeError(f"HTTP {r.status_code}")
+    return r.json()
+
+
+def _webdl_gh_headers() -> dict:
+    tok = (os.environ.get("GITHUB_TOKEN", "") or "").strip()
+    return {"Authorization": f"Bearer {tok}"} if tok else {}
+
+
+def _webdl_asset_score(name: str, platform: str, arch: str) -> int:
+    """امتیاز فایلِ Release برای پلتفرم؛ منفی = نامناسب."""
+    n = name.lower()
+    ext = n.rsplit(".", 1)[-1]
+    if ext in ("sha256", "sha512", "sig", "asc", "txt", "json", "yml", "yaml", "blockmap", "dgst", "idsig"):
+        return -1
+    score = 0
+    if platform == "android":
+        if ext != "apk":
+            return -1
+        if arch and arch in n:
+            score += 60
+        elif "universal" in n:
+            score += 40
+        elif "arm64" in n:
+            score += 30
+        elif "armeabi" in n or "armv7" in n:
+            score += 10
+        elif "x86" in n:
+            score -= 5
+        else:
+            score += 35
+    elif platform == "windows":
+        if ext not in ("exe", "msi", "msix", "zip", "7z") or (ext in ("zip", "7z") and "win" not in n):
+            return -1
+        if any(x in n for x in ("android", "linux", "macos", "darwin")):
+            return -1
+        score += {"exe": 20, "msi": 18, "zip": 10, "7z": 8, "msix": 5}[ext]
+        if arch and arch in n:
+            score += 60
+        elif "arm" in n:
+            score -= 30
+        elif any(x in n for x in ("x64", "amd64", "64")):
+            score += 25
+        if "setup" in n or "installer" in n:
+            score += 10
+        if "legacy" in n or "win7" in n:
+            score -= 20
+    elif platform in ("linux", "mac"):
+        if platform == "linux":
+            if not (ext in ("deb", "rpm", "appimage") or ("linux" in n and ext in ("zip", "gz", "xz"))):
+                return -1
+            score += {"appimage": 20, "deb": 18}.get(ext, 5)
+        else:
+            if not (ext in ("dmg", "pkg") or (("mac" in n or "darwin" in n) and ext in ("zip", "gz"))):
+                return -1
+            score += 20 if ext == "dmg" else 5
+        if arch and arch in n:
+            score += 60
+        elif "arm" not in n and "aarch" not in n:
+            score += 10
+    else:
+        return -1
+    if any(x in n for x in ("debug", "fdroid", "play")):
+        score -= 8
+    return score + 50
+
+
+def _webdl_github(repo: str, platform: str, arch: str, source_label: str = "") -> list:
+    rels = []
+    try:
+        rels = [_webdl_json(f"https://api.github.com/repos/{repo}/releases/latest", headers=_webdl_gh_headers())]
+    except Exception as e:
+        logger.info(f"[WEBDL] latest release {repo}: {_err_cause(e)}")
+    if not rels or not any(_webdl_asset_score(a.get("name", ""), platform, arch) >= 0 for a in rels[0].get("assets") or []):
+        try:
+            rels = _webdl_json(f"https://api.github.com/repos/{repo}/releases", params={"per_page": 8},
+                               headers=_webdl_gh_headers())
+        except Exception as e:
+            logger.info(f"[WEBDL] releases {repo}: {_err_cause(e)}")
+            return []
+    for rel in rels:
+        scored = sorted(((_webdl_asset_score(a.get("name", ""), platform, arch), a) for a in rel.get("assets") or []),
+                        key=lambda x: x[0], reverse=True)
+        good = [(s, a) for s, a in scored if s >= 0]
+        if good:
+            ver = str(rel.get("tag_name") or "") + (" (پیش‌انتشار)" if rel.get("prerelease") else "")
+            return [{"url": a["browser_download_url"], "name": a["name"], "version": ver, "trusted": True,
+                     "source": source_label or f"GitHub: {repo}", "digest": str(a.get("digest") or "")}
+                    for _s, a in good[:2]]
+    return []
+
+
+def _webdl_github_search(norm: str, name: str, platform: str, arch: str) -> list:
+    """برنامه‌ای که در فهرست نیست: فقط مخزنِ پرستاره با نامِ دقیقاً یکسان (جلوی مخزن‌های جعلی)."""
+    try:
+        data = _webdl_json("https://api.github.com/search/repositories",
+                           params={"q": f"{name[:60]} in:name", "sort": "stars", "order": "desc", "per_page": 8},
+                           headers=_webdl_gh_headers())
+    except Exception as e:
+        logger.info(f"[WEBDL] github search: {_err_cause(e)}")
+        return []
+    for it in data.get("items") or []:
+        stars = int(it.get("stargazers_count") or 0)
+        if stars < 1500 or it.get("fork") or it.get("archived"):
+            continue
+        repo_n = re.sub(r"[\W_]+", "", str(it.get("name") or "").lower())
+        repo_core = re.sub(r"(?:foandroid|forandroid|android|desktop|client|app)$", "", repo_n)
+        owner_n = re.sub(r"[\W_]+", "", str((it.get("owner") or {}).get("login") or "").lower())
+        if norm not in (repo_n, repo_core, owner_n):
+            continue
+        res = _webdl_github(it["full_name"], platform, arch, f"GitHub: {it['full_name']} ({stars} ستاره)")
+        if res:
+            return res
+    return []
+
+
+def _webdl_app_candidates(name: str, platform: str, arch: str) -> list:
+    norm = _webdl_norm(name)
+    if not norm:
+        return []
+    direct = _WEBDL_DIRECT.get(norm, {}).get(platform)
+    if direct:
+        return [{"url": direct, "name": "", "version": "آخرین نسخهٔ رسمی", "trusted": True,
+                 "source": urlparse(direct).hostname, "fallback_name": f"{norm}-{platform}", "digest": ""}]
+    if norm in _WEBDL_DIRECT:
+        return []
+    if norm in _WEBDL_GITHUB:
+        return _webdl_github(_WEBDL_GITHUB[norm], platform, arch)
+    if norm in _WEBDL_FDROID and platform == "android":
+        pkg = _WEBDL_FDROID[norm]
+        try:
+            d = _webdl_json(f"https://f-droid.org/api/v1/packages/{pkg}")
+            code = int(d["suggestedVersionCode"])
+            ver = next((p.get("versionName") for p in d.get("packages") or [] if int(p.get("versionCode") or 0) == code), "")
+            return [{"url": f"https://f-droid.org/repo/{pkg}_{code}.apk", "name": f"{pkg}_{code}.apk",
+                     "version": ver or str(code), "trusted": True, "source": "F-Droid", "digest": ""}]
+        except Exception as e:
+            logger.info(f"[WEBDL] f-droid {pkg}: {_err_cause(e)}")
+            return []
+    return _webdl_github_search(norm, str(name), platform, arch)
+
+
+def _webdl_title_match(query: str, title: str) -> float:
+    q = {w for w in re.findall(r"\w{3,}", _ai_norm_fa(query).lower())
+         if w not in ("the", "and", "for", "paper", "article", "pdf", "about", "مقاله", "درباره")}
+    if not q:
+        return 0.0
+    t = set(re.findall(r"\w{3,}", _ai_norm_fa(title).lower()))
+    return len(q & t) / len(q)
+
+
+def _webdl_paper_candidates(query: str) -> list:
+    out = []
+
+    def _add(url, title, source, score):
+        if url and url.startswith("http") and not any(c["url"] == url for c in out):
+            out.append({"url": url.replace("http://", "https://", 1), "name": "", "fallback_name": title[:90] or "paper",
+                        "version": "", "title": title, "source": source, "trusted": True, "digest": "", "score": score})
+
+    m = re.search(r"(?<!\d)(\d{4}\.\d{4,5})(?:v\d+)?(?!\d)", query)
+    if m:
+        _add(f"https://arxiv.org/pdf/{m.group(1)}", f"arXiv {m.group(1)}", "arXiv", 2.0)
+        return out
+    doi = re.search(r"10\.\d{4,9}/[^\s\"<>]+", query)
+    if doi:
+        try:
+            d = _webdl_json("https://api.openalex.org/works/doi:" + doi.group(0).rstrip(".,)"))
+            loc = d.get("best_oa_location") or {}
+            _add(loc.get("pdf_url"), str(d.get("display_name") or doi.group(0)), "OpenAlex (دسترسی آزاد)", 2.0)
+        except Exception as e:
+            logger.info(f"[WEBDL] doi: {_err_cause(e)}")
+        return out      # برای DOI مشخص، مقالهٔ دیگری جایش فرستاده نمی‌شود
+    words = re.findall(r"[A-Za-z0-9]{3,}", query)[:8]
+    if words:
+        try:
+            r = _FAST_HTTP.get("https://export.arxiv.org/api/query",
+                               params={"search_query": " AND ".join(f"all:{w}" for w in words), "max_results": 6},
+                               headers={"User-Agent": _WEBDL_UA}, timeout=(6, 20))
+            ns = {"a": "http://www.w3.org/2005/Atom"}
+            for ent in ET.fromstring(r.content).findall("a:entry", ns):
+                title = re.sub(r"\s+", " ", ent.findtext("a:title", "", ns)).strip()
+                aid = ent.findtext("a:id", "", ns)
+                if "/abs/" in aid:
+                    _add(aid.replace("/abs/", "/pdf/"), title, "arXiv", _webdl_title_match(query, title))
+        except Exception as e:
+            logger.info(f"[WEBDL] arxiv: {_err_cause(e)}")
+    try:
+        d = _webdl_json("https://www.ebi.ac.uk/europepmc/webservices/rest/search",
+                        params={"query": f"({query}) AND OPEN_ACCESS:y", "format": "json", "resultType": "core", "pageSize": 6})
+        for it in (d.get("resultList") or {}).get("result") or []:
+            for u in (it.get("fullTextUrlList") or {}).get("fullTextUrl") or []:
+                if u.get("documentStyle") == "pdf" and u.get("availabilityCode") in ("OA", "F"):
+                    title = str(it.get("title") or "")
+                    _add(u.get("url"), title, "Europe PMC", _webdl_title_match(query, title))
+                    break
+    except Exception as e:
+        logger.info(f"[WEBDL] europepmc: {_err_cause(e)}")
+    key = (os.environ.get("OPENALEX_API_KEY", "") or "").strip()
+    if key:
+        try:
+            d = _webdl_json("https://api.openalex.org/works",
+                            params={"search": query, "filter": "is_oa:true", "per-page": 6, "api_key": key})
+            for it in d.get("results") or []:
+                title = str(it.get("display_name") or "")
+                _add((it.get("best_oa_location") or {}).get("pdf_url"), title, "OpenAlex", _webdl_title_match(query, title))
+        except Exception as e:
+            logger.info(f"[WEBDL] openalex: {_err_cause(e)}")
+    out = [c for c in out if c["score"] >= 0.5]
+    out.sort(key=lambda c: c["score"], reverse=True)
+    return out
+
+
+def _webdl_web_candidates(query: str, ext: str) -> list:
+    """سند (نه فایل اجرایی): لینک مستقیم از نتیجه‌های جستجو یا از داخل صفحه‌ها."""
+    out, pages = [], []
+
+    def _add(u, title):
+        u = _lr_clean_url(u)
+        if u and _webdl_ext(u) == ext and not any(c["url"] == u for c in out):
+            out.append({"url": u, "name": "", "fallback_name": title[:90] or "file", "version": "", "title": title,
+                        "source": urlparse(u).hostname or "web", "trusted": False, "digest": ""})
+
+    try:
+        rows = _search_web(f"{query} filetype:{ext}", 8) or _search_web(f"{query} {ext} دانلود", 8)
+    except Exception as e:
+        logger.info(f"[WEBDL] web search: {_err_cause(e)}")
+        return []
+    for r in rows:
+        href, title = r.get("href") or "", r.get("title") or ""
+        if _webdl_title_match(query, title + " " + (r.get("body") or "")) < 0.5:
+            continue
+        if _webdl_ext(href) == ext:
+            _add(href, title)
+        elif href:
+            pages.append((href, title))
+    for href, title in pages[:3]:
+        if len(out) >= 4:
+            break
+        final, _ct, data, err = _lr_get(href, time.monotonic() + 8, 1_000_000)
+        if err:
+            continue
+        for link in re.findall(r'href=["\']([^"\'<>\s]+)["\']', data.decode("utf-8", "ignore"))[:600]:
+            link = _lr_urljoin(final, html.unescape(link))
+            if _webdl_ext(link) == ext and _webdl_title_match(query, title + " " + link) >= 0.5:
+                _add(link, title)
+                break
+    return out[:5]
+
+
+def _webdl_filename(cand: dict, final_url: str, disposition: str) -> str:
+    name = cand.get("name") or ""
+    if not name and disposition:
+        m = re.search(r"filename\*=(?:UTF-8'')?([^;]+)", disposition, re.I) or re.search(r'filename="?([^";]+)', disposition, re.I)
+        if m:
+            name = urllib.parse.unquote(m.group(1).strip().strip('"'))
+    if not name and _webdl_ext(final_url):
+        name = urllib.parse.unquote(urlparse(final_url).path.rsplit("/", 1)[-1])
+    ext = _webdl_ext(name) or _webdl_ext(final_url) or _webdl_ext(cand["url"])
+    if cand.get("title"):
+        name = cand["title"]                    # مقاله/سند: اسمِ خوانا
+        ext = ext if ext in ("pdf", "docx", "epub", "zip", "pptx", "xlsx") else "pdf"
+    if not name:
+        name = cand.get("fallback_name") or "file"
+    name = re.sub(r"[\\/:*?\"<>|\x00-\x1f\u202a-\u202e\u2066-\u2069]+", " ", name).strip(" .")[:110] or "file"
+    if ext and not name.lower().endswith("." + ext):
+        name += "." + ext
+    return name
+
+
+def _webdl_download(cand: dict, folder: str, progress=None) -> dict:
+    """دانلود روی دیسک با کنترل SSRF در هر ریدایرکت، سقف حجم و بررسی محتوای واقعی. خطا ⇒ RuntimeError."""
+    cur = cand["url"]
+    deadline = time.monotonic() + _WEBDL_DEADLINE_SEC
+    for _ in range(8):
+        p = urlparse(cur)
+        port = p.port or (443 if p.scheme == "https" else 80)
+        if p.scheme not in ("http", "https") or port not in (80, 443) or not _lr_host_ok_cached(p.hostname):
+            raise RuntimeError("آدرس مجاز نیست")
+        r = _FAST_HTTP.get(cur, headers={"User-Agent": _WEBDL_UA, "Accept": "*/*", "Accept-Encoding": "identity"},
+                           stream=True, allow_redirects=False, timeout=(8, 45))
+        try:
+            if r.status_code in (301, 302, 303, 307, 308) and r.headers.get("Location"):
+                cur = _lr_urljoin(cur, r.headers["Location"])
+                continue
+            if r.status_code != 200:
+                raise RuntimeError(f"HTTP {r.status_code}")
+            if (r.headers.get("Content-Type") or "").lower().startswith("text/html"):
+                raise RuntimeError("به‌جای فایل، صفحهٔ وب برگشت")
+            total = int(r.headers.get("Content-Length") or 0)
+            if total > _WEBDL_MAX_BYTES:
+                raise RuntimeError(f"حجم {_fs_fmt_mb(total)} بیشتر از سقف {_fs_fmt_mb(_WEBDL_MAX_BYTES)} است")
+            if shutil.disk_usage(folder).free < max(total, 50 * 1024 * 1024) * 3:
+                raise RuntimeError("فضای دیسک سرور کافی نیست")
+            name = _webdl_filename(cand, cur, r.headers.get("Content-Disposition") or "")
+            ext = _webdl_ext(name)
+            if ext in _WEBDL_EXEC_EXTS and not cand.get("trusted") and not cand.get("by_user"):
+                raise RuntimeError("فایل اجرایی از منبع نامعتبر")
+            path = os.path.join(folder, "payload.bin")
+            sha, size, head, last = hashlib.sha256(), 0, b"", time.monotonic()
+            with open(path, "wb") as f:
+                for chunk in r.iter_content(1024 * 1024):
+                    if not chunk:
+                        continue
+                    size += len(chunk)
+                    if size > _WEBDL_MAX_BYTES:
+                        raise RuntimeError(f"حجم بیشتر از سقف {_fs_fmt_mb(_WEBDL_MAX_BYTES)} است")
+                    if time.monotonic() > deadline:
+                        raise RuntimeError("زمان دانلود تمام شد")
+                    if len(head) < 16:
+                        head = (head + chunk[:16])[:16]
+                    sha.update(chunk)
+                    f.write(chunk)
+                    if progress and time.monotonic() - last > 5:
+                        last = time.monotonic()
+                        progress(size, total)
+            if not size or (total and size != total):
+                raise RuntimeError("دانلود ناقص ماند")
+            magic_ok = {"pdf": head.startswith(b"%PDF"), "exe": head.startswith(b"MZ"),
+                        "apk": head.startswith(b"PK"), "zip": head.startswith(b"PK")}.get(ext, True)
+            if not magic_ok:
+                raise RuntimeError(f"محتوای فایل با پسوند {ext} نمی‌خواند")
+            digest = sha.hexdigest()
+            if cand.get("digest", "").startswith("sha256:") and cand["digest"][7:].lower() != digest:
+                raise RuntimeError("هش فایل با هشِ اعلام‌شدهٔ سازنده یکی نیست")
+            return {"path": path, "name": name, "size": size, "sha256": digest, "url": cur}
+        finally:
+            r.close()
+    raise RuntimeError("ریدایرکت بیش از حد")
+
+
+def _webdl_package(got: dict, folder: str) -> list:
+    """[(مسیر یا None, نام, آفست, طول)] — تکه‌ها موقع ارسال ساخته می‌شوند تا دیسک دو برابر پر نشود."""
+    part = _webdl_part_bytes()
+    if got["size"] <= part:
+        return [(got["path"], got["name"], 0, got["size"])]
+    zname = got["name"].rsplit(".", 1)[0] + ".zip"
+    zpath = os.path.join(folder, "package.zip")
+    comp = zipfile.ZIP_STORED if _webdl_ext(got["name"]) in _WEBDL_PACKED_EXTS else zipfile.ZIP_DEFLATED
+    with zipfile.ZipFile(zpath, "w", compression=comp, allowZip64=True) as z:
+        z.write(got["path"], arcname=got["name"])
+    os.remove(got["path"])
+    zsize = os.path.getsize(zpath)
+    if zsize <= part:
+        return [(zpath, zname, 0, zsize)]
+    count = (zsize + part - 1) // part
+    if count > _WEBDL_MAX_PARTS:
+        raise RuntimeError(f"فایل خیلی بزرگ است ({count} تکه می‌شد)")
+    return [(zpath, f"{zname}.{i + 1:03d}", i * part, min(part, zsize - i * part)) for i in range(count)]
+
+
+def _webdl_send_part(chat_id: int, anchor_id: int, piece: tuple, folder: str, caption: str) -> None:
+    path, name, off, length = piece
+    send_path = path
+    if off or length != os.path.getsize(path):
+        send_path = os.path.join(folder, "part.bin")
+        with open(path, "rb") as src, open(send_path, "wb") as dst:
+            src.seek(off)
+            left = length
+            while left > 0:
+                chunk = src.read(min(left, 1024 * 1024))
+                if not chunk:
+                    break
+                dst.write(chunk)
+                left -= len(chunk)
+    last = None
+    for attempt in range(3):
+        try:
+            with open(send_path, "rb") as f:
+                bot.send_document(chat_id, f, visible_file_name=name, caption=caption[:1024], parse_mode="HTML",
+                                  reply_to_message_id=anchor_id, allow_sending_without_reply=True, timeout=900)
+            return
+        except telebot.apihelper.ApiTelegramException as e:
+            last = e
+            if getattr(e, "error_code", None) != 429:
+                break
+            time.sleep(min(30, int(((e.result_json or {}).get("parameters") or {}).get("retry_after", 5))))
+        except Exception as e:
+            last = e
+            time.sleep(3 * (attempt + 1))
+    raise RuntimeError(f"ارسال به تلگرام ناموفق: {_fs_safe_err(last)[:120]}")
+
+
+def _webdl_job(chat_id: int, anchor_id: int, cands: list, status_id, label: str, on_fail=None) -> None:
+    def _status(text):
+        if status_id:
+            try:
+                bot.edit_message_text(text, chat_id, status_id, parse_mode="HTML")
+            except Exception:
+                pass
+
+    safe = html.escape(label[:80])
+    errors = []
+    sent_parts = 0
+    try:
+        for cand in cands[:4]:
+            folder = tempfile.mkdtemp(prefix="webdl_")
+            try:
+                _status(f"⬇️ دارم «{safe}» رو از {html.escape(cand['source'])} دانلود می‌کنم…")
+                got = _webdl_download(cand, folder, lambda s, t: _status(
+                    f"⬇️ «{safe}»: {_fs_fmt_mb(s)}" + (f" از {_fs_fmt_mb(t)}" if t else "")))
+                ext = _webdl_ext(got["name"])
+                warn = ""
+                if ext == "apk" and not cand.get("trusted") and _HAS_APKSCAN:
+                    with open(got["path"], "rb") as f:
+                        scan = _apk_scanner.scan_apk(f)
+                    if int(scan.get("score", 0)) >= _apk_scanner.BLOCK_SCORE:
+                        raise RuntimeError("اسکنر این APK رو مخرب تشخیص داد")
+                if ext in _WEBDL_EXEC_EXTS and not cand.get("trusted"):
+                    warn = "\n⚠️ این لینک رو خودت دادی و منبعش تأیید نشده؛ با احتیاط نصب کن."
+                info = (f"📄 <b>{html.escape((cand.get('title') or got['name'])[:200])}</b>\n"
+                        + (f"🏷 نسخه: {html.escape(cand['version'])}\n" if cand.get("version") else "")
+                        + f"📦 {_fs_fmt_mb(got['size'])}\n"
+                        + f"🌐 منبع: {html.escape(cand['source'])}")
+                if ext in _WEBDL_EXEC_EXTS:
+                    info += f"\n🔐 SHA-256: <code>{got['sha256']}</code>"
+                info += warn
+                _status(f"📤 دارم «{safe}» رو می‌فرستم…")
+                pieces = _webdl_package(got, folder)
+                for i, piece in enumerate(pieces):
+                    cap = info if i == 0 else f"تکهٔ {i + 1} از {len(pieces)}"
+                    if i == 0 and len(pieces) > 1:
+                        cap += (f"\n\n🧩 {len(pieces)} تکه است: همه رو دانلود کن و تو یه پوشه بذار، "
+                                "بعد فایل <code>.001</code> رو با ZArchiver (اندروید) یا 7-Zip (ویندوز) باز کن.")
+                    _webdl_send_part(chat_id, anchor_id, piece, folder, cap)
+                    sent_parts += 1
+                if status_id:
+                    try:
+                        bot.delete_message(chat_id, status_id)
+                    except Exception:
+                        pass
+                logger.info(f"[WEBDL] ✅ {got['name']} {got['size']} از {cand['source']}")
+                return
+            except Exception as e:
+                reason = str(e) if isinstance(e, RuntimeError) else type(e).__name__
+                errors.append(reason)
+                logger.warning(f"[WEBDL] ناموفق {cand['url'][:120]}: {_fs_safe_err(e)}")
+                if sent_parts:        # نصفه رفته؛ منبعِ دیگر را قاطی نکن
+                    break
+            finally:
+                shutil.rmtree(folder, ignore_errors=True)
+        _status(f"❌ نتونستم «{safe}» رو کامل بفرستم: {html.escape((errors[-1] if errors else 'نامشخص')[:150])}")
+        if on_fail:
+            on_fail()
+    finally:
+        _WEBDL_QUEUE.release()
+
+
+def _webdl_rate_take(uid) -> bool:
+    if uid == ADMIN_ID:
+        return True
+    now = time.time()
+    with _WEBDL_RATE_LOCK:
+        q = [t for t in _WEBDL_RATE.get(uid, ()) if now - t < 3600]
+        ok = len(q) < _WEBDL_PER_HOUR
+        if ok:
+            q.append(now)
+        _WEBDL_RATE[uid] = q
+    return ok
+
+
+def _webdl_rate_refund(uid) -> None:
+    with _WEBDL_RATE_LOCK:
+        if _WEBDL_RATE.get(uid):
+            _WEBDL_RATE[uid].pop()
+
+
+def _agent_t_fetch_file(st: "_AgentState", args: dict) -> str:
+    """پیدا کردن فایل در وب، دانلود و فرستادنش."""
+    chat_id = st.msg.chat.id
+    if _gp_off(chat_id, "webdl_off"):
+        return "ERROR: file download is switched OFF in this group's panel. Use finish and say so in one Persian line."
+    name = re.sub(r"\s+", " ", str(args.get("name") or args.get("query") or "")).strip()[:200]
+    kind = str(args.get("kind") or "app").strip().lower()
+    url = _lr_clean_url(str(args.get("url") or "").strip())
+    platform = str(args.get("platform") or "android").strip().lower()
+    platform = {"macos": "mac", "win": "windows", "pc": "windows", "desktop": "windows"}.get(platform, platform)
+    arch = str(args.get("arch") or "").strip().lower()
+    if platform == "ios":
+        return "ERROR: iOS apps can't be installed from a file; use finish and point the person to the App Store."
+    if url:
+        by_user = url in (st.allowed_urls or [])
+        trusted = _webdl_host_trusted(url)
+        if _webdl_ext(url) in _WEBDL_EXEC_EXTS and not (by_user or trusted):
+            return "ERROR: that executable link is not from an official source. Call fetch_file again with name only (no url)."
+        cands = [{"url": url, "name": "", "fallback_name": name or "file", "version": "", "digest": "",
+                  "source": urlparse(url).hostname or "web", "trusted": trusted, "by_user": by_user}]
+    elif not name:
+        return "ERROR: give `name` (app name in Latin spelling, or the paper/document title) or `url`."
+    elif kind in ("paper", "article"):
+        cands = _webdl_paper_candidates(name) or _webdl_web_candidates(name, "pdf")
+    elif kind in ("document", "doc", "book", "file"):
+        ext = str(args.get("ext") or "pdf").strip().lower().lstrip(".")
+        if ext in _WEBDL_EXEC_EXTS:
+            return "ERROR: programs must use kind=app."
+        cands = _webdl_web_candidates(name, ext)
+    else:
+        cands = _webdl_app_candidates(name, platform, arch)
+    if not cands:
+        return (f"ERROR: no reliable downloadable file was found for {name!r}. Programs are only taken from official sources "
+                "(developer site, GitHub releases, F-Droid). Say this honestly; if web_search shows the official page, "
+                "give that link.")
+    if not _webdl_rate_take(st.uid):
+        return "ERROR: this person hit the hourly download limit. Use finish and say to try again later."
+    if not _WEBDL_QUEUE.acquire(blocking=False):
+        _webdl_rate_refund(st.uid)
+        return "ERROR: the download queue is full right now. Use finish and say to try again in a few minutes."
+    _agent_drop_wait(st)
+    label = name or urlparse(url).path.rsplit("/", 1)[-1] or "فایل"
+    status_id = None
+    try:
+        status_id = bot.reply_to(st.msg, f"🔎 «{html.escape(label[:80])}» پیدا شد، دارم آماده‌اش می‌کنم…").message_id
+    except Exception as e:
+        logger.info(f"[WEBDL] status: {_err_cause(e)}")
+    uid = st.uid
+    try:
+        _WEBDL_POOL.submit(_webdl_job, chat_id, st.msg.message_id, cands, status_id, label,
+                           lambda: _webdl_rate_refund(uid))
+    except Exception:
+        _WEBDL_QUEUE.release()
+        raise
+    st.done, st.handled = True, True
+    st.__dict__["sent_note"] = f"file «{label}» (downloading, sent by itself)"
+    return "done: the download started and the file is sent to the chat by itself. Never say it failed or redo it."
+
+
+# ==== WEBDL-END ====
+
+
 def _agent_tool_table(st=None) -> dict:
     """جدول ابزارها. بدون آرگومان = همهٔ ابزارهای «زنده» (سازگار با _cap_split و اجرا). با st = فقط ابزارهای مرتبط با همین پیام (برای پرامپتِ قدم 1)."""
     t = {}
@@ -84317,6 +84923,15 @@ def _agent_tool_table(st=None) -> dict:
             '{"focus": "<optional: what to pay attention to, e.g. outfit, colors, pose, style>"}  Look at the pictures available '
             '(attached to the message / replied-to message, or taken from links you read) and get a detailed visual description. '
             'Use it when the user asks about a picture that comes from a link or that is not directly visible to the writer.')
+    if _WEBDL_ON:
+        t["fetch_file"] = (_agent_t_fetch_file, True,
+            '{"name": "<app name in Latin spelling (telegram, v2rayng, hiddify, psiphon ...) OR the paper/document title; '
+            'translate a paper topic to English>", "kind": "app|paper|document", "platform": "android|windows|linux|mac", '
+            '"arch": "<optional>", "url": "<only a direct file link the user sent>", "ext": "<for kind=document, default pdf>"}  '
+            'FIND a file on the internet, DOWNLOAD it and SEND it (large files are zipped and split). Use it whenever the person asks '
+            'to be sent / given / downloaded a program, APK, VPN client, latest version of an app, a scientific paper or a document '
+            'from the web. No web_search is needed first. platform defaults to android. For «a VPN» with no name use hiddify. '
+            'NOT for songs (send_song), videos (send_video), pictures, or writing a new file (make_file). It ends the job.')
     if _MKF_ON:
         t["make_file"] = (_agent_t_make_file, True,
             '{"format": "txt|md|html|json|csv|xml|yaml|pdf|docx|xlsx|<code extension: py, js, sh, sql, ...>", "filename": "<short name, no extension>", '
@@ -84810,6 +85425,8 @@ _CAP_GROUPS = (
     (("look_at_image",), "دیدن و توصیف عکس", "look at pictures and describe them"),
     (("send_video",), "پیدا کردن و فرستادن ویدیو از یوتیوب (مثلاً تازه‌ترین ویدیوی یک یوتیوبر)",
      "find a video on YouTube (e.g. a YouTuber's newest one) and send it as a playable card"),
+    (("fetch_file",), "دانلود و فرستادن برنامه (APK و ویندوز) از منبع رسمی، مقاله و فایل از وب",
+     "download and send programs from official sources, papers and documents from the web (large files zipped)"),
     (("make_file", "read_file", "pptx_to_pdf"),
      "ساخت فایل (pdf، docx، xlsx، txt، کد و ...)، خواندن فایل پیوست و تبدیل پاورپوینت به pdf",
      "make files (pdf, docx, xlsx, txt, code ...), read attached documents, convert PowerPoint to PDF"),
@@ -85301,19 +85918,19 @@ _AGENT_ALL_TOOLS = frozenset((
     "read_link", "web_search", "find_pictures", "make_image", "edit_image", "look_at_image", "make_file", "read_file",
     "find_place", "transcribe_replied", "identify_song", "hear_song", "get_lyrics", "pptx_to_pdf", "fix_code",
     "code_workspace", "run_code", "edit_code", "analyze_data", "audit_code", "send_song", "send_video", "answer", "finish", "sports", "solve_math_sheet",
-    "mention_user", "react", "send_gif", "group_admin", "edit_message", "recall_saved",
+    "mention_user", "react", "send_gif", "group_admin", "edit_message", "recall_saved", "fetch_file",
 ))
 # ابزارهایی که خودشان چیزی به گروه می‌فرستند (برای فهرستِ «تحویل‌شده‌ها»)
 _AGENT_SEND_TOOLS = frozenset((
     "find_pictures", "make_image", "edit_image", "make_file", "find_place", "identify_song", "hear_song", "get_lyrics",
     "pptx_to_pdf", "fix_code", "analyze_data", "audit_code", "send_song", "send_video", "mention_user", "react", "send_gif",
-    "group_admin", "edit_message", "solve_math_sheet", "recall_saved",
+    "group_admin", "edit_message", "solve_math_sheet", "recall_saved", "fetch_file",
 ))
 _AGENT_SEND_SOFT = ("react", "group_admin", "edit_message", "mention_user", "analyze_data", "audit_code", "fix_code")   # حتی بدون پایان‌دادنِ کار «فرستاده» حساب می‌شوند
 _AGENT_TOOL_CAP = {                       # سقفِ دفعاتِ صدا زدنِ هر ابزار در یک درخواست (اضافه‌اش تذکر می‌گیرد)
     "web_search": 3, "look_at_image": 2, "read_file": 1, "transcribe_replied": 1, "hear_song": 1, "identify_song": 2,
     "get_lyrics": 1, "pptx_to_pdf": 1, "fix_code": 1, "send_gif": 1, "react": 2, "sports": 2, "find_place": 2,
-    "make_file": 3, "send_song": 5, "send_video": 4, "mention_user": 2, "solve_math_sheet": 1, "recall_saved": 2,
+    "make_file": 3, "fetch_file": 3, "send_song": 5, "send_video": 4, "mention_user": 2, "solve_math_sheet": 1, "recall_saved": 2,
 }
 _AGENT_ALIASES = {
     "math_sheet": "solve_math_sheet", "math_pdf": "solve_math_sheet", "solve_math": "solve_math_sheet", "math_file": "solve_math_sheet",
@@ -85334,6 +85951,7 @@ _AGENT_ALIASES = {
     "download_song": "send_song", "play_song": "send_song", "send_music": "send_song", "send_audio": "send_song", "song": "send_song",
     "lyrics": "get_lyrics", "song_lyrics": "get_lyrics", "find_lyrics": "get_lyrics",
     "map": "find_place", "location": "find_place", "find_location": "find_place", "send_location": "find_place", "search_place": "find_place",
+    "download_file": "fetch_file", "download": "fetch_file", "download_app": "fetch_file", "fetch_apk": "fetch_file", "send_apk": "fetch_file",
     "create_file": "make_file", "export_file": "make_file", "send_file": "make_file", "makefile": "make_file", "file": "make_file",
     "read_document": "read_file", "open_file": "read_file",
     "transcribe": "transcribe_replied", "speech_to_text": "transcribe_replied", "voice_to_text": "transcribe_replied",
@@ -85369,6 +85987,7 @@ Decide in this order:
 - SEND / download a song = send_song; the name or singer from a lyric = identify_song; the song playing inside a video / reel link = hear_song; the lyric TEXT = get_lyrics
 - the SONG that plays in a reel / video / link, with or without «و بفرست» («آهنگش چیه», «اهنگشو پیدا کن و بفرست», «آهنگ این ریل رو بده») = hear_song ALONE at step 1: it listens, names the song and, when the person wants the file, sends the audio itself. Never read_link / look_at_image / web_search / make_file for it, never send the VIDEO instead of the song, and never send_song with a name you did not verify
 - a link plus «پیدا کن» is not automatically a search: look at WHAT is to be found (the song of the video = hear_song, a picture like this = find_pictures, facts about a topic = web_search)
+- a program / APK / app version / paper / existing document to DOWNLOAD from the internet and receive = fetch_file
 - a FILE to receive = make_file (a PowerPoint to PDF = pptx_to_pdf); the content of an attached document = read_file; a voice message as text = transcribe_replied
 - a math / physics / chemistry problem to SOLVE = solve_math_sheet, NOT make_file and NOT a plain chat answer. This includes a PHOTO of a problem with «حلش کن» / «اینو حل کن» / «جوابشو بده» (leave args.problem empty, the tool reads the photo). Only when they explicitly want just the number in the chat («فقط جواب») do you answer without a file
 - a PLACE on the map = find_place; a football / basketball score = sports then `answer`; calling a member = mention_user
